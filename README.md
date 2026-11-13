@@ -5,6 +5,7 @@
 - [规则及信息可见性](docs/rules.md)
 - [里程碑和验收记录](docs/milestones.md)
 - [Python 接口](python/README.md)
+- [Titan 训练与配对评测](docs/titan-training.md)
 
 ## 本地构建和测试
 
