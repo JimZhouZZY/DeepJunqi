@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict, dataclass, fields
+from itertools import count
 import json
 import math
 import os
@@ -38,6 +39,7 @@ class Config:
     clip: float = 0.2
     entropy: float = 0.01
     damping: float = 0.0
+    damping_end: float = 0.0
     damping_updates: int = 0
     target_kl: float = 0.0
     lr_end: float = 3e-4
@@ -345,7 +347,7 @@ def optimize(model, learner, optimizer, rollout, config, rng, workers, update, i
     device = workers.device
     categorical = config.architecture == "ataraxos"
     rows_for_training = np.arange(len(rollout))
-    damping = anneal(config.damping, 0.0, config.damping_updates, update)
+    damping = anneal(config.damping, config.damping_end, config.damping_updates, update)
     lr = anneal(config.lr, config.lr_end, config.lr_decay_updates, update)
     for group in optimizer.param_groups:
         group["lr"] = lr
@@ -436,6 +438,41 @@ def atomic_save(state, path):
     temp.replace(path)
 
 
+def save_progress(model, optimizer, config, rng, workers, update, plies, latest, snapshot=None,
+                  snapshot_weights_only=False):
+    state = checkpoint_state(model, optimizer, config, rng, workers, update, plies)
+    if workers.rank == 0:
+        atomic_save(state, latest)
+        if snapshot is not None and not snapshot.exists():
+            if snapshot_weights_only:
+                inference = {key: value for key, value in state.items()
+                             if key not in ("optimizer", "rank_rng")}
+                atomic_save(inference, snapshot)
+            else:
+                # Atomic replacement of latest leaves this snapshot intact.
+                os.link(latest, snapshot)
+
+
+def reconcile_metrics(path, update):
+    """Discard metric rows beyond the model update restored from disk."""
+    if not path.exists():
+        return
+    with path.open("r+b") as handle:
+        while line := handle.readline():
+            row_start = handle.tell() - len(line)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                # A crash during append can leave the final row incomplete.
+                if handle.readline():
+                    raise
+                handle.truncate(row_start)
+                break
+            if row["update"] > update:
+                handle.truncate(row_start)
+                break
+
+
 def move_config(config):
     settings = {"width": config.width, "history_length": config.history_limit}
     if config.architecture == "ataraxos":
@@ -444,12 +481,23 @@ def move_config(config):
     return settings
 
 
-def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
-    states = workers.gather({
+def rng_state(rng, device):
+    return {
         "numpy_rng": rng.bit_generator.state,
         "torch_rng": torch.get_rng_state(),
-        "cuda_rng": torch.cuda.get_rng_state(workers.device) if workers.device.type == "cuda" else None,
-    })
+        "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+    }
+
+
+def restore_rng(state, rng, device):
+    rng.bit_generator.state = state["numpy_rng"]
+    torch.set_rng_state(state["torch_rng"])
+    if device.type == "cuda" and state["cuda_rng"] is not None:
+        torch.cuda.set_rng_state(state["cuda_rng"], device)
+
+
+def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
+    states = workers.gather(rng_state(rng, workers.device))
     if workers.rank != 0:
         return None
     return {
@@ -494,13 +542,16 @@ def validate_config(config, args):
     if (not math.isfinite(config.lr) or config.lr <= 0 or not 0 < config.clip < 1
             or not math.isfinite(config.entropy) or config.entropy < 0):
         raise ValueError("invalid optimizer hyperparameters")
-    if not all(math.isfinite(value) and value >= 0 for value in (config.damping, config.target_kl)):
-        raise ValueError("damping and target-kl must be finite and nonnegative")
+    if not all(math.isfinite(value) and value >= 0
+               for value in (config.damping, config.damping_end, config.target_kl)):
+        raise ValueError("damping, damping-end and target-kl must be finite and nonnegative")
     if (min(config.damping_updates, config.lr_decay_updates) < 0 or
             not math.isfinite(config.lr_end) or config.lr_end <= 0):
         raise ValueError("invalid annealing schedule")
-    if args.updates < 1 or args.checkpoint_every < 1 or args.threads < 1:
-        raise ValueError("updates, checkpoint-every and threads must be positive")
+    if args.updates < 0:
+        raise ValueError("updates must be nonnegative")
+    if args.checkpoint_every < 1 or getattr(args, "latest_every", 1) < 1 or args.threads < 1:
+        raise ValueError("checkpoint-every, latest-every and threads must be positive")
     if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
         raise ValueError("max-seconds must be finite and positive")
 
@@ -562,6 +613,8 @@ def run_workers(args, workers):
     warm = read_checkpoint(warm_path)
     if saved is not None and warm is not None:
         raise ValueError("resume and warm-start are mutually exclusive")
+    if saved is not None and "optimizer" not in saved:
+        raise ValueError("weights-only snapshots support --warm-start; resume from latest.pt instead")
     if saved is not None and saved.get("world_size", 1) != workers.size:
         raise ValueError("resume requires the original number of workers; use warm-start")
     config = resolved_config(args, saved, warm)
@@ -570,6 +623,11 @@ def run_workers(args, workers):
     output = Path(args.output_dir)
     output.mkdir(parents=True, exist_ok=True)
     latest = output / "latest.pt"
+    metrics_path = output / "metrics.jsonl"
+    latest_every = getattr(args, "latest_every", 1)
+    snapshot_weights_only = getattr(args, "snapshot_weights_only", False)
+    stop_arg = getattr(args, "stop_file", None)
+    stop_file = Path(stop_arg) if stop_arg is not None else None
     # All ranks check the same existing checkpoint before rank 0 can write.
     had_latest = latest.exists()
     fork_opponent = getattr(args, "fork_opponent", None)
@@ -612,10 +670,9 @@ def run_workers(args, workers):
         optimizer.load_state_dict(saved["optimizer"])
         update, plies = saved["update"], saved["plies"]
         saved_rng = saved["rank_rng"][workers.rank] if "rank_rng" in saved else saved
-        rng.bit_generator.state = saved_rng["numpy_rng"]
-        torch.set_rng_state(saved_rng["torch_rng"])
-        if device.type == "cuda" and saved_rng["cuda_rng"] is not None:
-            torch.cuda.set_rng_state(saved_rng["cuda_rng"], device)
+        restore_rng(saved_rng, rng, device)
+        if workers.rank == 0:
+            reconcile_metrics(metrics_path, update)
 
     if not had_latest:
         state = checkpoint_state(model, optimizer, config, rng, workers, update, plies)
@@ -638,10 +695,21 @@ def run_workers(args, workers):
             "opponent": config.opponent,
         }, indent=2) + "\n", encoding="utf-8")
 
+    last_saved = update
+    limit = update + args.updates if args.updates else None
     deadline = None if args.max_seconds is None else time.monotonic() + args.max_seconds
-    for index in range(update + 1, update + args.updates + 1):
+    for index in count(update + 1):
+        if limit is not None and index > limit:
+            break
+        if stop_file is not None:
+            stop_requested = workers.rank == 0 and stop_file.exists()
+            if workers.reduce((int(stop_requested),), dist.ReduceOp.MAX, torch.int64)[0]:
+                if workers.rank == 0:
+                    print(json.dumps({"status": "stop_requested", "last_update": update}), flush=True)
+                break
         imitation = index <= config.imitation_updates
         started = time.monotonic()
+        before_rollout = rng_state(rng, device) if deadline is not None and update != last_saved else None
         if workers.size > 1:
             # A rank may reach its collection deadline before its peers. Agree
             # collectively before entering DDP backward or checkpoint gathers.
@@ -652,6 +720,8 @@ def run_workers(args, workers):
             except TimeBudgetReached:
                 expired = 1
             if workers.reduce((expired,), dist.ReduceOp.MAX, torch.int64)[0]:
+                if before_rollout is not None:
+                    restore_rng(before_rollout, rng, device)
                 if workers.rank == 0:
                     print(json.dumps({"status": "time_budget", "last_update": index - 1}), flush=True)
                 break
@@ -663,9 +733,13 @@ def run_workers(args, workers):
                 rollout, stats = collect(model, config, rng, device, imitation, deadline,
                                          opponent, setup, teacher)
                 sampled = time.monotonic()
+                # A complete update must be checkpointable even if optimization
+                # finishes slightly past the rollout time budget.
                 metrics = optimize(model, learner, optimizer, rollout, config, rng, workers, index,
-                                   imitation, deadline)
+                                   imitation)
             except TimeBudgetReached:
+                if before_rollout is not None:
+                    restore_rng(before_rollout, rng, device)
                 print(json.dumps({"status": "time_budget", "last_update": index - 1}), flush=True)
                 break
         finished = time.monotonic()
@@ -675,19 +749,25 @@ def run_workers(args, workers):
         stats.update(zip(keys, workers.reduce([stats[key] for key in keys], dist.ReduceOp.SUM,
                                               torch.int64)))
         plies += stats["plies"]
-        state = checkpoint_state(model, optimizer, config, rng, workers, index, plies)
+        update = index
+        snapshot = output / f"checkpoint_{index:04d}.pt" if index % args.checkpoint_every == 0 else None
         if workers.rank == 0:
-            atomic_save(state, latest)
-            if index % args.checkpoint_every == 0:
-                atomic_save(state, output / f"checkpoint_{index:04d}.pt")
             row = {"update": index, "stage": "imitation" if imitation else "ppo",
                    "world_size": workers.size, "total_plies": plies, **stats, **metrics,
                    "rollout_seconds": collection, "optimize_seconds": elapsed - collection,
                    "plies_per_second": stats["plies"] / elapsed}
             line = json.dumps(row, allow_nan=False)
-            with (output / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+            with metrics_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
+        if snapshot is not None or index % latest_every == 0 or index == limit:
+            save_progress(model, optimizer, config, rng, workers, update, plies, latest, snapshot,
+                          snapshot_weights_only)
+            last_saved = update
+        if workers.rank == 0:
             print(line, flush=True)
+
+    if update != last_saved:
+        save_progress(model, optimizer, config, rng, workers, update, plies, latest)
 
 
 def parse_args():
@@ -700,9 +780,13 @@ def parse_args():
                         help="change only the PPO opponent in a new run from --resume")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--threads", type=int, default=2)
-    parser.add_argument("--updates", type=int, default=8, help="additional complete-game updates")
+    parser.add_argument("--updates", type=int, default=8, help="additional complete-game updates, 0 for unlimited")
     parser.add_argument("--max-seconds", type=float, help="soft wall-clock cap")
     parser.add_argument("--checkpoint-every", type=int, default=1)
+    parser.add_argument("--latest-every", type=int, default=1, help="refresh the resumable checkpoint every N updates")
+    parser.add_argument("--snapshot-weights-only", action="store_true",
+                        help="omit optimizer and RNG from numbered snapshots; latest.pt remains resumable")
+    parser.add_argument("--stop-file", type=Path, help="stop cleanly after the current update when this file exists")
     defaults = Config()
     for field in fields(Config):
         default = getattr(defaults, field.name)

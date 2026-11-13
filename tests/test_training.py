@@ -7,11 +7,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from junqi import CELLS
+from junqi import training
 from junqi.training import (
     Config, ataraxos_returns, resolved_config, run, source_uniform_log_prior, subset_legal, team_targets,
 )
@@ -126,6 +128,88 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual([row["stage"] for row in rows], ["imitation", "ppo"])
             self.assertGreater(rows[1]["opponent_games"], 0)
             self.assertLess(rows[1]["samples"], rows[1]["plies"])
+
+    def test_unlimited_stop_commits_latest_and_resume_rolls_back_metrics(self):
+        from argparse import Namespace
+
+        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            output = Path(tmp)
+            stop = output / "stop"
+            args = Namespace(
+                output_dir=output, resume=None, updates=0, max_seconds=None, device="cpu", threads=1,
+                stop_file=stop, checkpoint_every=2, latest_every=10, envs=1, width=8,
+                history_limit=1, minibatch=128, epochs=1, damping=0.02, damping_end=0.01,
+                damping_updates=2, snapshot_weights_only=True,
+            )
+
+            def request_after_three_updates(*values, **kwargs):
+                metrics = real_optimize(*values, **kwargs)
+                if values[7] == 3:
+                    stop.touch()
+                return metrics
+
+            real_optimize = training.optimize
+            with patch.object(training, "optimize", side_effect=request_after_three_updates):
+                run(args)
+            latest = output / "latest.pt"
+            snapshot = output / "checkpoint_0002.pt"
+            snapshot_bytes = snapshot.read_bytes()
+            self.assertEqual(training.read_checkpoint(latest)["update"], 3)
+            snapshot_state = training.read_checkpoint(snapshot)
+            self.assertEqual(snapshot_state["update"], 2)
+            self.assertNotIn("optimizer", snapshot_state)
+            self.assertNotIn("rank_rng", snapshot_state)
+            self.assertFalse((output / "checkpoint_0003.pt").exists())
+            args.resume = snapshot
+            with self.assertRaisesRegex(ValueError, "weights-only snapshots"):
+                run(args)
+
+            metrics_path = output / "metrics.jsonl"
+            with metrics_path.open("a", encoding="utf-8") as handle:
+                handle.write('{"update": 4}\n{"update":')
+            stop.unlink()
+            args.resume = latest
+            args.updates = 1
+            run(args)
+            rows = [json.loads(line) for line in metrics_path.read_text().splitlines()]
+            self.assertEqual([row["update"] for row in rows], [1, 2, 3, 4])
+            self.assertAlmostEqual(rows[-1]["damping"], 0.01)
+            self.assertEqual(training.read_checkpoint(latest)["update"], 4)
+            self.assertEqual(snapshot.read_bytes(), snapshot_bytes)
+
+    def test_budget_stop_commits_only_completed_rng_progress(self):
+        from argparse import Namespace
+
+        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            args = Namespace(
+                output_dir=root / "limited", resume=None, updates=0, max_seconds=60,
+                device="cpu", threads=1, checkpoint_every=10, latest_every=10,
+                envs=1, width=8, history_limit=1, minibatch=128, epochs=1,
+            )
+            real_collect = training.collect
+            calls = 0
+
+            def expire_during_second_rollout(*values, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    values[2].random()
+                    torch.rand(1)
+                    raise training.TimeBudgetReached
+                return real_collect(*values, **kwargs)
+
+            with patch.object(training, "collect", side_effect=expire_during_second_rollout):
+                run(args)
+            args.output_dir = root / "single"
+            args.updates = 1
+            args.max_seconds = None
+            run(args)
+            limited = training.read_checkpoint(root / "limited" / "latest.pt")
+            single = training.read_checkpoint(root / "single" / "latest.pt")
+            self.assertEqual(limited["update"], 1)
+            self.assertEqual(limited["rank_rng"][0]["numpy_rng"], single["rank_rng"][0]["numpy_rng"])
+            torch.testing.assert_close(limited["rank_rng"][0]["torch_rng"], single["rank_rng"][0]["torch_rng"])
 
 
 if __name__ == "__main__":

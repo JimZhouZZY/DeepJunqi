@@ -96,6 +96,26 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
   --seed 2026111399 --diagnostics --output "$RUN/eval-human-recheck.json"
 ```
 
-以实测 2,128 步/秒计，四卡连续 3 小时约能采集 2,300 万全局步。若每局平均 350 步，相当于约 6.5 万局。该估计来自本轮短跑，人类阵型下的平均局长和吞吐待实测。当前仅运行短跑。后续长跑可用 `tmux` 分段，每 20–30 分钟以固定阵型和种子评测冻结旧模型、先前大模型、`railguard` 和 `strategic`。评测同时记录胜和负、折返和无交战判和，并用独立种子复测选出的模型。
+## 四卡持续训练与交接
+
+2026-11-13 起，Titan 的 `junqi-human-train.service` 以用户服务运行。训练没有固定结束时间，进程异常退出后由服务从最新完整断点恢复。Titan 已启用该用户的 lingering，SSH 断开、Codex 交接或正常重启后，服务可独立运行。运行目录为 `/home/zhouzhiyu/code/junqi/runs/titan-human-long-20261113/`。其中 `runtime/` 固定本次 Python 代码和引擎，`inputs/` 固定模型、阵型和校验值。启动和评测脚本以及服务配置保存在运行目录。
+
+初始权重取 `move-pilot/checkpoint_0024.pt`。它在人类留出阵型上对 `railguard` 的无交战折返率低于续跑末尾检查点。每卡 24 局，PPO 小批量 128，单轮更新。每局四席独立抽取训练集原始方向阵型，50% 对局使用旧模型作为冻结对手，其余为当前策略自博弈。学习率 `3e-5` 在 600 次更新内降至 `1e-5`。合法走法先验的 KL 系数 `0.025` 在 900 次更新内降至 `0.005`，采样策略 KL 系数为 `0.1`，熵系数为 `0.004`。这些是本轮的实验配置，棋力由留出评测判断。
+
+- `trainer/latest.pt` 每 8 次更新原子保存，包括模型、优化器和四个进程的随机状态。异常退出后，日志中超出断点的更新会在恢复时回滚。
+- `trainer/checkpoint_*.pt` 每 32 次更新保存纯权重快照，可评测或热启动。每次成功评测后，评测器保留最近 12 份以及近 7 个上海自然日每天最新的一份，回收更旧的纯权重文件。评测结果及 `latest.pt` 不参与轮换。需要长期保留的快照可单独复制到运行目录的其他位置。
+- `junqi-human-eval.timer` 每逢整点和半点触发评测服务。对固定留出阵型的同一对局保留四席阵型和先手，只交换双方队伍。对旧版、首轮 PPO、续跑末尾、`railguard` 和 `strategic` 各评 128 局，记录胜和负、静默判和与无交战折返。评测在第 4 张卡上与训练并行，完整报告原子写入 `trainer/eval/`。初始报告为 `initial.json`，用作比较基准。固定面板用于跟踪训练曲线，模型最终验收应另换种子或阵型来源。
+
+```sh
+ssh titan
+RUN=/home/zhouzhiyu/code/junqi/runs/titan-human-long-20261113
+systemctl --user status junqi-human-train.service junqi-human-eval.timer --no-pager
+systemctl --user list-timers junqi-human-eval.timer --no-pager
+tail -n 3 "$RUN/trainer/metrics.jsonl"
+ls -lt "$RUN/trainer/eval/"
+journalctl --user -u junqi-human-train.service -u junqi-human-eval.service -n 30 --no-pager
+```
+
+需要人工维护时，在 `trainer/` 创建 `stop` 文件会让训练完成当轮并保存后退出。清除该文件再启动 `junqi-human-train.service` 即可从 `latest.pt` 接着跑。
 
 信念与搜索可以在稳定的行棋、布阵检查点上接入。四暗军棋的未公开棋子包括对家和两位对手，也包括身份不明的阵亡棋子。信念解码可预测其原始阵型，按各席库存和部署规则约束，并用公开轨迹回放验证。搜索的模拟席位各自读取采样世界中自己的棋种和公开事件。首个对照在同一冻结行棋上比较直接出手、规则约束采样加搜索、学习信念加搜索，同时测每步延迟。[Ataraxos 信念与搜索](https://arxiv.org/html/2511.07312v2#S3.SS5)
