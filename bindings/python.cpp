@@ -1,0 +1,435 @@
+#include "junqi/batch.hpp"
+#include "junqi/observation.hpp"
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace py = pybind11;
+
+namespace junqi {
+namespace {
+
+constexpr char kRuleset[] = "four-dark-v1";
+
+template <typename T>
+T exact_integer(py::handle value) {
+    if (PyBool_Check(value.ptr()) || !PyIndex_Check(value.ptr())) {
+        throw py::type_error("expected an integer");
+    }
+    const auto integer = py::reinterpret_steal<py::object>(PyNumber_Index(value.ptr()));
+    if (!integer) {
+        throw py::error_already_set();
+    }
+    return integer.cast<T>();
+}
+
+template <typename T>
+std::vector<T> integer_vector(py::iterable values) {
+    std::vector<T> output;
+    for (auto value : values) {
+        output.push_back(exact_integer<T>(value));
+    }
+    return output;
+}
+
+// Python owns all outputs, including arrays returned before the next step.
+template <typename T>
+py::array_t<T> copy_vector(std::span<const T> values) {
+    py::array_t<T> output(static_cast<py::ssize_t>(values.size()));
+    if (!values.empty()) {
+        std::copy(values.begin(), values.end(), output.mutable_data());
+    }
+    return output;
+}
+
+Seat observer(const Game& game) {
+    return game.done() ? game.first() : game.turn();
+}
+
+int visible_seat(Seat seat) {
+    return seat == kNoSeat ? -1 : static_cast<int>(seat);
+}
+
+int visible_cell(Cell cell) {
+    return cell == kNoCell ? -1 : static_cast<int>(cell);
+}
+
+void check_history_limit(std::size_t limit) {
+    if (limit > kMaxHistory) {
+        throw std::invalid_argument("history_limit exceeds MAX_HISTORY");
+    }
+}
+
+py::dict encode_observation(const Game& game, Seat viewer, std::size_t limit, bool canonical) {
+    const auto value = observe(game, viewer, limit, canonical);
+    py::array_t<std::int16_t> cells({static_cast<py::ssize_t>(kCells),
+                                    static_cast<py::ssize_t>(kCellFeatures)});
+    py::array_t<std::int16_t> history({static_cast<py::ssize_t>(limit),
+                                      static_cast<py::ssize_t>(kEventFeatures)});
+    std::copy(value.cells.begin(), value.cells.end(), cells.mutable_data());
+    if (limit > 0) {
+        std::copy(value.history.begin(), value.history.end(), history.mutable_data());
+    }
+    py::dict result;
+    result["cells"] = std::move(cells);
+    result["history"] = std::move(history);
+    result["global"] = copy_vector<std::int32_t>(value.global);
+    return result;
+}
+
+py::dict observe_batch(const Batch& batch, std::size_t limit, bool canonical) {
+    check_history_limit(limit);
+    const auto size = static_cast<py::ssize_t>(batch.games().size());
+    py::array_t<std::int16_t> cells({size, static_cast<py::ssize_t>(kCells),
+                                    static_cast<py::ssize_t>(kCellFeatures)});
+    py::array_t<std::int16_t> history({size, static_cast<py::ssize_t>(limit),
+                                      static_cast<py::ssize_t>(kEventFeatures)});
+    py::array_t<std::int32_t> global({size, static_cast<py::ssize_t>(kGlobalFeatures)});
+    for (py::ssize_t index = 0; index < size; ++index) {
+        const auto& game = batch.games()[index];
+        const auto value = observe(game, observer(game), limit, canonical);
+        std::copy(value.cells.begin(), value.cells.end(), cells.mutable_data(index));
+        if (limit > 0) {
+            std::copy(value.history.begin(), value.history.end(), history.mutable_data(index));
+        }
+        std::copy(value.global.begin(), value.global.end(), global.mutable_data(index));
+    }
+    py::dict result;
+    result["cells"] = std::move(cells);
+    result["history"] = std::move(history);
+    result["global"] = std::move(global);
+    return result;
+}
+
+void rotate_actions(std::span<ActionId> actions, int quarter_turns) {
+    if (actions.empty() || quarter_turns == 0) {
+        return;
+    }
+    for (auto& action : actions) {
+        action = transform_action(action, quarter_turns);
+    }
+    std::sort(actions.begin(), actions.end());
+}
+
+std::vector<ActionId> game_actions(const Game& game, bool canonical) {
+    auto actions = game.legal_actions();
+    if (canonical) {
+        rotate_actions(actions, -observer(game));
+    }
+    return actions;
+}
+
+LegalBatch batch_actions(const Batch& batch, bool canonical) {
+    auto actions = batch.legal_actions();
+    if (canonical) {
+        auto ids = std::span<ActionId>(actions.ids);
+        for (std::size_t index = 0; index < batch.games().size(); ++index) {
+            const auto begin = actions.offsets[index];
+            const auto size = actions.offsets[index + 1] - begin;
+            rotate_actions(ids.subspan(begin, size), -observer(batch.games()[index]));
+        }
+    }
+    return actions;
+}
+
+py::array_t<bool> game_mask(const Game& game, bool canonical) {
+    py::array_t<bool> result(kCells * kCells);
+    auto* values = result.mutable_data();
+    std::fill_n(values, kCells * kCells, false);
+    for (auto action : game_actions(game, canonical)) {
+        values[action] = true;
+    }
+    return result;
+}
+
+py::array_t<bool> batch_mask(const Batch& batch, bool canonical) {
+    const auto actions = batch_actions(batch, canonical);
+    const auto size = static_cast<py::ssize_t>(batch.games().size());
+    py::array_t<bool> result({size, static_cast<py::ssize_t>(kCells * kCells)});
+    for (py::ssize_t index = 0; index < size; ++index) {
+        auto* values = result.mutable_data(index);
+        std::fill_n(values, kCells * kCells, false);
+        for (auto offset = actions.offsets[index]; offset < actions.offsets[index + 1]; ++offset) {
+            values[actions.ids[offset]] = true;
+        }
+    }
+    return result;
+}
+
+void step_batch(Batch& batch, std::span<const ActionId> actions, bool canonical) {
+    if (!canonical) {
+        batch.step(actions);
+        return;
+    }
+    if (actions.size() != batch.games().size()) {
+        throw std::invalid_argument("expected one action per environment");
+    }
+    std::vector<ActionId> absolute;
+    absolute.reserve(actions.size());
+    for (std::size_t index = 0; index < actions.size(); ++index) {
+        const auto action = actions[index];
+        absolute.push_back(action == kNoAction ? kNoAction :
+                           transform_action(action, observer(batch.games()[index])));
+    }
+    batch.step(absolute);
+}
+
+Kind check_kind(int kind) {
+    if (kind < 0 || kind >= static_cast<int>(kKindCount)) {
+        throw std::invalid_argument("invalid piece kind ID");
+    }
+    return static_cast<Kind>(kind);
+}
+
+Layouts parse_layouts(py::sequence values) {
+    if (values.size() != kSeats) {
+        throw std::invalid_argument("expected four layouts");
+    }
+    Layouts layouts;
+    for (std::size_t seat = 0; seat < layouts.size(); ++seat) {
+        const auto row = values[seat].cast<py::sequence>();
+        if (row.size() != kLayoutSize) {
+            throw std::invalid_argument("expected 25 pieces per layout");
+        }
+        for (std::size_t index = 0; index < layouts[seat].size(); ++index) {
+            layouts[seat][index] = check_kind(exact_integer<int>(row[index]));
+        }
+    }
+    return layouts;
+}
+
+py::array_t<std::uint8_t> encode_layouts(const Layouts& layouts) {
+    py::array_t<std::uint8_t> result({static_cast<py::ssize_t>(kSeats),
+                                      static_cast<py::ssize_t>(kLayoutSize)});
+    auto output = result.mutable_unchecked<2>();
+    for (std::size_t seat = 0; seat < layouts.size(); ++seat) {
+        for (std::size_t index = 0; index < layouts[seat].size(); ++index) {
+            output(seat, index) = static_cast<std::uint8_t>(layouts[seat][index]);
+        }
+    }
+    return result;
+}
+
+py::array_t<std::int16_t> encode_edges(const std::array<std::vector<Cell>, kCells>& graph) {
+    std::vector<std::array<std::int16_t, 2>> edges;
+    for (int src = 0; src < kCells; ++src) {
+        for (const auto dst : graph[src]) {
+            if (src < dst) {
+                edges.push_back({static_cast<std::int16_t>(src), dst});
+            }
+        }
+    }
+    py::array_t<std::int16_t> result({static_cast<py::ssize_t>(edges.size()), py::ssize_t{2}});
+    auto output = result.mutable_unchecked<2>();
+    for (std::size_t index = 0; index < edges.size(); ++index) {
+        output(index, 0) = edges[index][0];
+        output(index, 1) = edges[index][1];
+    }
+    return result;
+}
+
+py::dict encode_board() {
+    const auto& board = Board::get();
+    py::array_t<std::int16_t> coordinates({py::ssize_t{kCells}, py::ssize_t{2}});
+    py::array_t<std::int16_t> rotations({py::ssize_t{kSeats}, py::ssize_t{kCells}});
+    py::array_t<std::uint8_t> deployment({py::ssize_t{kSeats},
+                                          static_cast<py::ssize_t>(kLayoutSize)});
+    py::array_t<std::uint8_t> terrain(kCells);
+    auto xy = coordinates.mutable_unchecked<2>();
+    auto rotate = rotations.mutable_unchecked<2>();
+    auto placement = deployment.mutable_unchecked<2>();
+    for (int cell = 0; cell < kCells; ++cell) {
+        xy(cell, 0) = static_cast<std::int16_t>(board.coordinates[cell].x);
+        xy(cell, 1) = static_cast<std::int16_t>(board.coordinates[cell].y);
+        *terrain.mutable_data(cell) = static_cast<std::uint8_t>(board.terrain[cell]);
+        for (int turn = 0; turn < kSeats; ++turn) {
+            rotate(turn, cell) = board.rotate(static_cast<Cell>(cell), turn);
+        }
+    }
+    for (Seat seat = 0; seat < kSeats; ++seat) {
+        const auto cells = board.deployment_cells(seat);
+        for (std::size_t index = 0; index < cells.size(); ++index) {
+            placement(seat, index) = cells[index];
+        }
+    }
+    py::dict result;
+    result["coordinates"] = std::move(coordinates);
+    result["terrain"] = std::move(terrain);
+    result["rotations"] = std::move(rotations);
+    result["deployment_cells"] = std::move(deployment);
+    result["road_edges"] = encode_edges(board.road);
+    result["rail_edges"] = encode_edges(board.rail);
+    return result;
+}
+
+py::dict snapshot(const Game& game) {
+    const auto& state = game.state();
+    py::array_t<std::int16_t> board({py::ssize_t{kCells}, py::ssize_t{2}});
+    auto contents = board.mutable_unchecked<2>();
+    for (int cell = 0; cell < kCells; ++cell) {
+        const auto piece = state.board[cell];
+        contents(cell, 0) = visible_seat(piece.seat);
+        contents(cell, 1) = piece.kind == Kind::Unknown ? -1 : static_cast<int>(piece.kind);
+    }
+    py::dict result;
+    result["board"] = std::move(board);
+    result["alive"] = state.alive;
+    std::array<int, kSeats> flags;
+    std::transform(state.revealed_flags.begin(), state.revealed_flags.end(), flags.begin(), visible_cell);
+    result["revealed_flags"] = flags;
+    result["moved"] = state.moved.to_string();
+    result["known_engineer"] = state.known_engineer.to_string();
+    result["turn"] = visible_seat(game.turn());
+    result["first"] = game.first();
+    result["ply"] = state.ply;
+    result["quiet_plies"] = state.quiet_plies;
+    result["done"] = state.done;
+    result["winner"] = state.winner;
+    return result;
+}
+
+py::dict record(const Game& game) {
+    std::vector<ActionId> actions;
+    actions.reserve(game.history().size());
+    for (const auto& event : game.history()) {
+        actions.push_back(action_id(event.move));
+    }
+    py::dict result;
+    result["ruleset"] = kRuleset;
+    result["layouts"] = encode_layouts(game.layouts());
+    result["first"] = game.first();
+    result["actions"] = copy_vector<ActionId>(actions);
+    return result;
+}
+
+}  // namespace
+}  // namespace junqi
+
+PYBIND11_MODULE(_junqi, module) {
+    using namespace junqi;
+    module.doc() = "Four-dark Junqi engine and batched player interfaces";
+    module.attr("RULESET") = kRuleset;
+    module.attr("CELLS") = kCells;
+    module.attr("SEATS") = kSeats;
+    module.attr("KINDS") = kKindCount;
+    module.attr("INVENTORY") = py::tuple(py::cast(kInventory));
+    module.attr("LAYOUT_SIZE") = kLayoutSize;
+    module.attr("MAX_HISTORY") = kMaxHistory;
+    module.attr("NO_ACTION") = kNoAction;
+    module.def("action_id", [](py::handle src, py::handle dst) {
+        return action_id({exact_integer<Cell>(src), exact_integer<Cell>(dst)});
+    },
+               py::arg("src"), py::arg("dst"));
+    module.def("decode_action", [](py::handle action) {
+        const auto move = decode_action(exact_integer<ActionId>(action));
+        return py::make_tuple(move.src, move.dst);
+    }, py::arg("action"));
+    module.def("transform_action", [](py::handle action, int quarter_turns) {
+        return transform_action(exact_integer<ActionId>(action), quarter_turns);
+    }, py::arg("action"), py::arg("quarter_turns"));
+    module.def("board", &encode_board);
+    module.def("deployment_mask", [](Seat seat, py::iterable prefix) {
+        std::vector<Kind> kinds;
+        for (auto value : prefix) {
+            kinds.push_back(check_kind(exact_integer<int>(value)));
+        }
+        return deployment_mask(seat, kinds);
+    }, py::arg("seat"), py::arg("prefix"));
+
+    py::class_<Game>(module, "Game")
+        .def(py::init([](std::uint64_t seed, Seat first) { return Game::random(seed, first); }),
+             py::arg("seed") = 0, py::arg("first") = 0)
+        .def("reset", [](Game& game, std::uint64_t seed, Seat first) {
+            game = Game::random(seed, first);
+        }, py::arg("seed"), py::arg("first") = 0)
+        .def_property_readonly("turn", [](const Game& game) { return visible_seat(game.turn()); })
+        .def_property_readonly("done", &Game::done)
+        .def_property_readonly("winner", &Game::winner)
+        .def_property_readonly("ply", &Game::ply)
+        .def("observe", [](const Game& game, std::size_t limit, bool canonical) {
+            return encode_observation(game, observer(game), limit, canonical);
+        }, py::arg("history_limit") = 40, py::arg("canonical") = false)
+        .def("legal_actions", [](const Game& game, bool canonical) {
+            return copy_vector<ActionId>(game_actions(game, canonical));
+        }, py::arg("canonical") = false)
+        .def("legal_mask", &game_mask, py::arg("canonical") = false)
+        .def("step", [](Game& game, py::handle input, bool canonical) {
+            auto action = exact_integer<ActionId>(input);
+            if (canonical && action != kNoAction) {
+                action = transform_action(action, observer(game));
+            }
+            game.step(action);
+        }, py::arg("action"), py::arg("canonical") = false);
+
+    py::class_<Batch>(module, "Batch")
+        .def(py::init<std::size_t, std::uint64_t>(), py::arg("size"), py::arg("seed") = 0)
+        .def("__len__", [](const Batch& batch) { return batch.games().size(); })
+        .def("reset", py::overload_cast<std::uint64_t>(&Batch::reset), py::arg("seed"))
+        .def("reset_at", &Batch::reset_at, py::arg("index"), py::arg("seed"), py::arg("first") = 0)
+        .def("observe", &observe_batch, py::arg("history_limit") = 40, py::arg("canonical") = false)
+        .def("legal_actions", [](const Batch& batch, bool canonical) {
+            const auto values = batch_actions(batch, canonical);
+            return py::make_tuple(copy_vector<ActionId>(values.ids),
+                                  copy_vector<std::int64_t>(values.offsets));
+        }, py::arg("canonical") = false)
+        .def("legal_mask", &batch_mask, py::arg("canonical") = false)
+        .def("step", [](Batch& batch, py::iterable actions, bool canonical) {
+            using ActionArray = py::array_t<ActionId, py::array::c_style>;
+            if (py::isinstance<py::array>(actions) && actions.cast<py::array>().ndim() != 1) {
+                throw std::invalid_argument("actions must be one-dimensional");
+            }
+            if (ActionArray::check_(actions)) {
+                const auto values = py::reinterpret_borrow<ActionArray>(actions);
+                if (reinterpret_cast<std::uintptr_t>(values.data()) % alignof(ActionId) == 0) {
+                    step_batch(batch, {values.data(), static_cast<std::size_t>(values.size())}, canonical);
+                    return;
+                }
+            }
+            step_batch(batch, integer_vector<ActionId>(actions), canonical);
+        }, py::arg("actions"), py::arg("canonical") = false);
+
+    module.def("_observe_for", &encode_observation, py::arg("game"), py::arg("seat"),
+               py::arg("history_limit") = 40, py::arg("canonical") = false);
+    module.def("_random_layouts", [](std::uint64_t seed) { return encode_layouts(random_layouts(seed)); },
+               py::arg("seed"));
+    module.def("_game_from_layouts", [](py::sequence layouts, Seat first) {
+        return Game(parse_layouts(layouts), first);
+    }, py::arg("layouts"), py::arg("first") = 0);
+    module.def("_reset_layouts", [](Batch& batch, py::sequence layouts) {
+        std::vector<Layouts> parsed;
+        parsed.reserve(layouts.size());
+        for (auto layout : layouts) {
+            parsed.push_back(parse_layouts(layout.cast<py::sequence>()));
+        }
+        batch.reset(parsed);
+    }, py::arg("batch"), py::arg("layouts"));
+    module.def("_fork", [](const Batch& batch, py::iterable indices) {
+        return batch.fork(integer_vector<std::size_t>(indices));
+    }, py::arg("batch"), py::arg("indices"));
+    module.def("_snapshot", &snapshot, py::arg("game"));
+    module.def("_snapshot_at", [](const Batch& batch, std::size_t index) {
+        return snapshot(batch.games().at(index));
+    }, py::arg("batch"), py::arg("index"));
+    module.def("_record", &record, py::arg("game"));
+    module.def("_record_at", [](const Batch& batch, std::size_t index) {
+        return record(batch.games().at(index));
+    }, py::arg("batch"), py::arg("index"));
+    module.def("_replay", [](py::sequence layouts, Seat first, py::iterable actions,
+                              std::string_view ruleset) {
+        if (ruleset != kRuleset) {
+            throw std::invalid_argument("unsupported replay ruleset");
+        }
+        Game game(parse_layouts(layouts), first);
+        for (auto action : actions) {
+            game.step(exact_integer<ActionId>(action));
+        }
+        return game;
+    }, py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset);
+}

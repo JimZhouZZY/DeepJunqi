@@ -1,0 +1,48 @@
+#pragma once
+
+#include "junqi/engine.hpp"
+
+namespace junqi {
+
+inline constexpr std::size_t kCellFeatures = 8;
+inline constexpr std::size_t kEventFeatures = 10;
+inline constexpr std::size_t kGlobalFeatures = 12;
+inline constexpr std::size_t kMaxHistory = 4096;
+
+// PlayerView contains the facts that may be exposed to the policy for one seat.
+struct VisibleCell {
+    int owner{-1};
+    int own_kind{-1};
+    int public_kind{-1};
+    bool has_moved{};
+    bool known_engineer{};
+};
+
+struct PlayerView {
+    std::array<VisibleCell, kCells> board;
+    std::span<const Event> events;
+    Seat viewer;
+    Seat turn;
+    Seat first;
+    unsigned ply;
+    unsigned quiet_plies;
+    bool done;
+    int winner;
+    std::array<bool, kSeats> alive;
+};
+
+// The view borrows the event log. Use it before mutating or destroying the game.
+PlayerView player_view(const Game& game, Seat viewer);
+
+struct Observation {
+    std::array<std::int16_t, kCells * kCellFeatures> cells;
+    std::vector<std::int16_t> history;
+    std::array<std::int32_t, kGlobalFeatures> global;
+    bool operator==(const Observation&) const = default;
+};
+
+Observation observe(const PlayerView& view, std::size_t history_limit = 40, bool canonical = false);
+Observation observe(const Game& game, Seat viewer, std::size_t history_limit = 40,
+                    bool canonical = false);
+
+}  // namespace junqi
