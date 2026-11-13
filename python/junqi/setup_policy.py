@@ -13,6 +13,20 @@ from . import KINDS, LAYOUT_SIZE, RULESET, SEATS, Kind, board, deployment_mask, 
 FORMAT = "junqi-setup-v1"
 
 
+def load_setup_policy(path, device="cpu"):
+    path = Path(path)
+    if path.suffix.lower() == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("format") == FORMAT:
+            return SetupPolicy.from_data(data)
+        from .human_layouts import HumanLayoutPolicy
+
+        return HumanLayoutPolicy.from_data(data)
+    from .ataraxos_setup import AtaraxosSetupPolicy
+
+    return AtaraxosSetupPolicy.load(path, device=device)
+
+
 @lru_cache(maxsize=1)
 def _geometry():
     # Deployment slots are rotation-invariant and stay in seat-local order.
@@ -117,7 +131,10 @@ class SetupPolicy:
 
     @classmethod
     def load(cls, path):
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    @classmethod
+    def from_data(cls, data):
         if (not isinstance(data, dict) or data.get("format") != FORMAT
                 or data.get("ruleset") != RULESET):
             raise ValueError("incompatible deployment policy format or ruleset")

@@ -1,0 +1,101 @@
+# Ataraxos 规格的军棋训练
+
+本路线以经典 Stratego 的 Ataraxos 为架构参照。军棋规则、合法动作和可见信息由 `four-dark-v1` 裁判提供。已有小模型用于冷启动和冻结评测。
+
+| 模块 | 四暗军棋 | Ataraxos 经典 Stratego |
+| --- | --- | --- |
+| 行棋 | 14,592,003 参数，8 层预归一化 Transformer 编码器，宽度 384，8 头，FFN 1536 | 约 1,470 万参数，规格相同 |
+| 布阵 | 12,638,224 参数，4 层预归一化因果 Transformer，宽度 512，8 头，FFN 2048 | 约 1,260 万参数，规格相同 |
+
+行棋将 129 个格和一个胜和负值 token 作为输入，使用学习的绝对位置编码和源格、目标格的查询与键乘积。策略只对当前席位的合法走法评分。输入包含最近 32 个公开事件和随存活棋子移动的候选身份。候选身份按席位分别维护，由本席位棋子等级和公开事件推出。在复盘的第 314 步，南方观测仍保留目标可能是军长、司令或地雷，队友视角不共享该条私有证据。
+
+布阵按 25 个合法位置顺序采样。引擎排除违反棋种数量和落子限制的选项，采样使用镜像对称。训练以冻结行棋模型打换边赛，使用前缀胜和负、条件熵与 PPO。行棋按同席位后续决策计算 λ 回报，优势用 0.5、胜和负目标用 0.8。PPO 默认保留绝对优势至少 0.01 且位于最高四分位的样本，约束策略偏离采样策略和合法走法先验。
+
+本轮复用现有完整对局采样器。布阵和行棋通过交替冻结、更新来交换数据，行棋采用一轮 PPO 和适配短跑预算的线性退火。冷启动可用本项目已有策略做行为模仿。这一版实现了行棋、布阵与确定性的棋子身份约束。论文中的独立自回归信念网络、搜索和 EMA 尚待移植。[Ataraxos 补充材料 S2–S3](https://arxiv.org/html/2511.07312v2#S2)
+
+## Titan 运行
+
+沿用 [Titan 环境](titan-training.md#环境)。重新编译 C++ 引擎后，检查 Python 观测包含 `piece_support`。本轮使用 TITAN Xp 的 FP32。
+
+```sh
+cd ~/code/junqi
+PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
+export PYTHONPATH="$PWD/python:$PWD/build:$PWD/.junqi-tools"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
+BASE=runs/titan-four-20261113/blueprint
+RUN=runs/titan-ataraxos-20261113
+REPRO=runs/titan-ataraxos-reproduction
+
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.ataraxos_setup \
+  --output "$REPRO/setup-main.pt" --checkpoint "$BASE/move.pt" --opponent "$BASE/move.pt" \
+  --teacher-setup "$BASE/setup.json" --imitation-layouts 8192 --opponent-setup "$BASE/setup.json" \
+  --device cuda --iterations 8 --pairs 96 --batch-size 96 --minibatch 128 --epochs 3 \
+  --seed 2026111353 --checkpoint-every 4 --max-seconds 300
+
+CUDA_VISIBLE_DEVICES=0,1,2,3 "$PYTHON" -m torch.distributed.run --standalone \
+  --nproc-per-node=4 -m junqi.training --architecture ataraxos --device cuda --threads 1 \
+  --output-dir "$REPRO/move-pilot" --envs 16 --minibatch 128 --updates 24 --max-seconds 480 \
+  --checkpoint-every 4 --seed 2026111354 --teacher "$BASE/move.pt" --imitation-updates 8 \
+  --opponent "$BASE/move.pt" --setup-policy "$REPRO/setup-main_0008.pt" --random-setup-fraction .25 \
+  --damping .025 --damping-updates 24 --lr-decay-updates 24 --lr-end .00003
+```
+
+`--resume` 恢复同一配置和优化器状态，行棋应保留原来的四个进程。用更新后的冻结阵型或对手开下一轮时，布阵用 `--initial`，行棋用 `--warm-start`，写入新的目录。行棋检查点的 `latest.pt` 含优化器状态，可以恢复。评测和对弈均接受新旧行棋检查点和新旧布阵文件。
+
+```sh
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+  --candidate "$RUN/move-pilot/checkpoint_0024.pt" --opponent "$BASE/move.pt" \
+  --opponent railguard --device cuda --pairs 128 --batch-size 128 --seed 2026111397 \
+  --diagnostics --output "$RUN/eval-move-final.json"
+```
+
+省略布阵参数时，双方均用引擎随机布阵。加入 `--candidate-setup` 和 `--opponent-setup` 可以测整套策略，也可以令双方使用同一个行棋检查点来单独测布阵。
+
+## 首轮短跑
+
+在 Titan 上，行棋主跑使用 4 张 TITAN Xp 和每卡 16 个环境。8 次模仿更新和 16 次 PPO 更新共 1,536 局、499,098 步。PPO 阶段吞吐中位数为 2,128 步/秒，显存实测约 3.4 GiB/卡。第 24 次更新的检查点已在四卡上恢复并完成第 25 次更新。
+
+用种子 `2026111397` 各评 256 局换边赛，双方随机布阵。
+
+| 候选 | 对手 | 胜 / 和 / 负 | 得分 |
+| --- | --- | ---: | ---: |
+| 模仿后 | 旧版行棋 | 66 / 2 / 188 | 26.2% |
+| PPO 后 | 旧版行棋 | 100 / 16 / 140 | 42.2% |
+| PPO 后 | 模仿后行棋 | 163 / 14 / 79 | 66.4% |
+| PPO 后 | `railguard` | 120 / 105 / 31 | 67.4% |
+
+布阵主跑模仿了 8,192 个阵型，再用冻结的旧行棋策略完成 8 次 PPO 更新，共 1,536 局。换边评测固定双方行棋均用旧模型。第 8 次更新的布阵对旧布阵得分 44.1%（216 / 20 / 276），对随机布阵得分 51.5%（255 / 17 / 240），每组 512 局。大型布阵模型仍需通过与更新后的行棋模型交替训练验证。
+
+续跑从第 24 次更新热启动，四卡各 24 个环境，完成 40 次 PPO 更新、3,840 局、771,338 步，用时 385.7 秒（采样与优化合计）。续跑前后两阶段累计 5,376 局、1,270,436 步。用引擎随机布阵、同一批 256 局换边赛，续跑末尾对旧版行棋得分 68.9%（150 / 53 / 53），对 `railguard` 得分 65.0%（79 / 175 / 2），对首轮 PPO 检查点 256 局均因连续 70 步无交战判和。续跑训练中 2,813 局判和，占 73.3%。冻结检查点与日志保存于 `move-pilot/` 和 `move-continuation/`。
+
+## 人类阵型下的行棋训练
+
+后续行棋训练从用户提供的 QQ 军棋阵型库抽取开局，每席独立抽样。训练使用 `--setup-policy` 指向训练集 JSON，并令 `--random-setup-fraction 0`，所有席位均从阵型库采样。评测使用 `--shared-setup` 指向留出集 JSON，每对换边赛保留完全相同的四席阵型和先手。布阵 Transformer 已实现并验收，可在后续需要学习阵型时恢复使用。
+
+压缩包中 11,146 份 `.jql` 通过合法性检查。首批选取标有「双明四暗专用」的 3,832 份，去除完全重复后保留 2,923 个有方向的阵型。左右镜像会交换上手侧和下手侧，因此原档中的两个方向各自保留，每席直接从原始方向均匀抽取。切分时用种子 `2026111398` 将互为镜像的两条记录放在同一侧，防止训练集与留出集互相泄漏。训练集有 2,624 个阵型，留出集有 299 个。不同组仍可能是同一阵型系列的变体。[JQL 字节格式](https://www.10100.com/article/146902045)
+
+续跑结束后用这批留出阵型评测，每行 128 局换边赛，种子 `2026111399`。两个检查点此前均未使用该数据库训练。得分为胜局比例加半数和局比例。
+
+| 对手 | 首轮 PPO 得分 | 续跑末尾胜 / 和 / 负 | 续跑末尾得分 |
+| --- | ---: | ---: | ---: |
+| 旧版行棋 | 50.8% | 70 / 34 / 24 | 68.0% |
+| `railguard` | 59.0% | 31 / 95 / 2 | 61.3% |
+
+在人类阵型评测中，续跑末尾对 `railguard` 的无交战折返率为 12.1%，首轮 PPO 检查点为 3.6%。对 `railguard` 的胜局由 47 局降为 31 局，失利减少主要伴随和棋增加。选下一轮起点时需把胜局、和局和折返率一起看。
+
+```sh
+HUMAN="$RUN/human-layouts"
+"$PYTHON" -m junqi.human_layouts "$EXTRACTED_JQL_DIRECTORY" --archive "$SOURCE_ARCHIVE" \
+  --train-output "$HUMAN/train.json" --holdout-output "$HUMAN/holdout.json" \
+  --report "$HUMAN/import-report.json" --seed 2026111398
+
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+  --candidate "$RUN/move-continuation/latest.pt" --opponent "$BASE/move.pt" \
+  --shared-setup "$HUMAN/holdout.json" --device cuda --pairs 64 --batch-size 64 \
+  --seed 2026111399 --diagnostics --output "$RUN/eval-human-recheck.json"
+```
+
+以实测 2,128 步/秒计，四卡连续 3 小时约能采集 2,300 万全局步。若每局平均 350 步，相当于约 6.5 万局。该估计来自本轮短跑，人类阵型下的平均局长和吞吐待实测。当前仅运行短跑。后续长跑可用 `tmux` 分段，每 20–30 分钟以固定阵型和种子评测冻结旧模型、先前大模型、`railguard` 和 `strategic`。评测同时记录胜和负、折返和无交战判和，并用独立种子复测选出的模型。
+
+信念与搜索可以在稳定的行棋、布阵检查点上接入。四暗军棋的未公开棋子包括对家和两位对手，也包括身份不明的阵亡棋子。信念解码可预测其原始阵型，按各席库存和部署规则约束，并用公开轨迹回放验证。搜索的模拟席位各自读取采样世界中自己的棋种和公开事件。首个对照在同一冻结行棋上比较直接出手、规则约束采样加搜索、学习信念加搜索，同时测每步延迟。[Ataraxos 信念与搜索](https://arxiv.org/html/2511.07312v2#S3.SS5)

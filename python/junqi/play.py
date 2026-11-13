@@ -61,8 +61,8 @@ def main():
     def load_setup(path):
         if path is None:
             return None
-        from .setup_policy import SetupPolicy
-        return SetupPolicy.load(path)
+        from .setup_policy import load_setup_policy
+        return load_setup_policy(path, args.device)
 
     try:
         names = [getattr(args, side) for side in sides]

@@ -12,10 +12,25 @@ from . import CELLS, KINDS, MAX_HISTORY, NO_ACTION, SEATS, board
 
 def tensor_observation(observation, device):
     """Copy numeric observation arrays to the model device without expanding dtypes."""
-    return {
+    tensors = {
         key: torch.as_tensor(observation[key], device=device)
         for key in ("cells", "history", "global")
     }
+    if "piece_support" in observation:
+        tensors["piece_support"] = torch.as_tensor(
+            np.asarray(observation["piece_support"], dtype=np.int32), device=device
+        )
+    return tensors
+
+
+def make_move_network(architecture="graph", **config):
+    if architecture == "graph":
+        return PolicyValueNet(**config)
+    if architecture == "ataraxos":
+        from .ataraxos_move import AtaraxosMoveNet
+
+        return AtaraxosMoveNet(**config)
+    raise ValueError(f"unknown move architecture: {architecture}")
 
 
 def pad_legal(ids, offsets):

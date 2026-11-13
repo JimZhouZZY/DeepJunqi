@@ -16,7 +16,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from junqi import Batch, CELLS, NO_ACTION, RULESET, SEATS, judge
 from junqi.heuristics import HEURISTICS, choose_heuristic
-from junqi.policy import PolicyValueNet, pad_legal, sample_actions, tensor_observation
+from junqi.policy import make_move_network, pad_legal, sample_actions, tensor_observation
 
 
 CHECKPOINT_VERSION = 1
@@ -43,6 +43,11 @@ class Config:
     lr_end: float = 3e-4
     lr_decay_updates: int = 0
     setup_policy: str = ""
+    architecture: str = "graph"
+    transformer_depth: int = 8
+    transformer_heads: int = 8
+    advantage_quantile: float = 0.75
+    random_setup_fraction: float = 0.0
 
 
 class TimeBudgetReached(Exception):
@@ -109,19 +114,24 @@ class Rollout:
     def __init__(self):
         self.chunks = []
 
-    def add(self, obs, ids, offsets, environment, seats, local_indices, logprobs, behavior=None):
+    def add(self, obs, ids, offsets, environment, seats, local_indices, logprobs, behavior=None,
+            outcome_probs=None):
         self.chunks.append((obs, ids, np.diff(offsets), environment, seats, local_indices, logprobs,
-                            behavior))
+                            behavior, outcome_probs))
 
     def finish(self, absolute_winner):
-        obs, ids, lengths, environments, seats, indices, logprobs, behavior = zip(*self.chunks)
+        obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes = zip(*self.chunks)
         self.obs = {key: np.concatenate([chunk[key] for chunk in obs]) for key in obs[0]}
         self.ids = np.concatenate(ids)
         self.offsets = np.concatenate(([0], np.cumsum(np.concatenate(lengths))))
         self.indices = np.concatenate(indices)
         self.logprobs = np.concatenate(logprobs)
         self.behavior = np.concatenate(behavior) if behavior[0] is not None else None
-        self.targets = team_targets(absolute_winner, np.concatenate(environments), np.concatenate(seats))
+        env, seat = np.concatenate(environments), np.concatenate(seats)
+        self.targets = team_targets(absolute_winner, env, seat)
+        self.outcome_probs = np.concatenate(outcomes) if outcomes[0] is not None else None
+        if self.outcome_probs is not None:
+            self.trajectories = env * SEATS + seat
         self.chunks.clear()
 
     def __len__(self):
@@ -140,11 +150,16 @@ def check_deadline(deadline):
 
 
 def collect(model, config, rng, device, imitation=False, deadline=None,
-            opponent=None, setup=None):
+            opponent=None, setup=None, teacher=None):
     """Freeze one policy for one batch of complete games, with no mid-episode resets."""
     batch = Batch(config.envs, seed=int(rng.integers(2**63, dtype=np.int64)))
     if setup is not None:
-        judge.reset_layouts(batch, setup.sample_layouts(rng, config.envs))
+        layouts = setup.sample_layouts(rng, config.envs)
+        if config.random_setup_fraction:
+            random_games = round(config.envs * config.random_setup_fraction)
+            for index in rng.choice(config.envs, random_games, replace=False):
+                layouts[index] = judge.random_layouts(int(rng.integers(2**63, dtype=np.int64)))
+        judge.reset_layouts(batch, layouts)
     first = np.arange(config.envs) % SEATS
     # -1 means both teams use the learner. Otherwise only the other team learns.
     opponent_team = np.full(config.envs, -1)
@@ -155,10 +170,13 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
     model.eval()
 
     with torch.inference_mode():
+        other = teacher if imitation else opponent
+        history_limit = max(config.history_limit, getattr(other, "history_length", 0))
         while True:
             check_deadline(deadline)
-            history_limit = max(config.history_limit, getattr(opponent, "history_length", 0))
             obs = batch.observe(history_limit=history_limit, canonical=True)
+            if config.architecture == "ataraxos" and "piece_support" not in obs:
+                raise RuntimeError("Ataraxos training requires the rebuilt Junqi engine with piece_support")
             global_features = obs["global"]
             active = global_features[:, 4] == 0
             if not active.any():
@@ -192,14 +210,24 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
                 learner_ids, learner_offsets = subset_legal(ids, offsets, learner_rows)
                 legal = pad_legal(learner_ids, learner_offsets)
                 behavior = None
+                outcome_probs = None
                 if imitation:
-                    selected = choose_heuristic(config.teacher, learner_obs, learner_ids, learner_offsets, rng)
+                    if teacher is None:
+                        selected = choose_heuristic(config.teacher, learner_obs, learner_ids, learner_offsets, rng)
+                    else:
+                        teacher_obs = (subset_observation(obs, learner_rows)
+                                       if history_limit != config.history_limit else learner_obs)
+                        selected = teacher(teacher_obs, learner_ids, learner_offsets, rng)
                     indices = np.argmax(legal == selected[:, None], axis=1)
                     logprobs = np.zeros(len(indices), dtype=np.float32)
                 else:
                     inputs = tensor_observation(learner_obs, device)
                     legal_tensor = torch.from_numpy(legal).to(device)
-                    logits, _ = model(inputs, legal_tensor)
+                    if config.architecture == "ataraxos":
+                        logits, outcome_logits = model(inputs, legal_tensor, return_outcome_logits=True)
+                        outcome_probs = F.softmax(outcome_logits, dim=1).cpu().numpy()
+                    else:
+                        logits, _ = model(inputs, legal_tensor)
                     moves, local, log_prob = sample_actions(logits, legal_tensor)
                     selected = moves.cpu().numpy()
                     indices = local.cpu().numpy()
@@ -208,7 +236,7 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
                         behavior = F.log_softmax(logits, dim=1)[legal_tensor >= 0].cpu().numpy()
                 actions[learner_rows] = selected
                 rollout.add(learner_obs, learner_ids, learner_offsets, learner_rows,
-                            seats[learner_rows], indices, logprobs, behavior)
+                            seats[learner_rows], indices, logprobs, behavior, outcome_probs)
             batch.step(actions, canonical=True)
             plies += int(active.sum())
 
@@ -251,6 +279,44 @@ def estimate_advantages(model, rollout, minibatch, device, workers):
     return (advantages - mean) / max(std, 1e-6)
 
 
+def ataraxos_returns(rollout):
+    """Bootstrap from the next decision of the same seat, or the terminal team outcome."""
+    terminal = np.eye(3, dtype=np.float32)[rollout.targets.astype(np.intp) + 1]
+    value_target = np.empty_like(terminal)
+    advantages = np.empty(len(terminal), dtype=np.float32)
+    size = int(rollout.trajectories.max()) + 1
+    next_index = np.full(size, -1, dtype=np.intp)
+    scalar_return = np.empty_like(advantages)
+    predicted = rollout.outcome_probs[:, 2] - rollout.outcome_probs[:, 0]
+    for row in range(len(terminal) - 1, -1, -1):
+        trajectory = rollout.trajectories[row]
+        successor = next_index[trajectory]
+        if successor < 0:
+            value_target[row] = terminal[row]
+            scalar_return[row] = rollout.targets[row]
+        else:
+            value_target[row] = .2 * rollout.outcome_probs[successor] + .8 * value_target[successor]
+            scalar_return[row] = .5 * (predicted[successor] + scalar_return[successor])
+        advantages[row] = scalar_return[row] - predicted[row]
+        next_index[trajectory] = row
+    return advantages, value_target
+
+
+def ataraxos_training_rows(advantages, quantile, workers):
+    magnitudes = np.abs(advantages)
+    if workers.size == 1:
+        threshold = float(np.quantile(magnitudes, quantile))
+    else:
+        size, = workers.reduce((len(magnitudes),), dist.ReduceOp.MAX, torch.int64)
+        padded = torch.full((size,), -1.0, device=workers.device, dtype=torch.float32)
+        padded[:len(magnitudes)] = torch.from_numpy(magnitudes).to(workers.device)
+        gathered = [torch.empty_like(padded) for _ in range(workers.size)]
+        dist.all_gather(gathered, padded)
+        samples = torch.cat(gathered)
+        threshold = float(torch.quantile(samples[samples >= 0], quantile))
+    return np.flatnonzero(magnitudes >= max(.01, threshold))
+
+
 def source_uniform_log_prior(legal, dtype):
     # Equal probability for each movable piece, then uniform over its legal destinations.
     valid = legal >= 0
@@ -277,26 +343,44 @@ def anneal(initial, final, horizon, update):
 def optimize(model, learner, optimizer, rollout, config, rng, workers, update, imitation=False,
              deadline=None):
     device = workers.device
-    common_samples, = workers.reduce((len(rollout),), dist.ReduceOp.MIN, torch.int64)
+    categorical = config.architecture == "ataraxos"
+    rows_for_training = np.arange(len(rollout))
     damping = anneal(config.damping, 0.0, config.damping_updates, update)
     lr = anneal(config.lr, config.lr_end, config.lr_decay_updates, update)
     for group in optimizer.param_groups:
         group["lr"] = lr
     if not imitation:
-        advantages = estimate_advantages(model, rollout, config.minibatch, device, workers)
+        if categorical:
+            advantages, value_target = ataraxos_returns(rollout)
+            rows_for_training = ataraxos_training_rows(advantages, config.advantage_quantile, workers)
+        else:
+            advantages = estimate_advantages(model, rollout, config.minibatch, device, workers)
+    common_samples, = workers.reduce((len(rows_for_training),), dist.ReduceOp.MIN, torch.int64)
+    stats = {"used_samples": common_samples * workers.size, "lr": lr, "damping": damping}
+    if not common_samples:
+        return {**stats, "skipped_update": True}
     learner.train()
     losses = []
     for _ in range(config.epochs):
         # A rank with extra games contributes a uniform subset each epoch so
         # every rank executes the same number and size of optimizer batches.
-        indices = rng.permutation(len(rollout))[:common_samples]
+        indices = rng.permutation(rows_for_training)[:common_samples]
         for start in range(0, len(indices), config.minibatch):
             check_deadline(deadline)
             rows = indices[start:start + config.minibatch]
             obs, legal = rollout.inputs(rows, device)
             actions = torch.from_numpy(rollout.indices[rows]).long().to(device)
-            target = torch.from_numpy(rollout.targets[rows]).to(device)
-            logits, values = learner(obs, legal)
+            if categorical:
+                logits, values = learner(obs, legal, return_outcome_logits=True)
+                if imitation:
+                    target = F.one_hot(torch.from_numpy(rollout.targets[rows]).long().to(device) + 1, 3)
+                else:
+                    target = torch.from_numpy(value_target[rows]).to(device)
+                value_loss = -(target * F.log_softmax(values, dim=1)).sum(dim=1).mean()
+            else:
+                target = torch.from_numpy(rollout.targets[rows]).to(device)
+                logits, values = learner(obs, legal)
+                value_loss = F.mse_loss(values, target)
             logprobs = F.log_softmax(logits, dim=-1)
             selected = logprobs.gather(1, actions[:, None]).squeeze(1)
             probs = logprobs.exp()
@@ -317,15 +401,16 @@ def optimize(model, learner, optimizer, rollout, config, rng, workers, update, i
                 if config.target_kl > 0:
                     behavior = behavior_logprobs(rollout, rows, legal, device)
                     kl_behavior = (probs * (finite_logprobs - behavior)).sum(1).mean()
-            value_loss = F.mse_loss(values, target)
-            # Preserve the teacher's actor-only objective. The zero multiple
-            # keeps DDP's value-head hooks active in this stage.
+            # Legacy imitation is actor-only, but its value head still needs
+            # a gradient hook when DDP synchronizes the model.
             loss = policy_loss - config.entropy * entropy
             if imitation:
-                if workers.size > 1:
+                if categorical:
+                    loss = loss + 0.5 * value_loss
+                elif workers.size > 1:
                     loss = loss + 0.0 * value_loss
             else:
-                loss = loss + 0.5 * value_loss + config.target_kl * kl_behavior
+                loss = loss + (1.0 if categorical else 0.5) * value_loss + config.target_kl * kl_behavior
                 if damping > 0:
                     log_prior = source_uniform_log_prior(legal, probs.dtype)
                     loss = loss + damping * (probs * (finite_logprobs - log_prior)).sum(1).mean()
@@ -333,7 +418,7 @@ def optimize(model, learner, optimizer, rollout, config, rng, workers, update, i
                 raise FloatingPointError("nonfinite loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=.267 if categorical else 1.0)
             optimizer.step()
             losses.append(torch.stack((policy_loss.detach(), value_loss.detach(), entropy.detach(),
                                       divergence.detach(), kl_behavior.detach())))
@@ -342,14 +427,21 @@ def optimize(model, learner, optimizer, rollout, config, rng, workers, update, i
     total = workers.reduce(average, dist.ReduceOp.SUM)
     metrics = dict(zip(("policy_loss", "value_loss", "entropy", "approx_kl", "behavior_kl"),
                        (value / workers.size for value in total)))
-    return {**metrics, "used_samples": common_samples * workers.size, "lr": lr,
-            "damping": damping}
+    return {**metrics, **stats}
 
 
 def atomic_save(state, path):
     temp = path.with_suffix(".tmp")
     torch.save(state, temp)
     temp.replace(path)
+
+
+def move_config(config):
+    settings = {"width": config.width, "history_length": config.history_limit}
+    if config.architecture == "ataraxos":
+        settings.update(architecture="ataraxos", depth=config.transformer_depth,
+                        heads=config.transformer_heads)
+    return settings
 
 
 def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
@@ -366,7 +458,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
         "update": update,
         "plies": plies,
         "config": asdict(config),
-        "model_config": {"width": config.width, "history_length": config.history_limit},
+        "model_config": move_config(config),
         "history_limit": config.history_limit,
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
@@ -380,21 +472,32 @@ def validate_config(config, args):
         raise ValueError("envs, width and history-limit must be at least 1, 8 and 0 respectively")
     if config.history_limit > 256:
         raise ValueError("history-limit is capped at 256 for the short-run trainer")
+    if config.architecture not in ("graph", "ataraxos"):
+        raise ValueError("architecture must be graph or ataraxos")
+    if config.architecture == "ataraxos" and (
+        config.transformer_depth < 1 or config.transformer_heads < 1
+        or config.width % config.transformer_heads or not config.history_limit
+    ):
+        raise ValueError("ataraxos requires positive depth, heads and history, and width divisible by heads")
+    if not 0 <= config.advantage_quantile < 1 or not 0 <= config.random_setup_fraction <= 1:
+        raise ValueError("advantage quantile and random setup fraction are outside their valid ranges")
     if not 0 <= config.greedy_fraction <= 1 or config.imitation_updates < 0:
-        raise ValueError("invalid greedy fraction or number of imitation updates")
-    if config.teacher not in HEURISTICS:
-        raise ValueError("unknown heuristic teacher")
+        raise ValueError("invalid frozen-opponent fraction or number of imitation updates")
+    if config.teacher not in HEURISTICS and not Path(config.teacher).is_file():
+        raise ValueError(f"unknown teacher or checkpoint: {config.teacher}")
     if config.opponent not in HEURISTICS and not Path(config.opponent).is_file():
         raise ValueError(f"unknown opponent or checkpoint: {config.opponent}")
     if config.setup_policy and not Path(config.setup_policy).is_file():
         raise ValueError(f"setup policy checkpoint not found: {config.setup_policy}")
     if config.minibatch < 1 or config.epochs < 1 or config.seed < 0:
         raise ValueError("minibatch and epochs must be positive, and seed nonnegative")
-    if config.lr <= 0 or not 0 < config.clip < 1 or config.entropy < 0:
+    if (not math.isfinite(config.lr) or config.lr <= 0 or not 0 < config.clip < 1
+            or not math.isfinite(config.entropy) or config.entropy < 0):
         raise ValueError("invalid optimizer hyperparameters")
     if not all(math.isfinite(value) and value >= 0 for value in (config.damping, config.target_kl)):
         raise ValueError("damping and target-kl must be finite and nonnegative")
-    if min(config.damping_updates, config.lr_decay_updates) < 0 or config.lr_end <= 0:
+    if (min(config.damping_updates, config.lr_decay_updates) < 0 or
+            not math.isfinite(config.lr_end) or config.lr_end <= 0):
         raise ValueError("invalid annealing schedule")
     if args.updates < 1 or args.checkpoint_every < 1 or args.threads < 1:
         raise ValueError("updates, checkpoint-every and threads must be positive")
@@ -404,11 +507,18 @@ def validate_config(config, args):
 
 def resolved_config(args, saved, warm=None):
     settings = asdict(Config())
+    source_architecture = (warm["model_config"].get("architecture", "graph") if warm is not None
+                           else getattr(args, "architecture", None))
+    if saved is None and source_architecture == "ataraxos":
+        settings.update(width=384, history_limit=32, minibatch=64, epochs=1, lr=1e-4,
+                        lr_end=5e-6, entropy=0.0, target_kl=.1, damping=.05)
     if saved is not None:
         settings.update(saved["config"])
     elif warm is not None:
-        settings.update(width=warm["model_config"]["width"],
-                        history_limit=warm["model_config"]["history_length"])
+        model = warm["model_config"]
+        settings.update(width=model["width"], history_limit=model["history_length"],
+                        architecture=model.get("architecture", "graph"),
+                        transformer_depth=model.get("depth", 8), transformer_heads=model.get("heads", 8))
     for field in fields(Config):
         override = getattr(args, field.name, None)
         if override is None:
@@ -423,6 +533,8 @@ def resolved_config(args, saved, warm=None):
         settings["opponent"] = fork_opponent
     config = Config(**settings)
     validate_config(config, args)
+    if warm is not None and move_config(config) != warm["model_config"]:
+        raise ValueError("warm-start architecture must match the source checkpoint")
     return config
 
 
@@ -472,25 +584,29 @@ def run_workers(args, workers):
     )
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
-    model = PolicyValueNet(width=config.width, history_length=config.history_limit).to(device)
+    model = make_move_network(**move_config(config)).to(device)
     if saved is not None or warm is not None:
         model.load_state_dict((saved if saved is not None else warm)["model"])
     learner = (DistributedDataParallel(
                    model, device_ids=[device.index] if device.type == "cuda" else None,
                    broadcast_buffers=False, find_unused_parameters=config.history_limit == 0,
+                   gradient_as_bucket_view=config.architecture == "ataraxos",
                )
                if workers.size > 1 else model)
     optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
     update, plies = 0, 0
-    opponent, setup = None, None
-    if config.opponent not in HEURISTICS:
+    opponent, setup, teacher = None, None, None
+    if config.opponent not in HEURISTICS or config.teacher not in HEURISTICS:
         from junqi.evaluation import make_policy
 
-        opponent = make_policy(config.opponent, device=device)
+        if config.opponent not in HEURISTICS:
+            opponent = make_policy(config.opponent, device=device)
+        if config.teacher not in HEURISTICS:
+            teacher = make_policy(config.teacher, device=device)
     if config.setup_policy:
-        from junqi.setup_policy import SetupPolicy
+        from junqi.setup_policy import load_setup_policy
 
-        setup = SetupPolicy.load(config.setup_policy)
+        setup = load_setup_policy(config.setup_policy, device)
 
     if saved is not None:
         optimizer.load_state_dict(saved["optimizer"])
@@ -532,7 +648,7 @@ def run_workers(args, workers):
             expired = 0
             try:
                 rollout, stats = collect(model, config, rng, device, imitation, deadline,
-                                         opponent, setup)
+                                         opponent, setup, teacher)
             except TimeBudgetReached:
                 expired = 1
             if workers.reduce((expired,), dist.ReduceOp.MAX, torch.int64)[0]:
@@ -545,7 +661,7 @@ def run_workers(args, workers):
         else:
             try:
                 rollout, stats = collect(model, config, rng, device, imitation, deadline,
-                                         opponent, setup)
+                                         opponent, setup, teacher)
                 sampled = time.monotonic()
                 metrics = optimize(model, learner, optimizer, rollout, config, rng, workers, index,
                                    imitation, deadline)

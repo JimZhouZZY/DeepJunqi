@@ -442,6 +442,21 @@ void seeded_oracle_and_replay() {
         const auto layouts = game.layouts();
         std::vector<ActionId> moves;
         while (!game.done()) {
+            for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+                const auto& support = game.piece_support(viewer);
+                for (Cell cell = 0; cell < kCells; ++cell) {
+                    const auto [owner, kind] = game.state().board[cell];
+                    if (owner == kNoSeat) {
+                        require(support[cell] == 0, "empty square retained piece support");
+                    } else {
+                        const auto actual_kind = 1U << static_cast<unsigned>(kind);
+                        require((support[cell] & actual_kind) != 0, "piece support lost true kind");
+                        if (owner == viewer) {
+                            require(support[cell] == actual_kind, "own piece support must be exact");
+                        }
+                    }
+                }
+            }
             const auto actual = game.legal_actions();
             const auto reference = reference_actions(game.state());
             require(actual == reference,

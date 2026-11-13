@@ -7,6 +7,7 @@
 - [Python 接口](python/README.md)
 - [Titan 训练与配对评测](docs/titan-training.md)
 - [Titan 四卡基础策略](docs/titan-four-gpu.md)
+- [Ataraxos 规格的军棋训练](docs/titan-ataraxos.md)
 
 ## 本地构建和测试
 

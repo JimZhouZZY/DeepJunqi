@@ -30,9 +30,12 @@ Each output is owned by Python and survives later calls, resets, and destruction
 | --- | --- | --- | --- |
 | `cells` | `int16` | `(CELLS, 8)` | terrain, owner, own piece kind, public piece kind, has moved, known engineer, x, y |
 | `history` | `int16` | `(history_limit, 10)` | actor, source, destination, outcome, four flag disclosures in seat order, eliminated-seat bitmask, winner |
+| `piece_support` | `uint16` | `(129,)` | possible kinds by cell, with bit `1 << Kind`, or zero for an empty cell |
 | `global` | `int32` | `(12,)` | viewer, turn, ply, quiet plies, done, winner, four alive flags in seat order, unpadded event count, first seat |
 
 Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The history limit is configurable from 0 to `MAX_HISTORY`.
+
+`piece_support` retains constraints from legal deployment, movement, public combat results and reveals, and the observing seat's own ranks. The mask follows a surviving piece across the board and persists independently of `history_limit`. An allied seat's private ranks are unavailable to the observer. The masks describe individual pieces and may include kinds ruled out only by joint inventory or earlier combat correlations.
 
 `board()` returns public topology as coordinates, terrain IDs, undirected road and rail edge lists, deployment cell IDs and the four cell permutations for clockwise quarter turns. Observations and moves use absolute coordinates by default. `canonical=True` on `observe`, `legal_actions`, `legal_mask`, and `step` puts the viewer at north and rotates seat IDs, including the winner parity and eliminated-seat bitmask. Use the same convention for all of those calls in a policy loop.
 

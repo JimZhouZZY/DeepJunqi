@@ -56,7 +56,7 @@ class CheckpointPolicy:
                  reversal_penalty=0.0, take_last_flag=False):
         import torch
 
-        from .policy import PolicyValueNet
+        from .policy import make_move_network
 
         if not math.isfinite(temperature) or temperature < 0:
             raise ValueError("temperature must be finite and nonnegative")
@@ -69,7 +69,8 @@ class CheckpointPolicy:
         self.reversal_penalty = float(reversal_penalty)
         self.take_last_flag = take_last_flag
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        self.model = PolicyValueNet(**checkpoint["model_config"]).to(self.device).eval()
+        self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
+        self.model = make_move_network(**checkpoint["model_config"]).to(self.device).eval()
         self.model.load_state_dict(checkpoint["model"])
         self.model.requires_grad_(False)
         self.generator = None if self.greedy else torch.Generator(device=self.device)
@@ -85,6 +86,8 @@ class CheckpointPolicy:
 
         from .policy import pad_legal, tensor_observation
 
+        if self.requires_piece_support and "piece_support" not in observation:
+            raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
         history = observation["history"]
         available = history.shape[1]
         model_history = self.model.history_length
@@ -211,6 +214,15 @@ def _result(outcomes):
     }
 
 
+def _sample_layouts(setup, count, rng):
+    sampled = np.asarray(setup.sample(rng, count))
+    if sampled.shape != (count, LAYOUT_SIZE) or sampled.dtype.kind not in "iu":
+        raise ValueError("setup policy must return one integer layout per seat")
+    if np.any((sampled < 0) | (sampled >= KINDS)):
+        raise ValueError("setup policy returned a piece outside the ruleset")
+    return sampled.astype(np.uint8, copy=False)
+
+
 def _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng):
     """Return the two legs, keeping each custom setup with the policy that drew it."""
     if candidate_setup is None and opponent_setup is None:
@@ -220,11 +232,7 @@ def _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng):
     for side, setup in enumerate((candidate_setup, opponent_setup)):
         if setup is None:
             continue
-        sampled = np.asarray(setup.sample(setup_rng, count * 2))
-        if sampled.shape != (count * 2, LAYOUT_SIZE) or sampled.dtype.kind not in "iu":
-            raise ValueError("setup policy must return one integer layout per seat")
-        if np.any((sampled < 0) | (sampled >= KINDS)):
-            raise ValueError("setup policy returned a piece outside the ruleset")
+        sampled = _sample_layouts(setup, count * 2, setup_rng)
         first_leg[:, side::2] = sampled.reshape(count, 2, LAYOUT_SIZE)
     return first_leg, np.roll(first_leg, 1, axis=1)
 
@@ -239,23 +247,34 @@ def _latest_snapshots(directory, count):
 
 
 def evaluate(candidate, opponent, *, pairs, batch_size, seed,
-             candidate_setup=None, opponent_setup=None, diagnostics=False):
+             candidate_setup=None, opponent_setup=None, shared_setup=None, diagnostics=False):
     """Swap sides and keep the absolute first seat fixed within each pair."""
     if pairs < 1 or batch_size < 1:
         raise ValueError("pairs and batch-size must be positive")
+    team_setups = candidate_setup is not None or opponent_setup is not None
+    if shared_setup is not None and team_setups:
+        raise ValueError("shared setup is incompatible with team setup policies")
     start = perf_counter()
     layouts_rng, even_rng, odd_rng, interval_rng, setup_rng = [
         np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(5)
     ]
-    layouts_seeds = layouts_rng.integers(np.iinfo(np.int64).max, size=pairs)
+    if shared_setup is not None:
+        shared_layouts = _sample_layouts(shared_setup, pairs * SEATS, setup_rng)
+        shared_layouts = shared_layouts.reshape(pairs, SEATS, LAYOUT_SIZE)
+    else:
+        layouts_seeds = layouts_rng.integers(np.iinfo(np.int64).max, size=pairs)
     outcomes = np.empty((pairs, 2), dtype=np.int8)
     lengths = np.empty((pairs, 2), dtype=np.int32)
     report = _Diagnostics() if diagnostics else None
     max_quiet = np.zeros((pairs, 2), dtype=np.int32) if diagnostics else None
     for begin in range(0, pairs, batch_size):
         stop = min(pairs, begin + batch_size)
-        layouts = [judge.random_layouts(int(value)) for value in layouts_seeds[begin:stop]]
-        legs = _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng)
+        if shared_setup is not None:
+            layouts = shared_layouts[begin:stop]
+            legs = (layouts, layouts)
+        else:
+            layouts = [judge.random_layouts(int(value)) for value in layouts_seeds[begin:stop]]
+            legs = _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng)
         for side, (leg, rng) in enumerate(zip(legs, (even_rng, odd_rng))):
             outcomes[begin:stop, side], lengths[begin:stop, side] = _play_leg(
                 candidate, opponent, leg, side, rng, diagnostics=report,
@@ -276,8 +295,8 @@ def evaluate(candidate, opponent, *, pairs, batch_size, seed,
         "candidate": candidate.name,
         "opponent": opponent.name,
         "ruleset": RULESET,
-        "deployment": "paired_policy_setups" if candidate_setup is not None or
-        opponent_setup is not None else "engine_random",
+        "deployment": ("paired_shared_setups" if shared_setup is not None else
+                       "paired_policy_setups" if team_setups else "engine_random"),
         "pairs": pairs,
         "seed": seed,
         "batch_size": batch_size,
@@ -313,6 +332,8 @@ def main():
     parser.add_argument("--opponent-count", type=int, default=3)
     parser.add_argument("--candidate-setup", type=Path, help="setup policy for the candidate team")
     parser.add_argument("--opponent-setup", type=Path, help="setup policy for each opponent team")
+    parser.add_argument("--shared-setup", type=Path,
+                        help="draw all four layouts once and keep their seats fixed across both legs")
     parser.add_argument("--pairs", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--seed", type=int, default=420142)
@@ -339,14 +360,18 @@ def main():
         opponents.extend(str(path) for path in snapshots)
     if not opponents:
         parser.error("supply --opponent or --opponent-dir")
-    candidate_setup = opponent_setup = None
-    if args.candidate_setup or args.opponent_setup:
-        from .setup_policy import SetupPolicy
+    if args.shared_setup and (args.candidate_setup or args.opponent_setup):
+        parser.error("--shared-setup is incompatible with --candidate-setup or --opponent-setup")
+    candidate_setup = opponent_setup = shared_setup = None
+    if args.candidate_setup or args.opponent_setup or args.shared_setup:
+        from .setup_policy import load_setup_policy
 
         if args.candidate_setup:
-            candidate_setup = SetupPolicy.load(args.candidate_setup)
+            candidate_setup = load_setup_policy(args.candidate_setup, args.device)
         if args.opponent_setup:
-            opponent_setup = SetupPolicy.load(args.opponent_setup)
+            opponent_setup = load_setup_policy(args.opponent_setup, args.device)
+        if args.shared_setup:
+            shared_setup = load_setup_policy(args.shared_setup, args.device)
     try:
         candidate = make_policy(
             args.candidate, args.device, args.greedy and args.candidate_temperature is None,
@@ -362,10 +387,12 @@ def main():
         result = evaluate(candidate, opponent, pairs=args.pairs,
                           batch_size=args.batch_size, seed=args.seed,
                           candidate_setup=candidate_setup, opponent_setup=opponent_setup,
-                          diagnostics=args.diagnostics)
+                          shared_setup=shared_setup, diagnostics=args.diagnostics)
         if args.candidate_setup or args.opponent_setup:
             result["candidate_setup"] = str(args.candidate_setup) if args.candidate_setup else None
             result["opponent_setup"] = str(args.opponent_setup) if args.opponent_setup else None
+        if args.shared_setup:
+            result["shared_setup"] = str(args.shared_setup)
         result["checkpoint_sampling"] = "argmax" if args.greedy else "categorical"
         if isinstance(candidate, CheckpointPolicy) and (
             args.candidate_temperature is not None or args.candidate_reversal_penalty or

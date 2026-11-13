@@ -12,7 +12,9 @@ import numpy as np
 import torch
 
 from junqi import CELLS
-from junqi.training import Config, resolved_config, run, source_uniform_log_prior, subset_legal, team_targets
+from junqi.training import (
+    Config, ataraxos_returns, resolved_config, run, source_uniform_log_prior, subset_legal, team_targets,
+)
 
 
 class TrainingTests(unittest.TestCase):
@@ -34,6 +36,19 @@ class TrainingTests(unittest.TestCase):
         actions = torch.tensor([[1, 2, CELLS + 2, -1]])
         prior = source_uniform_log_prior(actions, torch.float32).exp()
         torch.testing.assert_close(prior[0, :3], torch.tensor([0.25, 0.25, 0.50]))
+
+    def test_ataraxos_returns_follow_the_next_decision_of_the_same_seat(self):
+        from types import SimpleNamespace
+
+        rollout = SimpleNamespace(
+            targets=np.array([1, -1, 1, 1], dtype=np.float32),
+            trajectories=np.array([0, 1, 2, 0]),
+            outcome_probs=np.array([[.2, .6, .2], [.4, .2, .4], [.3, .4, .3], [.1, .4, .5]],
+                                   dtype=np.float32),
+        )
+        advantage, value = ataraxos_returns(rollout)
+        np.testing.assert_allclose(advantage, [.7, -1, 1, .6], atol=1e-6)
+        np.testing.assert_allclose(value, [[.02, .08, .9], [1, 0, 0], [0, 0, 1], [0, 0, 1]], atol=1e-6)
 
     @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
     def test_distributed_resume_reproduces_two_rank_updates(self):

@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
@@ -201,6 +202,36 @@ class EvaluationTests(unittest.TestCase):
         np.testing.assert_array_equal(second[:, ::2], first[:, (3, 1)])
         judge.reset_layouts(Batch(2), first)
         judge.reset_layouts(Batch(2), second)
+
+    def test_shared_setup_keeps_all_four_absolute_seats_across_legs(self):
+        sampled = np.stack([judge.random_layouts(seed)[0] for seed in range(12)])
+
+        class FixedSetup:
+            def sample(self, rng, count):
+                self.asserted_count = count
+                return sampled
+
+        setup = FixedSetup()
+        policy = make_policy("random")
+        with patch("junqi.evaluation._play_leg") as play:
+            play.side_effect = lambda candidate, opponent, layouts, side, rng, **kwargs: (
+                np.full(len(layouts), 1 if side == 0 else -1), np.full(len(layouts), 8)
+            )
+            result = evaluate(policy, policy, pairs=3, batch_size=2, seed=59, shared_setup=setup)
+
+        self.assertEqual(setup.asserted_count, 12)
+        self.assertEqual(play.call_count, 4)
+        fixed_layouts = sampled.reshape(3, 4, -1)
+        for batch, rows in enumerate((slice(None, 2), slice(2, None))):
+            for side in range(2):
+                args = play.call_args_list[batch * 2 + side].args
+                np.testing.assert_array_equal(args[2], fixed_layouts[rows])
+                self.assertEqual(args[3], side)
+        self.assertEqual(result["deployment"], "paired_shared_setups")
+        self.assertEqual(result["score"], 0.5)
+        with self.assertRaisesRegex(ValueError, "shared setup is incompatible"):
+            evaluate(policy, policy, pairs=3, batch_size=2, seed=59,
+                     shared_setup=setup, opponent_setup=setup)
 
     def test_snapshot_selection_uses_update_numbers_and_excludes_latest(self):
         with TemporaryDirectory() as folder:

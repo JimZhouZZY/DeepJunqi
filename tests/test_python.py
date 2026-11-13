@@ -7,7 +7,7 @@ from junqi import judge
 
 
 def compare_observations(test, actual, expected):
-    for key in ("cells", "history", "global"):
+    for key in ("cells", "history", "global", "piece_support"):
         np.testing.assert_array_equal(actual[key], expected[key])
 
 
@@ -18,12 +18,19 @@ class JunqiTests(unittest.TestCase):
         self.assertEqual(observation["cells"].shape, (junqi.CELLS, 8))
         self.assertEqual(observation["history"].shape, (3, 10))
         self.assertEqual(observation["global"].shape, (12,))
+        self.assertEqual(observation["piece_support"].shape, (junqi.CELLS,))
         self.assertEqual(observation["cells"].dtype, np.int16)
         self.assertEqual(observation["history"].dtype, np.int16)
         self.assertEqual(observation["global"].dtype, np.int32)
+        self.assertEqual(observation["piece_support"].dtype, np.uint16)
         self.assertTrue(np.all(observation["history"] == -1))
         self.assertEqual(observation["global"][0], 2)
         self.assertEqual(np.count_nonzero(observation["cells"][:, 2] >= 0), junqi.LAYOUT_SIZE)
+        own = observation["cells"][:, 2] >= 0
+        np.testing.assert_array_equal(observation["piece_support"][own],
+                                      1 << observation["cells"][own, 2])
+        np.testing.assert_array_equal(observation["piece_support"] == 0,
+                                      observation["cells"][:, 1] == -1)
         self.assertEqual(game.observe(history_limit=0)["history"].shape, (0, 10))
         with self.assertRaises(ValueError):
             game.observe(history_limit=junqi.MAX_HISTORY + 1)

@@ -27,6 +27,7 @@ inline constexpr std::array<std::uint8_t, kKindCount> kInventory{
 
 using Layout = std::array<Kind, kLayoutSize>;
 using Layouts = std::array<Layout, kSeats>;
+using PieceSupport = std::array<std::uint16_t, kCells>;
 using ActionId = std::int32_t;
 inline constexpr ActionId kNoAction = -1;
 
@@ -92,6 +93,7 @@ public:
     [[nodiscard]] const State& state() const { return state_; }
     [[nodiscard]] const Layouts& layouts() const { return layouts_; }
     [[nodiscard]] const std::vector<Event>& history() const { return history_; }
+    [[nodiscard]] const PieceSupport& piece_support(Seat viewer) const { return support_.at(viewer); }
 
     [[nodiscard]] std::vector<ActionId> legal_actions() const;
     void legal_actions(std::vector<ActionId>& output) const;
@@ -104,12 +106,14 @@ private:
 
     std::bitset<kCells> destinations(Cell source, bool use_engineer) const;
     bool has_move(Seat seat) const;
+    void update_piece_support(const Event& event, bool engineer_move);
     void apply(Move move);
     void eliminate(Seat seat, Event& event);
     void advance(Seat candidate, Event& event);
     bool finish_if_eliminated();
 
     State state_;
+    std::array<PieceSupport, kSeats> support_{};
     Layouts layouts_{};
     Seat first_{};
     std::vector<Event> history_;

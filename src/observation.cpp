@@ -11,6 +11,7 @@ PlayerView player_view(const Game& game, Seat viewer) {
     }
 
     const auto& state = game.state();
+    const auto& support = game.piece_support(viewer);
     PlayerView result{{}, game.history(), viewer, state.turn, game.first(),
                       state.ply, state.quiet_plies, state.done, state.winner, state.alive};
     for (Cell cell = 0; cell < kCells; ++cell) {
@@ -22,6 +23,7 @@ PlayerView player_view(const Game& game, Seat viewer) {
         visible.owner = owner;
         visible.has_moved = state.moved[cell];
         visible.known_engineer = state.known_engineer[cell];
+        visible.piece_support = support[cell];
         if (owner == viewer) {
             visible.own_kind = static_cast<int>(kind);
         }
@@ -66,6 +68,7 @@ Observation observe(const PlayerView& view, std::size_t history_limit, bool cano
             static_cast<std::int16_t>(coords.y),
         };
         std::copy(row.begin(), row.end(), result.cells.begin() + index * kCellFeatures);
+        result.piece_support[index] = visible.piece_support;
     }
 
     const auto count = std::min(history_limit, view.events.size());

@@ -16,6 +16,7 @@ struct VisibleCell {
     int public_kind{-1};
     bool has_moved{};
     bool known_engineer{};
+    std::uint16_t piece_support{};
 };
 
 struct PlayerView {
@@ -38,6 +39,7 @@ struct Observation {
     std::array<std::int16_t, kCells * kCellFeatures> cells;
     std::vector<std::int16_t> history;
     std::array<std::int32_t, kGlobalFeatures> global;
+    PieceSupport piece_support;
     bool operator==(const Observation&) const = default;
 };
 

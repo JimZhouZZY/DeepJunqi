@@ -1,6 +1,7 @@
 #include "junqi/engine.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -20,7 +21,7 @@ bool valid_seat(Seat seat) {
     return seat < kSeats;
 }
 
-bool movable(Kind kind) {
+constexpr bool movable(Kind kind) {
     return kind_index(kind) <= kind_index(Kind::Marshal) || kind == Kind::Bomb;
 }
 
@@ -75,7 +76,7 @@ bool can_complete(std::span<const Cell> cells,
         && either >= remaining[kind_index(Kind::Mine)] + remaining[kind_index(Kind::Bomb)] + flag;
 }
 
-Outcome combat(Kind attacker, Kind defender) {
+constexpr Outcome combat(Kind attacker, Kind defender) {
     if (attacker == Kind::Bomb || defender == Kind::Bomb) {
         return Outcome::BothRemoved;
     }
@@ -86,6 +87,55 @@ Outcome combat(Kind attacker, Kind defender) {
         return Outcome::BothRemoved;
     }
     return attacker > defender ? Outcome::AttackerWins : Outcome::DefenderWins;
+}
+
+constexpr std::uint16_t kind_bit(Kind kind) {
+    return static_cast<std::uint16_t>(1U << kind_index(kind));
+}
+
+constexpr std::size_t kSupportCount = 1U << kKindCount;
+constexpr auto kAllKinds = static_cast<std::uint16_t>(kSupportCount - 1);
+constexpr auto kMovableKinds = static_cast<std::uint16_t>(
+    kAllKinds & ~(kind_bit(Kind::Mine) | kind_bit(Kind::Flag)));
+
+// For each possible mask of the removed piece, cache the compatible kinds
+// of the survivor. The caller then intersects with the survivor's own mask.
+constexpr auto combat_support(bool attacker_survives) {
+    std::array<std::uint16_t, kSupportCount> result{};
+    for (std::size_t i = 0; i < kKindCount; ++i) {
+        const auto removed = static_cast<Kind>(i);
+        for (std::size_t j = 0; j < kKindCount; ++j) {
+            const auto survivor = static_cast<Kind>(j);
+            if (attacker_survives ? combat(survivor, removed) == Outcome::AttackerWins
+                                  : combat(removed, survivor) == Outcome::DefenderWins) {
+                result[1U << i] |= kind_bit(survivor);
+            }
+        }
+    }
+    for (std::size_t mask = 1; mask < kSupportCount; ++mask) {
+        const auto bit = std::size_t{1} << std::countr_zero(mask);
+        result[mask] |= result[mask ^ bit] | result[bit];
+    }
+    return result;
+}
+
+constexpr auto kAttackSurvival = combat_support(true);
+constexpr auto kDefenseSurvival = combat_support(false);
+
+std::uint16_t placement_support(Cell cell) {
+    static const auto support = [] {
+        PieceSupport result{};
+        for (Cell cell = 0; cell < kCells; ++cell) {
+            for (std::size_t index = 0; index < kKindCount; ++index) {
+                const auto kind = static_cast<Kind>(index);
+                if (allowed_at(cell, kind)) {
+                    result[cell] |= kind_bit(kind);
+                }
+            }
+        }
+        return result;
+    }();
+    return support[cell];
 }
 
 std::uint64_t sample_below(std::mt19937_64& rng, std::uint64_t bound) {
@@ -199,7 +249,14 @@ Game::Game(const Layouts& layouts, Seat first) : layouts_(layouts), first_(first
         validate_layout(layouts[seat], seat);
         const auto cells = Board::get().deployment_cells(seat);
         for (std::size_t i = 0; i < cells.size(); ++i) {
-            state_.board[cells[i]] = {seat, layouts[seat][i]};
+            const auto cell = cells[i];
+            const auto kind = layouts[seat][i];
+            state_.board[cell] = {seat, kind};
+            const auto public_support = placement_support(cell);
+            for (auto& support : support_) {
+                support[cell] = public_support;
+            }
+            support_[seat][cell] = kind_bit(kind);
         }
     }
     Event opening;
@@ -238,6 +295,23 @@ Game Game::from_position(const State& state) {
     }
     game.state_ = state;
     game.first_ = state.turn;
+    // A fixture may begin after arbitrary movement. Only reconstruct facts
+    // present in the supplied position; there is no initial deployment log.
+    for (Cell cell = 0; cell < kCells; ++cell) {
+        const auto [owner, kind] = state.board[cell];
+        if (owner == kNoSeat) {
+            continue;
+        }
+        auto public_support = kAllKinds;
+        if (state.revealed_flags[owner] == cell) {
+            public_support = kind_bit(Kind::Flag);
+        } else if (state.known_engineer[cell]) {
+            public_support = kind_bit(Kind::Engineer);
+        }
+        for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+            game.support_[viewer][cell] = viewer == owner ? kind_bit(kind) : public_support;
+        }
+    }
     Event opening;
     game.advance(state.turn, opening);
     return game;
@@ -355,6 +429,9 @@ void Game::eliminate(Seat seat, Event& event) {
             state_.board[cell] = {};
             state_.moved.reset(cell);
             state_.known_engineer.reset(cell);
+            for (auto& support : support_) {
+                support[cell] = 0;
+            }
         }
     }
 }
@@ -381,6 +458,38 @@ void Game::advance(Seat candidate, Event& event) {
             eliminate(candidate, event);
         }
         candidate = static_cast<Seat>((candidate + 1) % kSeats);
+    }
+}
+
+void Game::update_piece_support(const Event& event, bool engineer_move) {
+    const auto [src, dst] = event.move;
+    const auto movement = engineer_move ? kind_bit(Kind::Engineer) : kMovableKinds;
+    const auto disclosed_casualty = std::ranges::any_of(event.revealed_flags, [](Cell cell) {
+        return cell != kNoCell;
+    }) ? kind_bit(Kind::Marshal) : kAllKinds;
+    for (auto& support : support_) {
+        const auto attacker = static_cast<std::uint16_t>(support[src] & movement);
+        const auto defender = support[dst];
+        support[src] = 0;
+        switch (event.outcome) {
+            case Outcome::Quiet:
+                support[dst] = attacker;
+                break;
+            case Outcome::AttackerWins:
+                support[dst] = attacker & kAttackSurvival[defender & disclosed_casualty];
+                break;
+            case Outcome::DefenderWins:
+                support[dst] = defender & kDefenseSurvival[attacker & disclosed_casualty];
+                break;
+            case Outcome::BothRemoved:
+                support[dst] = 0;
+                break;
+        }
+        for (const auto flag : event.revealed_flags) {
+            if (flag != kNoCell) {
+                support[flag] = kind_bit(Kind::Flag);
+            }
+        }
     }
 }
 
@@ -427,6 +536,9 @@ void Game::apply(Move move) {
         && (event.outcome == Outcome::BothRemoved || event.outcome == Outcome::AttackerWins)) {
         reveal_flag(defender.seat);
     }
+    // The engineer test uses the public movement geometry and occupied cells.
+    // A legal move beyond ordinary reach proves that the mover was an engineer.
+    update_piece_support(recorded, reveal_engineer);
     if (defender.kind == Kind::Flag) {
         eliminate(defender.seat, recorded);
     }

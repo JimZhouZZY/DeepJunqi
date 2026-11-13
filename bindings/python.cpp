@@ -81,6 +81,7 @@ py::dict encode_observation(const Game& game, Seat viewer, std::size_t limit, bo
     result["cells"] = std::move(cells);
     result["history"] = std::move(history);
     result["global"] = copy_vector<std::int32_t>(value.global);
+    result["piece_support"] = copy_vector<std::uint16_t>(value.piece_support);
     return result;
 }
 
@@ -92,6 +93,7 @@ py::dict observe_batch(const Batch& batch, std::size_t limit, bool canonical) {
     py::array_t<std::int16_t> history({size, static_cast<py::ssize_t>(limit),
                                       static_cast<py::ssize_t>(kEventFeatures)});
     py::array_t<std::int32_t> global({size, static_cast<py::ssize_t>(kGlobalFeatures)});
+    py::array_t<std::uint16_t> support({size, static_cast<py::ssize_t>(kCells)});
     for (py::ssize_t index = 0; index < size; ++index) {
         const auto& game = batch.games()[index];
         const auto value = observe(game, observer(game), limit, canonical);
@@ -100,11 +102,13 @@ py::dict observe_batch(const Batch& batch, std::size_t limit, bool canonical) {
             std::copy(value.history.begin(), value.history.end(), history.mutable_data(index));
         }
         std::copy(value.global.begin(), value.global.end(), global.mutable_data(index));
+        std::copy(value.piece_support.begin(), value.piece_support.end(), support.mutable_data(index));
     }
     py::dict result;
     result["cells"] = std::move(cells);
     result["history"] = std::move(history);
     result["global"] = std::move(global);
+    result["piece_support"] = std::move(support);
     return result;
 }
 
