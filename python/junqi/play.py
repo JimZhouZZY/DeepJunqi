@@ -42,6 +42,15 @@ def main():
     parser.add_argument("--east-west", default="random", help="checkpoint or named policy")
     parser.add_argument("--north-south-setup", type=Path)
     parser.add_argument("--east-west-setup", type=Path)
+    sides = ("north_south", "east_west")
+    for side in sides:
+        option = side.replace("_", "-")
+        parser.add_argument(f"--{option}-temperature", type=float, default=1.0,
+                            help="checkpoint sampling temperature (0 chooses the top move)")
+        parser.add_argument(f"--{option}-reversal-penalty", type=float, default=0.0,
+                            help="subtract this score for reversing the seat's last quiet move")
+        parser.add_argument(f"--{option}-take-last-flag", action="store_true",
+                            help="capture a revealed final enemy flag when legally reachable")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--layout-seed", type=int, default=27)
     parser.add_argument("--move-seed", type=int, default=71)
@@ -56,8 +65,11 @@ def main():
         return SetupPolicy.load(path)
 
     try:
-        names = [args.north_south, args.east_west]
-        policies = [make_policy(name, args.device) for name in names]
+        names = [getattr(args, side) for side in sides]
+        inference = [{key: getattr(args, f"{side}_{key}") for key in
+                      ("temperature", "reversal_penalty", "take_last_flag")} for side in sides]
+        policies = [make_policy(name, args.device, **options)
+                    for name, options in zip(names, inference)]
         winner, record = play_game(
             *policies, layout_seed=args.layout_seed, move_seed=args.move_seed, first=args.first,
             north_south_setup=load_setup(args.north_south_setup),
@@ -69,6 +81,7 @@ def main():
                 "policies": names, "layout_seed": args.layout_seed, "move_seed": args.move_seed,
                 "setups": [str(path) if path else None for path in
                            (args.north_south_setup, args.east_west_setup)],
+                "inference": inference,
             },
         }
         args.output.parent.mkdir(parents=True, exist_ok=True)

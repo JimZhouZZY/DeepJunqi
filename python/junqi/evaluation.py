@@ -3,13 +3,17 @@
 import argparse
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
-from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
+from . import CELLS, KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, Kind, Outcome, judge
 from .heuristics import HEURISTICS, choose_heuristic
+
+
+_QUIET_LIMIT = 70  # four-dark-v1
 
 
 @dataclass(frozen=True)
@@ -21,22 +25,57 @@ class HeuristicPolicy:
         return choose_heuristic(self.name, observation, ids, offsets, rng)
 
 
+def _quiet_reversal_mask(observation, legal):
+    history = observation["history"]
+    indices = np.arange(history.shape[1])
+    if not len(indices):
+        return np.zeros(legal.shape, dtype=bool)
+    last_own = np.where(history[:, :, 0] == 0, indices, -1).max(axis=1)
+    rows = np.arange(len(legal))
+    previous = history[rows, last_own]
+    quiet = (history[:, :, 3] == Outcome.QUIET) & (history[:, :, 8] == 0)
+    quiet &= (history[:, :, 4:8] == -1).all(axis=2)
+    uninterrupted = ((indices < last_own[:, None]) | quiet).all(axis=1)
+    reverse = previous[:, 2].astype(np.int32) * CELLS + previous[:, 1]
+    empty = observation["cells"][rows, previous[:, 1], 1] == -1
+    return (legal == reverse[:, None]) & (legal >= 0) & (
+        (last_own >= 0) & uninterrupted & empty
+    )[:, None]
+
+
+def _last_flag_mask(observation, legal):
+    cells = observation["cells"][np.arange(len(legal))[:, None], legal % CELLS]
+    one_enemy_left = observation["global"][:, 7:10:2].sum(axis=1) == 1
+    enemy = (cells[:, :, 1] == 1) | (cells[:, :, 1] == 3)
+    return ((legal >= 0) & enemy &
+            (cells[:, :, 3] == Kind.FLAG) & one_enemy_left[:, None])
+
+
 class CheckpointPolicy:
-    def __init__(self, path, device, greedy):
+    def __init__(self, path, device, greedy=False, *, temperature=1.0,
+                 reversal_penalty=0.0, take_last_flag=False):
         import torch
 
         from .policy import PolicyValueNet
 
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature must be finite and nonnegative")
+        if not math.isfinite(reversal_penalty) or reversal_penalty < 0:
+            raise ValueError("reversal penalty must be finite and nonnegative")
         self.name = str(path)
         self.device = torch.device(device)
-        self.greedy = greedy
+        self.temperature = 0.0 if greedy else float(temperature)
+        self.greedy = self.temperature == 0
+        self.reversal_penalty = float(reversal_penalty)
+        self.take_last_flag = take_last_flag
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         self.model = PolicyValueNet(**checkpoint["model_config"]).to(self.device).eval()
         self.model.load_state_dict(checkpoint["model"])
         self.model.requires_grad_(False)
-        self.generator = None if greedy else torch.Generator(device=self.device)
-        self.history_length = self.model.history_length
-        if checkpoint.get("history_limit", self.history_length) != self.history_length:
+        self.generator = None if self.greedy else torch.Generator(device=self.device)
+        model_history = self.model.history_length
+        self.history_length = max(model_history, SEATS) if reversal_penalty else model_history
+        if checkpoint.get("history_limit", model_history) != model_history:
             raise ValueError(f"inconsistent checkpoint history length: {path}")
         if checkpoint.get("ruleset", RULESET) != RULESET:
             raise ValueError(f"checkpoint ruleset does not match {RULESET!r}: {path}")
@@ -48,32 +87,50 @@ class CheckpointPolicy:
 
         history = observation["history"]
         available = history.shape[1]
-        if available != self.history_length:
-            observation = dict(observation)
-            if available > self.history_length:
+        model_history = self.model.history_length
+        policy_observation = observation
+        if available != model_history:
+            policy_observation = dict(observation)
+            if available > model_history:
                 # Preserve the engine's unpadded event count when cropping.
-                observation["history"] = history[:, available - self.history_length:]
+                policy_observation["history"] = history[:, available - model_history:]
                 global_features = observation["global"].copy()
-                global_features[:, 10] = np.minimum(global_features[:, 10], self.history_length)
-                observation["global"] = global_features
+                global_features[:, 10] = np.minimum(global_features[:, 10], model_history)
+                policy_observation["global"] = global_features
             else:
-                observation["history"] = np.pad(
-                    history, ((0, 0), (self.history_length - available, 0), (0, 0)),
+                policy_observation["history"] = np.pad(
+                    history, ((0, 0), (model_history - available, 0), (0, 0)),
                     constant_values=-1,
                 )
+        padded = pad_legal(ids, offsets)
         with torch.inference_mode():
-            legal = torch.as_tensor(pad_legal(ids, offsets), device=self.device)
-            logits, _ = self.model(tensor_observation(observation, self.device), legal)
+            legal = torch.as_tensor(padded, device=self.device)
+            logits, _ = self.model(tensor_observation(policy_observation, self.device), legal)
+            if self.reversal_penalty:
+                reverse = torch.as_tensor(_quiet_reversal_mask(observation, padded), device=self.device)
+                penalty = min(self.reversal_penalty, torch.finfo(logits.dtype).max)
+                logits = logits - reverse * penalty
             if not self.greedy:
                 generator = self.generator.manual_seed(int(rng.integers(np.iinfo(np.int64).max)))
-                logits = logits - torch.empty_like(logits).exponential_(generator=generator).log_()
+                noise = torch.empty_like(logits).exponential_(generator=generator).log_()
+                if self.temperature <= 1:
+                    logits = logits - noise * self.temperature
+                else:
+                    logits = logits / min(self.temperature, torch.finfo(logits.dtype).max) - noise
+            if self.take_last_flag:
+                finish = torch.as_tensor(_last_flag_mask(observation, padded), device=self.device)
+                logits = logits.masked_fill(finish, torch.inf)
             return legal.gather(1, logits.argmax(dim=1, keepdim=True)).squeeze(1).cpu().numpy()
 
 
-def make_policy(spec, device="cpu", greedy=False):
+def make_policy(spec, device="cpu", greedy=False, *, temperature=1.0,
+                reversal_penalty=0.0, take_last_flag=False):
     if spec in HEURISTICS:
+        if temperature != 1.0 or reversal_penalty or take_last_flag:
+            raise ValueError("inference options require a checkpoint policy")
         return HeuristicPolicy(spec)
-    return CheckpointPolicy(spec, device, greedy)
+    return CheckpointPolicy(spec, device, greedy, temperature=temperature,
+                            reversal_penalty=reversal_penalty, take_last_flag=take_last_flag)
 
 
 def _select_rows(observation, ids, offsets, rows):
@@ -85,18 +142,32 @@ def _select_rows(observation, ids, offsets, rows):
     return {key: value[rows] for key, value in observation.items()}, ids[indices], selected_offsets
 
 
-def _play_leg(candidate, opponent, layouts, candidate_side, rng):
+@dataclass
+class _Diagnostics:
+    candidate_moves: int = 0
+    candidate_quiet_reversals: int = 0
+    quiet_limit_draws: int = 0
+
+
+def _play_leg(candidate, opponent, layouts, candidate_side, rng, *,
+              diagnostics=None, max_quiet=None):
     batch = Batch(len(layouts))
     judge.reset_layouts(batch, layouts)
     first = np.arange(len(layouts)) % SEATS
     history = max(candidate.history_length, opponent.history_length)
     while True:
         observation = batch.observe(history_limit=history, canonical=True)
+        if diagnostics is not None:
+            np.maximum(max_quiet, observation["global"][:, 3], out=max_quiet)
         active = observation["global"][:, 4] == 0
         if not active.any():
             result = batch.observe(history_limit=0)["global"]
             winner = result[:, 5]
             outcomes = np.where(winner < 0, 0, np.where(winner == candidate_side, 1, -1))
+            if diagnostics is not None:
+                diagnostics.quiet_limit_draws += int(np.count_nonzero(
+                    (winner < 0) & (result[:, 3] == _QUIET_LIMIT)
+                ))
             return outcomes, result[:, 2]
 
         ids, offsets = batch.legal_actions(canonical=True)
@@ -111,6 +182,19 @@ def _play_leg(candidate, opponent, layouts, candidate_side, rng):
                     observation, ids, offsets, rows
                 )
                 actions[rows] = policy(obs_subset, ids_subset, offsets_subset, rng)
+        if diagnostics is not None:
+            rows = np.flatnonzero(candidate_rows & (actions >= 0))
+            if rows.size:
+                # Keep the policy's history exactly as requested. A separate
+                # public view can supply up to four plies for legacy models.
+                diagnostic_view = observation if history >= SEATS else batch.observe(
+                    history_limit=SEATS, canonical=True
+                )
+                reversal_view = {key: diagnostic_view[key][rows] for key in ("cells", "history")}
+                diagnostics.candidate_moves += len(rows)
+                diagnostics.candidate_quiet_reversals += int(np.count_nonzero(
+                    _quiet_reversal_mask(reversal_view, actions[rows, None])
+                ))
         batch.step(actions, canonical=True)
 
 
@@ -155,7 +239,7 @@ def _latest_snapshots(directory, count):
 
 
 def evaluate(candidate, opponent, *, pairs, batch_size, seed,
-             candidate_setup=None, opponent_setup=None):
+             candidate_setup=None, opponent_setup=None, diagnostics=False):
     """Swap sides and keep the absolute first seat fixed within each pair."""
     if pairs < 1 or batch_size < 1:
         raise ValueError("pairs and batch-size must be positive")
@@ -166,13 +250,16 @@ def evaluate(candidate, opponent, *, pairs, batch_size, seed,
     layouts_seeds = layouts_rng.integers(np.iinfo(np.int64).max, size=pairs)
     outcomes = np.empty((pairs, 2), dtype=np.int8)
     lengths = np.empty((pairs, 2), dtype=np.int32)
+    report = _Diagnostics() if diagnostics else None
+    max_quiet = np.zeros((pairs, 2), dtype=np.int32) if diagnostics else None
     for begin in range(0, pairs, batch_size):
         stop = min(pairs, begin + batch_size)
         layouts = [judge.random_layouts(int(value)) for value in layouts_seeds[begin:stop]]
         legs = _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng)
         for side, (leg, rng) in enumerate(zip(legs, (even_rng, odd_rng))):
             outcomes[begin:stop, side], lengths[begin:stop, side] = _play_leg(
-                candidate, opponent, leg, side, rng
+                candidate, opponent, leg, side, rng, diagnostics=report,
+                max_quiet=max_quiet[begin:stop, side] if diagnostics else None,
             )
 
     pair_scores = (outcomes.mean(axis=1) + 1) / 2
@@ -185,7 +272,7 @@ def evaluate(candidate, opponent, *, pairs, batch_size, seed,
             resampled[start_index:start_index + length] = pair_scores[indices].mean(axis=1)
         confidence = np.quantile(resampled, (0.025, 0.975)).tolist()
 
-    return {
+    result = {
         "candidate": candidate.name,
         "opponent": opponent.name,
         "ruleset": RULESET,
@@ -204,6 +291,16 @@ def evaluate(candidate, opponent, *, pairs, batch_size, seed,
         "mean_plies_per_game": float(lengths.mean()),
         "wall_seconds": perf_counter() - start,
     }
+    if report is not None:
+        reversal_rate = report.candidate_quiet_reversals / max(report.candidate_moves, 1)
+        result["diagnostics"] = {
+            "candidate_moves": report.candidate_moves,
+            "candidate_quiet_reversals": report.candidate_quiet_reversals,
+            "candidate_quiet_reversal_rate": reversal_rate,
+            "quiet_limit_draws": report.quiet_limit_draws,
+            "median_max_quiet_plies": float(np.median(max_quiet)),
+        }
+    return result
 
 
 def main():
@@ -221,6 +318,14 @@ def main():
     parser.add_argument("--seed", type=int, default=420142)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--greedy", action="store_true", help="use argmax for checkpoints")
+    parser.add_argument("--candidate-temperature", type=float,
+                        help="checkpoint sampling temperature, zero for argmax; overrides --greedy")
+    parser.add_argument("--candidate-reversal-penalty", type=float, default=0.0,
+                        help="subtract this many logits from an immediate quiet reversal")
+    parser.add_argument("--candidate-take-last-flag", action="store_true",
+                        help="take a legal capture of the opposing team's final revealed flag")
+    parser.add_argument("--diagnostics", action="store_true",
+                        help="report candidate quiet reversals and quiet-limit draws")
     parser.add_argument("--output", type=Path, help="write JSON results")
     args = parser.parse_args()
 
@@ -242,17 +347,37 @@ def main():
             candidate_setup = SetupPolicy.load(args.candidate_setup)
         if args.opponent_setup:
             opponent_setup = SetupPolicy.load(args.opponent_setup)
-    candidate = make_policy(args.candidate, args.device, args.greedy)
+    try:
+        candidate = make_policy(
+            args.candidate, args.device, args.greedy and args.candidate_temperature is None,
+            temperature=1.0 if args.candidate_temperature is None else args.candidate_temperature,
+            reversal_penalty=args.candidate_reversal_penalty,
+            take_last_flag=args.candidate_take_last_flag,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     results = []
     for spec in dict.fromkeys(opponents):
         opponent = make_policy(spec, args.device, args.greedy)
         result = evaluate(candidate, opponent, pairs=args.pairs,
                           batch_size=args.batch_size, seed=args.seed,
-                          candidate_setup=candidate_setup, opponent_setup=opponent_setup)
+                          candidate_setup=candidate_setup, opponent_setup=opponent_setup,
+                          diagnostics=args.diagnostics)
         if args.candidate_setup or args.opponent_setup:
             result["candidate_setup"] = str(args.candidate_setup) if args.candidate_setup else None
             result["opponent_setup"] = str(args.opponent_setup) if args.opponent_setup else None
         result["checkpoint_sampling"] = "argmax" if args.greedy else "categorical"
+        if isinstance(candidate, CheckpointPolicy) and (
+            args.candidate_temperature is not None or args.candidate_reversal_penalty or
+            args.candidate_take_last_flag
+        ):
+            result["candidate_inference"] = {
+                "temperature": candidate.temperature,
+                "reversal_penalty": candidate.reversal_penalty,
+                "take_last_flag": candidate.take_last_flag,
+            }
+            result["opponent_temperature"] = getattr(opponent, "temperature", None)
+            result.pop("checkpoint_sampling")
         results.append(result)
         print(json.dumps(result), flush=True)
     if args.output:

@@ -1,13 +1,16 @@
 """Checks for observation-only opponents and paired match accounting."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from junqi import CELLS, NO_ACTION, Batch, Kind, Terrain, board, judge
-from junqi.evaluation import _latest_snapshots, _paired_layouts, _select_rows, evaluate, make_policy
+from junqi import CELLS, NO_ACTION, Batch, Kind, Outcome, Terrain, board, judge
+from junqi.evaluation import (
+    _latest_snapshots, _paired_layouts, _quiet_reversal_mask, _select_rows, evaluate, make_policy,
+)
 from junqi.heuristics import HEURISTICS, _rail_danger, choose_heuristic, heuristic_scores
 
 
@@ -56,6 +59,68 @@ class EvaluationTests(unittest.TestCase):
         cells[0, 35, 3] = Kind.ENGINEER
         self.assertEqual(_rail_danger(cells, row, src, dst, kind)[0], 0.0)
 
+    def test_quiet_reversal_requires_no_intervening_public_progress(self):
+        cells = np.full((6, CELLS, 8), -1, dtype=np.int16)
+        history = np.full((6, 3, 10), -1, dtype=np.int16)
+        history[:, 1] = [0, 4, 9, Outcome.QUIET, -1, -1, -1, -1, 0, -1]
+        history[:, 2] = [1, 35, 30, Outcome.QUIET, -1, -1, -1, -1, 0, -1]
+        history[1, 2, 3] = Outcome.ATTACKER_WINS
+        history[2, 2, 8] = 1 << 2
+        cells[3, 4, 1] = 1
+        history[4, 1, 0] = 2
+        history[5, 1, 3] = Outcome.ATTACKER_WINS
+        legal = np.tile([9 * CELLS + 4, 9 * CELLS + 14, NO_ACTION], (6, 1))
+        mask = _quiet_reversal_mask({"cells": cells, "history": history}, legal)
+        np.testing.assert_array_equal(np.argwhere(mask), [[0, 0]])
+
+    def test_checkpoint_inference_options_use_legal_public_information(self):
+        import torch
+
+        from junqi.policy import PolicyValueNet
+
+        class FixedLogits(PolicyValueNet):
+            def forward(self, observation, legal_ids):
+                assert observation["history"].shape[1] == 0
+                logits = torch.tensor([0.5, 0.0, -1.0]).expand(len(legal_ids), -1)
+                return logits.masked_fill(legal_ids < 0, -torch.inf), None
+
+        model = FixedLogits(width=8, history_length=0)
+        with TemporaryDirectory() as folder:
+            checkpoint = Path(folder) / "checkpoint.pt"
+            torch.save({"model": model.state_dict(),
+                        "model_config": {"width": 8, "history_length": 0}}, checkpoint)
+            default = make_policy(checkpoint)
+            greedy = make_policy(checkpoint, greedy=True)
+            colder = make_policy(checkpoint, temperature=0.5)
+            guarded = make_policy(checkpoint, temperature=0, reversal_penalty=1, take_last_flag=True)
+            for policy in (default, greedy, colder, guarded):
+                policy.model = model
+
+        reverse, quiet, flag = 9 * CELLS + 4, 9 * CELLS + 14, 9 * CELLS + 58
+        ids = np.tile([reverse, quiet, flag], 3)
+        offsets = np.arange(4) * 3
+        observation = {
+            "cells": np.full((3, CELLS, 8), -1, dtype=np.int16),
+            "history": np.full((3, guarded.history_length, 10), -1, dtype=np.int16),
+            "global": np.zeros((3, 12), dtype=np.int32),
+        }
+        observation["cells"][:2, 58, 1] = 1
+        observation["cells"][:2, 58, 3] = Kind.FLAG
+        observation["history"][:, -1] = [0, 4, 9, Outcome.QUIET, -1, -1, -1, -1, 0, -1]
+        observation["global"][:, 6:10] = [[1, 1, 1, 0], [1, 1, 1, 1], [1, 1, 1, 0]]
+        rng = np.random.default_rng(71)
+        np.testing.assert_array_equal(greedy(observation, ids, offsets, rng), [reverse] * 3)
+        np.testing.assert_array_equal(guarded(observation, ids, offsets, rng), [flag, quiet, quiet])
+
+        for policy in (default, colder):
+            expected_rng = np.random.default_rng(71)
+            generator = torch.Generator().manual_seed(int(expected_rng.integers(np.iinfo(np.int64).max)))
+            noise = torch.empty((3, 3)).exponential_(generator=generator).log_()
+            expected = (torch.tensor([0.5, 0.0, -1.0]) / policy.temperature - noise).argmax(1)
+            np.testing.assert_array_equal(
+                policy(observation, ids, offsets, np.random.default_rng(71)), ids[expected]
+            )
+
     def test_row_selection_packs_legal_actions_in_order(self):
         obs = {"cells": np.arange(5)}
         ids = np.arange(10)
@@ -78,6 +143,42 @@ class EvaluationTests(unittest.TestCase):
         lo, hi = result["paired_bootstrap_95"]
         self.assertLessEqual(lo, result["score"])
         self.assertLessEqual(result["score"], hi)
+        del result["wall_seconds"], repeated["wall_seconds"]
+        self.assertEqual(result, repeated)
+
+    def test_diagnostics_leave_legacy_policy_observations_and_results_unchanged(self):
+        class NoHistoryPolicy:
+            name = "no-history"
+            history_length = 0
+
+            def __init__(self):
+                self.moves = 0
+
+            def __call__(self, observation, ids, offsets, rng):
+                if observation["history"].shape[1] != 0:
+                    raise AssertionError("diagnostics changed the policy's history")
+                self.moves += len(offsets) - 1
+                row = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+                quiet = observation["cells"][row, ids % CELLS, 1] == -1
+                keys = rng.random(len(ids)) + quiet
+                return np.array([
+                    ids[start + keys[start:stop].argmax()]
+                    for start, stop in zip(offsets[:-1], offsets[1:])
+                ])
+
+        plain, measured = NoHistoryPolicy(), NoHistoryPolicy()
+        kwargs = {"pairs": 2, "batch_size": 2, "seed": 59}
+        result = evaluate(plain, NoHistoryPolicy(), **kwargs)
+        repeated = evaluate(measured, NoHistoryPolicy(), diagnostics=True, **kwargs)
+        diagnostics = json.loads(json.dumps(repeated.pop("diagnostics")))
+        self.assertEqual(diagnostics["candidate_moves"], plain.moves)
+        self.assertEqual(diagnostics["candidate_moves"], measured.moves)
+        self.assertGreater(diagnostics["candidate_quiet_reversals"], 0)
+        self.assertEqual(diagnostics["candidate_quiet_reversal_rate"],
+                         diagnostics["candidate_quiet_reversals"] / measured.moves)
+        self.assertGreater(diagnostics["quiet_limit_draws"], 0)
+        self.assertLessEqual(diagnostics["quiet_limit_draws"], repeated["draws"])
+        self.assertEqual(diagnostics["median_max_quiet_plies"], 70)
         del result["wall_seconds"], repeated["wall_seconds"]
         self.assertEqual(result, repeated)
 

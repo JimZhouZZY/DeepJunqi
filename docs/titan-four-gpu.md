@@ -88,3 +88,34 @@ BLUEPRINT="$RUN/blueprint"
   --output "$BLUEPRINT/replay.json"
 "$PYTHON" -m junqi.replay "$BLUEPRINT/replay.json" -o "$BLUEPRINT/replay.html"
 ```
+
+## 复盘后的推理改进
+
+原谱第 341 至 383 步连续 43 步无交战，含南方团长和司令各一次原路折返。第 260 步南方师长进攻失败后，第 314 步南方军长再攻同一枚未移动的敌子。从南方当时知道的战斗信息推断，守方可能是军长、司令或地雷，南方军长在这三种情况下都无法存活。第 260 步已超出 16 步输入窗口。第 314 步是模型在该局面下评分第一的走法，概率为 52.9%。该局面的棋谱片段已保存为回归测试。
+
+改进版沿用冻结权重和布阵，采用 0.5 采样温度。若同席上次移子和其后的公开事件都无交战、亮旗或淘汰，且原格仍为空，对立即返回原格的走法扣 1 个 logit。若唯一存活敌方的已公开军旗可以合法夺取，则直接完成终局。现有命令默认仍使用原采样配置。
+
+Titan 上用新种子 `247109` 和正式评测入口比较推理设置，每行 512 局换边赛。表中折返指同一席位紧接上一手空走而原路返回，且两手之间无交战或淘汰，占候选方全部行棋的比例。静默和棋指连续 70 步无交战触发判和。
+
+| 对手 | 原版得分 | 改进版得分 | 折返率（原版 → 改进版） | 静默和棋（原版 → 改进版） |
+| --- | ---: | ---: | ---: | ---: |
+| `railguard` | 80.7% | 86.2% | 3.29% → 1.59% | 112 → 103 |
+| `strategic` | 82.7% | 88.5% | 2.79% → 0.98% | 47 → 32 |
+
+改进版在同批阵型直接对原版得分 55.4%（277 / 13 / 222，95% 配对区间 50.7–60.0%），用种子 `73190473` 重跑为 58.7%（297 / 7 / 208，区间 53.9–63.3%）。在 `247109` 上，单独改成每步选最高分后，对 `railguard` 的折返率为 20.5%，512 局有 262 局因静默判和，得分 73.8%。这些是固定模型与程序对手的比较。推理设置尚未解决此前战斗证据的保留和使用问题。
+
+相同阵型的示例对局中，改进版在第 370 步获胜，最长无交战段从 43 步变为 35 步。按表中的条件，折返从 4 次变为 3 次。若同时计入两手之间发生交战或淘汰的折返，原版有 5 次，改进版有 11 次。这类折返是否有战术作用要逐局判断。
+
+```sh
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+  --candidate "$BLUEPRINT/move.pt" --candidate-setup "$BLUEPRINT/setup.json" \
+  --candidate-temperature .5 --candidate-reversal-penalty 1 --candidate-take-last-flag \
+  --opponent railguard --opponent strategic --device cuda --pairs 256 --batch-size 256 \
+  --seed 247109 --diagnostics --output "$RUN/inference-cli/recheck.json"
+
+"$PYTHON" -m junqi.play \
+  --north-south "$BLUEPRINT/move.pt" --north-south-setup "$BLUEPRINT/setup.json" \
+  --north-south-temperature .5 --north-south-reversal-penalty 1 --north-south-take-last-flag \
+  --east-west railguard --device cpu --layout-seed 113838 --move-seed 770221 \
+  --output "$BLUEPRINT/replay-improved.json"
+```
