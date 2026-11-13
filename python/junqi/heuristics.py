@@ -7,7 +7,7 @@ import numpy as np
 
 from . import CELLS, INVENTORY, KINDS, NO_ACTION, Kind, Terrain, board
 
-HEURISTICS = ("random", "greedy", "tactical", "strategic")
+HEURISTICS = ("random", "greedy", "tactical", "strategic", "railguard")
 
 # Approximate value of each piece to a team. The flag is valued separately
 # from a trading piece because its loss immediately eliminates its seat.
@@ -145,9 +145,83 @@ def _strategic_scores(observations, row, src, dst, kind, attack):
     return score
 
 
+@lru_cache(maxsize=1)
+def _rail_paths():
+    """Build padded ordinary rail rays from public board topology."""
+    topology = board()
+    coordinates = topology["coordinates"]
+    rails = [[] for _ in range(CELLS)]
+    for start, end in topology["rail_edges"].tolist():
+        rails[start].append(end)
+        rails[end].append(start)
+    rotations = topology["rotations"]
+    turns = set()
+    for rotation in rotations:
+        for a, b, c in ((9, 4, 30), (4, 30, 35)):
+            x, y, z = map(int, (rotation[a], rotation[b], rotation[c]))
+            turns.update(((x, y, z), (z, y, x)))
+
+    def extend(path):
+        a, b = path[-2:]
+        dx, dy = coordinates[b] - coordinates[a]
+        valid = []
+        for c in rails[b]:
+            if c in path:
+                continue
+            ex, ey = coordinates[c] - coordinates[b]
+            if (a, b, c) in turns or (dx * ey == dy * ex and dx * ex + dy * ey > 0):
+                valid.extend(extend([*path, c]))
+        return valid or [path[1:]]
+
+    paths = [[path for neighbor in rails[cell] for path in extend([cell, neighbor])]
+             for cell in range(CELLS)]
+    width = max(map(len, paths))
+    length = max(len(path) for rays in paths for path in rays)
+    padded = np.full((CELLS, width, length), CELLS, dtype=np.int16)
+    for cell, rays in enumerate(paths):
+        for i, path in enumerate(rays):
+            padded[cell, i, :len(path)] = path
+    return padded
+
+
+def _rail_danger(cells, row, src, dst, kind):
+    """Estimate retaliation from the first visible blocker on each rail ray."""
+    owners = np.pad(cells[:, :, 1], ((0, 0), (0, 1)), constant_values=-1)
+    paths = _rail_paths()[dst]
+    blocked = (owners[row[:, None, None], paths] >= 0) & (paths != src[:, None, None])
+    nearest = np.take_along_axis(paths, blocked.argmax(axis=2)[..., None], axis=2)[..., 0]
+    nearest = np.where(blocked.any(axis=2), nearest, CELLS)
+    enemy = owners[row[:, None], nearest] % 2 == 1
+    enemy &= nearest < CELLS
+    origin = cells[row[:, None], nearest.clip(max=CELLS - 1)]
+    possible_mobile = origin[:, :, 3] != Kind.MINE
+    possible_mobile &= origin[:, :, 3] != Kind.FLAG
+    edge_hq = origin[:, :, 0] == Terrain.HEADQUARTERS
+    enemy &= possible_mobile & ~edge_hq
+    # Beyond immediate movement legality, a stationary piece can also be a
+    # mine. Downweight these threats, plus opponents that have already revealed
+    # an engineer weaker than our destination piece.
+    stationary_rear = (origin[:, :, 4] == 0) & ((nearest % 30) // 5 >= 4)
+    weights = np.where(stationary_rear, 0.5, 1.0)
+    harmless = (origin[:, :, 3] == Kind.ENGINEER) & (kind[:, None] > Kind.ENGINEER)
+    harmless &= kind[:, None] != Kind.BOMB
+    weighted = np.where(enemy & ~harmless, weights, 0.0)
+    return weighted.max(axis=1) * (cells[row, dst, 0] != Terrain.CAMP)
+
+
+def _railguard_scores(observations, row, src, dst, kind, attack):
+    score = _strategic_scores(observations, row, src, dst, kind, attack)
+    cells = observations["cells"]
+    danger = _rail_danger(cells, row, src, dst, kind)
+    # The moving piece replaces the target. Its source is empty in this
+    # approximation, which captures the long rail opened by moving away.
+    score -= 0.19 * _PIECE_VALUE[kind] * danger
+    return score
+
+
 def heuristic_scores(name, observations, ids, offsets):
     """Return packed action scores for canonical, acting-seat observations."""
-    if name not in ("greedy", "tactical", "strategic"):
+    if name not in ("greedy", "tactical", "strategic", "railguard"):
         raise ValueError(f"no deterministic scores for policy {name!r}")
     cells = observations["cells"]
     row = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
@@ -157,6 +231,8 @@ def heuristic_scores(name, observations, ids, offsets):
     attack = owners >= 0  # Legal moves cannot capture a friendly piece.
     if name == "strategic":
         return _strategic_scores(observations, row, src, dst, kind, attack)
+    if name == "railguard":
+        return _railguard_scores(observations, row, src, dst, kind, attack)
     adjacent, distance = _geometry()
     progress = distance[src] - distance[dst]
     score = 0.16 * progress + 0.08 * (cells[row, dst, 0] == Terrain.CAMP)

@@ -2,13 +2,17 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import os
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
 import torch
 
-from junqi.training import Config, resolved_config, run, subset_legal, team_targets
+from junqi import CELLS
+from junqi.training import Config, resolved_config, run, source_uniform_log_prior, subset_legal, team_targets
 
 
 class TrainingTests(unittest.TestCase):
@@ -25,6 +29,44 @@ class TrainingTests(unittest.TestCase):
         packed, offsets = subset_legal(ids, np.array([0, 2, 2, 5]), np.array([2, 1, 0, 2]))
         np.testing.assert_array_equal(packed, [2, 3, 4, 0, 1, 2, 3, 4])
         np.testing.assert_array_equal(offsets, [0, 3, 3, 5, 8])
+
+    def test_damping_prior_gives_each_movable_piece_equal_mass(self):
+        actions = torch.tensor([[1, 2, CELLS + 2, -1]])
+        prior = source_uniform_log_prior(actions, torch.float32).exp()
+        torch.testing.assert_close(prior[0, :3], torch.tensor([0.25, 0.25, 0.50]))
+
+    @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
+    def test_distributed_resume_reproduces_two_rank_updates(self):
+        def train(output, updates, *extra):
+            cmd = [
+                sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
+                "-m", "junqi.training", "--output-dir", str(output), "--updates", str(updates),
+                "--envs", "2", "--width", "8", "--history-limit", "2", "--minibatch", "128",
+                "--epochs", "1", "--threads", "1", "--seed", "19", "--greedy-fraction", "0.5",
+                "--damping", "0.04", "--damping-updates", "2", "--target-kl", "0.1",
+                *extra,
+            ]
+            env = dict(os.environ, OMP_NUM_THREADS="1")
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=50)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        with TemporaryDirectory() as tmp:
+            whole, split = Path(tmp) / "whole", Path(tmp) / "split"
+            train(whole, 2)
+            train(split, 1)
+            train(split, 1, "--resume", str(split / "latest.pt"))
+            complete = torch.load(whole / "latest.pt", map_location="cpu", weights_only=True)
+            resumed = torch.load(split / "latest.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(resumed["world_size"], 2)
+            self.assertEqual(len(resumed["rank_rng"]), 2)
+            self.assertEqual(resumed["update"], 2)
+            self.assertEqual(resumed["plies"], complete["plies"])
+            for key, weight in complete["model"].items():
+                torch.testing.assert_close(resumed["model"][key], weight, rtol=0, atol=0)
+            rows = [json.loads(line) for line in (split / "metrics.jsonl").read_text().splitlines()]
+            self.assertTrue(all(row["games"] == 4 and row["used_samples"] % 2 == 0 for row in rows))
+            self.assertAlmostEqual(rows[0]["damping"], 0.04)
+            self.assertAlmostEqual(rows[1]["damping"], 0.02)
 
     def test_resume_reproduces_uninterrupted_updates(self):
         from argparse import Namespace

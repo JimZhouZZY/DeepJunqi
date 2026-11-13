@@ -1,0 +1,90 @@
+# Titan 四卡基础策略
+
+本轮在 `four-dark-v1` 上训练独立布阵和行棋策略。行棋沿用已有的格点网络和 16 步可见历史，使用完整对局的队伍回报和同步 PPO。四张卡分别采样对局，再同步梯度。行棋的合法走法先验从可动棋子中均匀选择，再均匀选择该棋子的合法落点。训练包含向该先验和采样策略的 KL 约束，并逐步降低先验约束与学习率。布阵从手写防守先验出发，逐格按合法掩码采样，由冻结行棋策略的终局回报单独更新。 [Ataraxos 方法](https://www.nature.com/articles/s41586-026-11036-y)
+
+## 运行
+
+先按照 [Titan 环境](titan-training.md#环境) 构建引擎。训练、评测和棋谱都位于 Titan 的 `~/code/junqi/runs/titan-four-20261113/`。
+
+四条单卡短跑从上轮冻结的 `titan-fork-20261113/checkpoint_0012.pt` 恢复，在 PPO 对局中分别混入 `greedy`、`tactical`、`strategic` 或 `random`。每条跑 10 次更新。四卡主跑用 `pilot-greedy/checkpoint_0022.pt` 热启动，并混合自博弈和对冻结的 `pilot-strategic/checkpoint_0022.pt` 的对局。热启动继承模型权重和架构，训练步数与优化器从新一轮开始计算。
+
+```sh
+cd ~/code/junqi
+PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
+export PYTHONPATH="$PWD/python:$PWD/build"
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
+RUN=runs/titan-four-20261113
+REPRO=runs/titan-four-reproduction
+START=runs/titan-fork-20261113/checkpoint_0012.pt
+
+card=0
+for opponent in greedy tactical strategic random; do
+  CUDA_VISIBLE_DEVICES="$card" "$PYTHON" -m junqi.training \
+    --device cuda --threads 1 --output-dir "$REPRO/pilot-$opponent" \
+    --resume "$START" --fork-opponent "$opponent" --updates 10 &
+  card=$((card + 1))
+done
+wait
+
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_policy --output "$REPRO/setup.json" \
+  --checkpoint "$REPRO/pilot-greedy/checkpoint_0022.pt" --opponent strategic \
+  --device cuda --iterations 6 --pairs 128 --batch-size 128 --seed 20261115
+
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+"$PYTHON" -m torch.distributed.run --standalone --nproc-per-node=4 -m junqi.training \
+  --device cuda --threads 1 --output-dir "$REPRO/ddp-main" \
+  --warm-start "$REPRO/pilot-greedy/checkpoint_0022.pt" \
+  --opponent "$REPRO/pilot-strategic/checkpoint_0022.pt" --greedy-fraction .50 \
+  --setup-policy "$REPRO/setup.json" --updates 28 --envs 96 --minibatch 384 \
+  --epochs 2 --seed 2026111304 --lr .00024 --lr-end .00008 --lr-decay-updates 27 \
+  --damping .012 --damping-updates 27 --target-kl .05 --max-seconds 510 \
+  --checkpoint-every 4
+```
+
+每次更新每卡采样 96 局完整对局，各卡从本地样本随机取相同数量参加优化。用 `--resume` 继续时应保留四个 worker 及原来的配置。评测种子与训练不同，换边赛固定双方的阵型分配与先手。胜、和、负记 1、0.5、0 分。
+
+## 验收
+
+四张 TITAN Xp 同步完成 28 次 PPO 更新，累计 10,752 局、3,472,910 步。采样与优化合计 265.7 秒，每次更新的中位吞吐量为 13,066 步/秒。四卡恢复测试从第 1 次更新的检查点继续完成第 2 次更新。Titan 上通过 3 项 CTest 和 28 项 Python 测试。
+
+用种子 `113807` 比较各检查点，每格 256 局，双方使用随机布阵。第 28 次更新在这四组对手上的得分最高。它在种子 `780305` 下与第 20 次更新直接换边对弈 512 局，得分 56.8%，配对 95% 区间为 53.2–60.6%。
+
+| 更新次数 | 热启动模型 | 冻结训练对手 | `railguard` | `strategic` |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 52.3% | 53.9% | 61.7% | 66.0% |
+| 12 | 60.5% | 59.0% | 65.4% | 73.0% |
+| 20 | 65.6% | 66.4% | 71.5% | 75.0% |
+| 28 | 74.6% | 69.9% | 76.8% | 77.5% |
+
+冻结第 28 次更新的行棋策略后，用新种子 `991381` 复测。每行 512 局，包含 256 对换边对局。双方均使用引擎随机布阵，以比较行棋策略。`railguard` 是未参与训练的启发式对手。
+
+| 对手 | 胜 / 和 / 负 | 队伍得分 | 配对 95% 区间 |
+| --- | ---: | ---: | ---: |
+| 上轮冻结模型 | 361 / 53 / 98 | 75.7% | 72.4–79.1% |
+| 热启动模型 | 349 / 53 / 110 | 73.3% | 69.9–76.7% |
+| `railguard` | 341 / 107 / 64 | 77.1% | 74.1–80.1% |
+| `strategic` | 368 / 43 / 101 | 76.1% | 72.7–79.4% |
+| `random` | 457 / 29 / 26 | 92.1% | 90.1–94.0% |
+
+固定双方都使用第 28 次更新的行棋模型，训练后的布阵对随机布阵得分 64.3%（321 / 16 / 175，区间 60.0–68.5%），对训练前的手写先验得分 51.7%（254 / 21 / 237，区间 47.1–56.3%）。当前样本支持使用这套布阵，学习更新在先验基础上的净收益尚待确认。组合策略在另一批 512 局（种子 `650219`）中，对随机布阵的 `railguard` 得分 81.8%（362 / 114 / 36，区间 79.1–84.6%）。这些结果来自一条四卡训练主跑和程序对手，尚无真人对局数据。
+
+```sh
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+  --candidate "$RUN/blueprint/move.pt" --candidate-setup "$RUN/blueprint/setup.json" \
+  --opponent railguard --device cuda --pairs 256 --batch-size 256 --seed 650219 \
+  --output "$RUN/blueprint/railguard-recheck.json"
+```
+
+## 对弈与复盘
+
+冻结模型位于 `runs/titan-four-20261113/blueprint/`，其中 `move.pt` 是行棋检查点，`setup.json` 是布阵策略，`manifest.json` 记录来源和校验值。沿用前面的 Titan 环境，可在 CPU 上生成完整棋谱。示例由北南队的冻结策略对东西队的 `railguard`，北南队在第 394 步获胜。已保存的 `demo.json` 可以逐步重放。用相同种子在不同硬件和 PyTorch 版本上重新采样，棋局可能不同。
+
+```sh
+BLUEPRINT="$RUN/blueprint"
+"$PYTHON" -m junqi.play \
+  --north-south "$BLUEPRINT/move.pt" --north-south-setup "$BLUEPRINT/setup.json" \
+  --east-west railguard --device cpu --layout-seed 113838 --move-seed 770221 \
+  --output "$BLUEPRINT/replay.json"
+"$PYTHON" -m junqi.replay "$BLUEPRINT/replay.json" -o "$BLUEPRINT/replay.html"
+```
