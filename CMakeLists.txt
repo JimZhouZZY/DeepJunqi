@@ -38,9 +38,11 @@ if(JUNQI_PYTHON)
     pybind11_add_module(_junqi bindings/python.cpp)
     target_link_libraries(_junqi PRIVATE junqi)
     if(BUILD_TESTING)
-        add_test(NAME junqi_python
-            COMMAND "${CMAKE_COMMAND}" -E env
-                "PYTHONPATH=${CMAKE_SOURCE_DIR}/python:$<TARGET_FILE_DIR:_junqi>"
-                "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_python.py")
+        foreach(test_script IN ITEMS python replay)
+            add_test(NAME junqi_${test_script}
+                COMMAND "${CMAKE_COMMAND}" -E env
+                    "PYTHONPATH=${CMAKE_SOURCE_DIR}/python:$<TARGET_FILE_DIR:_junqi>"
+                    "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_${test_script}.py")
+        endforeach()
     endif()
 endif()
