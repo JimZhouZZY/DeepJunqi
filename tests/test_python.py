@@ -7,182 +7,192 @@ from junqi import judge
 
 
 def compare_observations(test, actual, expected):
-    for key in ("cells", "history", "global", "piece_support"):
-        np.testing.assert_array_equal(actual[key], expected[key])
+  for key in ("cells", "history", "global", "piece_support"):
+    np.testing.assert_array_equal(actual[key], expected[key])
 
 
 class JunqiTests(unittest.TestCase):
-    def test_observations_and_legal_actions(self):
-        game = junqi.Game(seed=17, first=2)
-        observation = game.observe(history_limit=3)
-        self.assertEqual(observation["cells"].shape, (junqi.CELLS, 8))
-        self.assertEqual(observation["history"].shape, (3, 10))
-        self.assertEqual(observation["global"].shape, (12,))
-        self.assertEqual(observation["piece_support"].shape, (junqi.CELLS,))
-        self.assertEqual(observation["cells"].dtype, np.int16)
-        self.assertEqual(observation["history"].dtype, np.int16)
-        self.assertEqual(observation["global"].dtype, np.int32)
-        self.assertEqual(observation["piece_support"].dtype, np.uint16)
-        self.assertTrue(np.all(observation["history"] == -1))
-        self.assertEqual(observation["global"][0], 2)
-        self.assertEqual(np.count_nonzero(observation["cells"][:, 2] >= 0), junqi.LAYOUT_SIZE)
-        own = observation["cells"][:, 2] >= 0
-        np.testing.assert_array_equal(observation["piece_support"][own],
-                                      1 << observation["cells"][own, 2])
-        np.testing.assert_array_equal(observation["piece_support"] == 0,
-                                      observation["cells"][:, 1] == -1)
-        self.assertEqual(game.observe(history_limit=0)["history"].shape, (0, 10))
-        with self.assertRaises(ValueError):
-            game.observe(history_limit=junqi.MAX_HISTORY + 1)
+  def test_observations_and_legal_actions(self):
+    game = junqi.Game(seed=17, first=2)
+    observation = game.observe(history_limit=3)
+    self.assertEqual(observation["cells"].shape, (junqi.CELLS, 8))
+    self.assertEqual(observation["history"].shape, (3, 10))
+    self.assertEqual(observation["global"].shape, (12,))
+    self.assertEqual(observation["piece_support"].shape, (junqi.CELLS,))
+    self.assertEqual(observation["cells"].dtype, np.int16)
+    self.assertEqual(observation["history"].dtype, np.int16)
+    self.assertEqual(observation["global"].dtype, np.int32)
+    self.assertEqual(observation["piece_support"].dtype, np.uint16)
+    self.assertTrue(np.all(observation["history"] == -1))
+    self.assertEqual(observation["global"][0], 2)
+    self.assertEqual(np.count_nonzero(observation["cells"][:, 2] >= 0), junqi.LAYOUT_SIZE)
+    own = observation["cells"][:, 2] >= 0
+    np.testing.assert_array_equal(
+      observation["piece_support"][own], 1 << observation["cells"][own, 2]
+    )
+    np.testing.assert_array_equal(
+      observation["piece_support"] == 0, observation["cells"][:, 1] == -1
+    )
+    self.assertEqual(game.observe(history_limit=0)["history"].shape, (0, 10))
+    with self.assertRaises(ValueError):
+      game.observe(history_limit=junqi.MAX_HISTORY + 1)
 
-        ids = game.legal_actions()
-        self.assertEqual(ids.dtype, np.int32)
-        self.assertTrue(np.all(np.diff(ids) > 0))
-        self.assertEqual(game.legal_mask().dtype, np.bool_)
-        np.testing.assert_array_equal(np.flatnonzero(game.legal_mask()), ids)
-        self.assertFalse(hasattr(game, "state"))
-        self.assertFalse(hasattr(game, "layouts"))
-        self.assertFalse(hasattr(game, "snapshot"))
-        self.assertFalse(hasattr(game, "observe_for"))
-        self.assertFalse(hasattr(junqi, "snapshot"))
-        self.assertFalse(hasattr(junqi, "record"))
+    ids = game.legal_actions()
+    self.assertEqual(ids.dtype, np.int32)
+    self.assertTrue(np.all(np.diff(ids) > 0))
+    self.assertEqual(game.legal_mask().dtype, np.bool_)
+    np.testing.assert_array_equal(np.flatnonzero(game.legal_mask()), ids)
+    self.assertFalse(hasattr(game, "state"))
+    self.assertFalse(hasattr(game, "layouts"))
+    self.assertFalse(hasattr(game, "snapshot"))
+    self.assertFalse(hasattr(game, "observe_for"))
+    self.assertFalse(hasattr(junqi, "snapshot"))
+    self.assertFalse(hasattr(junqi, "record"))
 
-    def test_absolute_and_canonical_paths_match(self):
-        game = junqi.Game(seed=92, first=3)
-        absolute = junqi.Game(seed=92, first=3)
-        for _ in range(12):
-            view = game.observe(canonical=True)
-            self.assertEqual(view["global"][0], 0)
-            self.assertEqual(view["global"][1], 0)
-            ids = game.legal_actions(canonical=True)
-            np.testing.assert_array_equal(np.flatnonzero(game.legal_mask(canonical=True)), ids)
-            action = int(ids[0])
-            absolute_action = junqi.transform_action(action, game.turn)
-            self.assertIn(absolute_action, absolute.legal_actions())
-            self.assertEqual(junqi.action_id(*junqi.decode_action(absolute_action)), absolute_action)
-            game.step(action, canonical=True)
-            absolute.step(absolute_action)
-            compare_observations(self, game.observe(), absolute.observe())
+  def test_absolute_and_canonical_paths_match(self):
+    game = junqi.Game(seed=92, first=3)
+    absolute = junqi.Game(seed=92, first=3)
+    for _ in range(12):
+      view = game.observe(canonical=True)
+      self.assertEqual(view["global"][0], 0)
+      self.assertEqual(view["global"][1], 0)
+      ids = game.legal_actions(canonical=True)
+      np.testing.assert_array_equal(np.flatnonzero(game.legal_mask(canonical=True)), ids)
+      action = int(ids[0])
+      absolute_action = junqi.transform_action(action, game.turn)
+      self.assertIn(absolute_action, absolute.legal_actions())
+      self.assertEqual(junqi.action_id(*junqi.decode_action(absolute_action)), absolute_action)
+      game.step(action, canonical=True)
+      absolute.step(absolute_action)
+      compare_observations(self, game.observe(), absolute.observe())
 
-    def test_board_and_deployment(self):
-        board = junqi.board()
-        self.assertEqual(board["deployment_cells"].shape, (4, 25))
-        self.assertEqual(board["coordinates"].shape, (junqi.CELLS, 2))
-        for quarter_turn in range(4):
-            np.testing.assert_array_equal(np.sort(board["rotations"][quarter_turn]),
-                                          np.arange(junqi.CELLS))
-        for graph in ("road_edges", "rail_edges"):
-            edges = board[graph]
-            self.assertEqual(edges.shape[1], 2)
-            self.assertTrue(np.all(edges[:, 0] < edges[:, 1]))
-            self.assertTrue(np.all(edges < junqi.CELLS))
-        layouts = judge.random_layouts(123)
-        self.assertEqual(layouts.dtype, np.uint8)
-        self.assertEqual(layouts.shape, (4, 25))
-        for seat, layout in enumerate(layouts):
-            for index, kind in enumerate(layout):
-                self.assertTrue(junqi.deployment_mask(seat, layout[:index]) & (1 << int(kind)))
-            self.assertEqual(junqi.deployment_mask(seat, layout), 0)
-        game = judge.game_from_layouts(layouts, first=2)
-        record = judge.record(game)
-        np.testing.assert_array_equal(record["layouts"], layouts)
-        self.assertEqual(record["ruleset"], junqi.RULESET)
-        with self.assertRaises(ValueError):
-            judge.replay(**{**record, "ruleset": "unknown"})
-        with self.assertRaises(TypeError):
-            judge.game_from_layouts(layouts.astype(np.float32))
+  def test_board_and_deployment(self):
+    board = junqi.board()
+    self.assertEqual(board["deployment_cells"].shape, (4, 25))
+    self.assertEqual(board["coordinates"].shape, (junqi.CELLS, 2))
+    for quarter_turn in range(4):
+      np.testing.assert_array_equal(
+        np.sort(board["rotations"][quarter_turn]), np.arange(junqi.CELLS)
+      )
+    for graph in ("road_edges", "rail_edges"):
+      edges = board[graph]
+      self.assertEqual(edges.shape[1], 2)
+      self.assertTrue(np.all(edges[:, 0] < edges[:, 1]))
+      self.assertTrue(np.all(edges < junqi.CELLS))
+    layouts = judge.random_layouts(123)
+    self.assertEqual(layouts.dtype, np.uint8)
+    self.assertEqual(layouts.shape, (4, 25))
+    for seat, layout in enumerate(layouts):
+      for index, kind in enumerate(layout):
+        self.assertTrue(junqi.deployment_mask(seat, layout[:index]) & (1 << int(kind)))
+      self.assertEqual(junqi.deployment_mask(seat, layout), 0)
+    game = judge.game_from_layouts(layouts, first=2)
+    record = judge.record(game)
+    np.testing.assert_array_equal(record["layouts"], layouts)
+    self.assertEqual(record["ruleset"], junqi.RULESET)
+    with self.assertRaises(ValueError):
+      judge.replay(**{**record, "ruleset": "unknown"})
+    with self.assertRaises(TypeError):
+      judge.game_from_layouts(layouts.astype(np.float32))
 
-    def test_hidden_information_isolation(self):
-        layouts = judge.random_layouts(123)
-        other_layouts = judge.random_layouts(456)
-        other_layouts[0] = layouts[0]
-        game = judge.game_from_layouts(layouts)
-        other = judge.game_from_layouts(other_layouts)
-        self.assertFalse(np.array_equal(judge.snapshot(game)["board"],
-                                        judge.snapshot(other)["board"]))
-        compare_observations(self, game.observe(), other.observe())
-        np.testing.assert_array_equal(game.legal_actions(), other.legal_actions())
+  def test_hidden_information_isolation(self):
+    layouts = judge.random_layouts(123)
+    other_layouts = judge.random_layouts(456)
+    other_layouts[0] = layouts[0]
+    game = judge.game_from_layouts(layouts)
+    other = judge.game_from_layouts(other_layouts)
+    self.assertFalse(np.array_equal(judge.snapshot(game)["board"], judge.snapshot(other)["board"]))
+    compare_observations(self, game.observe(), other.observe())
+    np.testing.assert_array_equal(game.legal_actions(), other.legal_actions())
 
-    def test_transaction_and_independent_branches(self):
-        batch = junqi.Batch(2, seed=27)
-        ids, offsets = batch.legal_actions()
-        self.assertEqual(ids.dtype, np.int32)
-        self.assertEqual(offsets.dtype, np.int64)
-        self.assertEqual(offsets.shape, (3,))
-        self.assertEqual(offsets[0], 0)
-        self.assertEqual(offsets[-1], len(ids))
-        for index, dense in enumerate(batch.legal_mask()):
-            np.testing.assert_array_equal(np.flatnonzero(dense), ids[offsets[index]:offsets[index + 1]])
-        before = batch.observe()
-        valid = ids[offsets[:-1]]
-        invalid = valid.copy()
-        invalid[-1] = junqi.NO_ACTION
-        with self.assertRaises(ValueError):
-            batch.step(invalid)
-        compare_observations(self, batch.observe(), before)
-        with self.assertRaises(ValueError):
-            batch.step(valid[:1])
-        with self.assertRaises(ValueError):
-            batch.step(valid.reshape(2, 1))
-        with self.assertRaises(TypeError):
-            batch.step(valid.astype(np.float32))
-        compare_observations(self, batch.observe(), before)
-        misaligned = np.ndarray(valid.shape, dtype=valid.dtype,
-                                buffer=bytearray(valid.nbytes + 1), offset=1)
-        misaligned[:] = valid
-        self.assertFalse(misaligned.flags.aligned)
-        batch.step(misaligned)
-        after = batch.observe()
-        np.testing.assert_array_equal(after["global"][:, 2], [1, 1])
-        np.testing.assert_array_equal(before["global"][:, 2], [0, 0])
+  def test_transaction_and_independent_branches(self):
+    batch = junqi.Batch(2, seed=27)
+    ids, offsets = batch.legal_actions()
+    self.assertEqual(ids.dtype, np.int32)
+    self.assertEqual(offsets.dtype, np.int64)
+    self.assertEqual(offsets.shape, (3,))
+    self.assertEqual(offsets[0], 0)
+    self.assertEqual(offsets[-1], len(ids))
+    for index, dense in enumerate(batch.legal_mask()):
+      np.testing.assert_array_equal(np.flatnonzero(dense), ids[offsets[index] : offsets[index + 1]])
+    before = batch.observe()
+    valid = ids[offsets[:-1]]
+    invalid = valid.copy()
+    invalid[-1] = junqi.NO_ACTION
+    with self.assertRaises(ValueError):
+      batch.step(invalid)
+    compare_observations(self, batch.observe(), before)
+    with self.assertRaises(ValueError):
+      batch.step(valid[:1])
+    with self.assertRaises(ValueError):
+      batch.step(valid.reshape(2, 1))
+    with self.assertRaises(TypeError):
+      batch.step(valid.astype(np.float32))
+    compare_observations(self, batch.observe(), before)
+    misaligned = np.ndarray(
+      valid.shape, dtype=valid.dtype, buffer=bytearray(valid.nbytes + 1), offset=1
+    )
+    misaligned[:] = valid
+    self.assertFalse(misaligned.flags.aligned)
+    batch.step(misaligned)
+    after = batch.observe()
+    np.testing.assert_array_equal(after["global"][:, 2], [1, 1])
+    np.testing.assert_array_equal(before["global"][:, 2], [0, 0])
 
-        branch = judge.fork(batch, [1, 1])
-        self.assertEqual(len(branch), 2)
-        for key, array in branch.observe().items():
-            np.testing.assert_array_equal(array, after[key][[1, 1]])
-        branch_ids, offsets = branch.legal_actions()
-        branch.step([branch_ids[0], branch_ids[offsets[2] - 1]])
-        compare_observations(self, batch.observe(), after)
-        self.assertNotEqual(judge.record_at(branch, 0)["actions"][-1],
-                            judge.record_at(branch, 1)["actions"][-1])
-        self.assertEqual(len(judge.record_at(batch, 1)["actions"]), 1)
-        batch.reset_at(1, seed=99, first=3)
-        np.testing.assert_array_equal(batch.observe()["global"][:, 2], [1, 0])
-        compare_observations(self, {key: array[1] for key, array in batch.observe().items()},
-                             junqi.Game(99, first=3).observe())
+    branch = judge.fork(batch, [1, 1])
+    self.assertEqual(len(branch), 2)
+    for key, array in branch.observe().items():
+      np.testing.assert_array_equal(array, after[key][[1, 1]])
+    branch_ids, offsets = branch.legal_actions()
+    branch.step([branch_ids[0], branch_ids[offsets[2] - 1]])
+    compare_observations(self, batch.observe(), after)
+    self.assertNotEqual(
+      judge.record_at(branch, 0)["actions"][-1], judge.record_at(branch, 1)["actions"][-1]
+    )
+    self.assertEqual(len(judge.record_at(batch, 1)["actions"]), 1)
+    batch.reset_at(1, seed=99, first=3)
+    np.testing.assert_array_equal(batch.observe()["global"][:, 2], [1, 0])
+    compare_observations(
+      self,
+      {key: array[1] for key, array in batch.observe().items()},
+      junqi.Game(99, first=3).observe(),
+    )
 
-    def test_batch_finishes_and_replays(self):
-        batch = junqi.Batch(4)
-        layouts = [judge.random_layouts(seed) for seed in (1, 2, 3, 4)]
-        judge.reset_layouts(batch, layouts)
-        rng = np.random.default_rng(400)
-        for _ in range(8_000):
-            obs = batch.observe(history_limit=2, canonical=True)
-            if obs["global"][:, 4].all():
-                break
-            ids, offsets = batch.legal_actions(canonical=True)
-            actions = np.full(len(batch), junqi.NO_ACTION, dtype=np.int32)
-            for index, (begin, end) in enumerate(zip(offsets[:-1], offsets[1:])):
-                if begin != end:
-                    actions[index] = rng.choice(ids[begin:end])
-            batch.step(actions, canonical=True)
-        else:
-            self.fail("four random games did not finish within 8,000 steps")
+  def test_batch_finishes_and_replays(self):
+    batch = junqi.Batch(4)
+    layouts = [judge.random_layouts(seed) for seed in (1, 2, 3, 4)]
+    judge.reset_layouts(batch, layouts)
+    rng = np.random.default_rng(400)
+    for _ in range(8_000):
+      obs = batch.observe(history_limit=2, canonical=True)
+      if obs["global"][:, 4].all():
+        break
+      ids, offsets = batch.legal_actions(canonical=True)
+      actions = np.full(len(batch), junqi.NO_ACTION, dtype=np.int32)
+      for index, (begin, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+        if begin != end:
+          actions[index] = rng.choice(ids[begin:end])
+      batch.step(actions, canonical=True)
+    else:
+      self.fail("four random games did not finish within 8,000 steps")
 
-        final = batch.observe(history_limit=2)
-        self.assertTrue(np.all(final["global"][:, 1] == -1))
-        self.assertFalse(batch.legal_mask().any())
-        for index in range(len(batch)):
-            replay = judge.replay(**judge.record_at(batch, index))
-            self.assertTrue(replay.done)
-            self.assertEqual(replay.turn, -1)
-            compare_observations(self, replay.observe(history_limit=2),
-                                 {key: array[index] for key, array in final.items()})
-        batch.step([junqi.NO_ACTION] * len(batch))
-        compare_observations(self, batch.observe(history_limit=2), final)
-        batch.reset(seed=8)
-        self.assertTrue(np.all(batch.observe()["global"][:, 4] == 0))
+    final = batch.observe(history_limit=2)
+    self.assertTrue(np.all(final["global"][:, 1] == -1))
+    self.assertFalse(batch.legal_mask().any())
+    for index in range(len(batch)):
+      replay = judge.replay(**judge.record_at(batch, index))
+      self.assertTrue(replay.done)
+      self.assertEqual(replay.turn, -1)
+      compare_observations(
+        self,
+        replay.observe(history_limit=2),
+        {key: array[index] for key, array in final.items()},
+      )
+    batch.step([junqi.NO_ACTION] * len(batch))
+    compare_observations(self, batch.observe(history_limit=2), final)
+    batch.reset(seed=8)
+    self.assertTrue(np.all(batch.observe()["global"][:, 4] == 0))
 
 
 if __name__ == "__main__":
-    unittest.main()
+  unittest.main()

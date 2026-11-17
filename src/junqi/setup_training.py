@@ -1,0 +1,410 @@
+"""冻结行棋策略，以完整换边对局训练神经网络或表格布阵策略。"""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from . import KINDS, LAYOUT_SIZE, Kind, deployment_mask, judge
+from .ataraxos_setup import AtaraxosSetupNet, AtaraxosSetupPolicy
+from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
+from .inference import make_policy
+from .play import play_leg
+from .setup_policy import SetupPolicy, _choices, _geometry, _probabilities, load_setup_policy
+
+
+def _reinforce_step(policy, sampled, masks, scores, lr, initial):
+  # Each pair outcome belongs to the team, so both sampled layouts receive
+  # the same advantage. Compute the gradient under the exact sampled masks.
+  advantages = (scores - scores.mean()) / max(scores.std(), 0.1)
+  weights = np.repeat(advantages, 2)[:, None, None]
+  probabilities = _probabilities(policy.logits, _choices()[masks])
+  indicators = np.eye(KINDS)[sampled]
+  gradient = ((indicators - probabilities) * weights).mean(axis=0)
+  # Keep exploration when a small outcome sample moves a probability sharply.
+  policy.logits += lr * (gradient - 0.015 * (policy.logits - initial))
+
+
+# 神经和表格布阵共用换边采样；抽到的阵型随所属队伍一起换边。
+def _sample_games(candidate, opponent, policy, opponent_setup, pairs, batch_size, rng):
+
+  layouts, draws, masks = policy._draw(rng, pairs * 2)
+  layouts = layouts.reshape(pairs, 2, LAYOUT_SIZE)
+  seeds = rng.integers(np.iinfo(np.int64).max, size=pairs)
+  opponents = (
+    None
+    if opponent_setup is None
+    else opponent_setup.sample(rng, pairs * 2).reshape(pairs, 2, LAYOUT_SIZE)
+  )
+  outcomes = np.empty((pairs, 2), dtype=np.int8)
+  plies = 0
+  for begin in range(0, pairs, batch_size):
+    end = min(begin + batch_size, pairs)
+    leg = np.asarray([judge.random_layouts(int(seed)) for seed in seeds[begin:end]])
+    leg[:, ::2] = layouts[begin:end]
+    if opponents is not None:
+      leg[:, 1::2] = opponents[begin:end]
+    for side in range(2):
+      outcomes[begin:end, side], lengths = play_leg(
+        candidate, opponent, np.roll(leg, side, axis=1), side, rng
+      )
+      plies += int(lengths.sum())
+  return draws, masks, outcomes, plies
+
+
+def _masked_log_probs(logits, allowed):
+  return F.log_softmax(logits.float().masked_fill(~allowed, -torch.inf), dim=-1)
+
+
+def _imitate(policy, optimizer, teacher, rng, count, minibatch):
+  layouts = teacher.sample(rng, count).copy()
+  _, columns, mirror = _geometry()
+  left_flag = (layouts[:, columns < 2] == Kind.FLAG).any(axis=1)
+  layouts[left_flag] = layouts[left_flag][:, mirror]
+  device, model = policy.device, policy.model
+  model.train()
+  losses = []
+  for begin in range(0, count, minibatch):
+    batch = layouts[begin : begin + minibatch]
+    masks = np.array(
+      [[deployment_mask(0, row[:slot]) for slot in range(LAYOUT_SIZE)] for row in batch],
+      dtype=np.uint16,
+    )
+    masks[:, columns < 2] &= np.uint16((1 << KINDS) - 1 - (1 << Kind.FLAG))
+    legal = torch.as_tensor(_choices()[masks], device=device)
+    targets = torch.as_tensor(batch, device=device, dtype=torch.long)
+    logits, _, _ = model(targets)
+    log_probs = _masked_log_probs(logits, legal)
+    loss = -log_probs.gather(-1, targets[..., None]).mean()
+    if not torch.isfinite(loss):
+      raise FloatingPointError("nonfinite Ataraxos setup imitation loss")
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+    optimizer.step()
+    losses.append(loss.detach())
+  return float(torch.stack(losses).mean())
+
+
+def _optimize(policy, optimizer, rng, draws, masks, outcomes, batch_size, epochs, temperature):
+  model, device = policy.model, policy.device
+  # Each sampled setup played both legs. Expand at the loss so each game
+  # outcome has its own clipped advantage while the Transformer runs once.
+  # 同一阵型的两盘结果各自计算优势，Transformer 只需编码一次。
+  target = torch.as_tensor(outcomes, device=device, dtype=torch.long).repeat_interleave(2, dim=0)
+  layouts = torch.as_tensor(draws, device=device, dtype=torch.long)
+  legal = torch.as_tensor(_choices()[masks], device=device)
+  model.eval()
+  old_log_probs, advantages, entropy_targets = [], [], []
+  with torch.no_grad():
+    for begin in range(0, len(layouts), batch_size):
+      rows = slice(begin, begin + batch_size)
+      logits, outcome_logits, entropy = model(layouts[rows])
+      old = _masked_log_probs(logits, legal[rows])
+      chosen = old.gather(-1, layouts[rows, :, None]).squeeze(-1)
+      future_surprisal = -chosen.flip(1).cumsum(1).flip(1)
+      outcome = outcome_logits.float().softmax(-1)
+      value = outcome[..., 2] - outcome[..., 0]
+      advantage = target[rows, None, :].float() - value[..., None]
+      advantage += temperature * (future_surprisal - 10 * entropy.float())[..., None]
+      old_log_probs.append(old)
+      advantages.append(advantage)
+      entropy_targets.append(future_surprisal / 10)
+  old_log_probs = torch.cat(old_log_probs)
+  advantages = torch.cat(advantages)
+  entropy_targets = torch.cat(entropy_targets)
+  model.train()
+  metrics = []
+  for _ in range(epochs):
+    order = rng.permutation(len(layouts))
+    for begin in range(0, len(layouts), batch_size):
+      rows = torch.as_tensor(order[begin : begin + batch_size], device=device)
+      allowed = legal[rows]
+      placed = layouts[rows, :, None]
+      logits, outcome_logits, entropy = model(layouts[rows])
+      new_log_probs = _masked_log_probs(logits, allowed)
+      old_log_probs_rows = old_log_probs[rows]
+      selected = new_log_probs.gather(-1, placed).squeeze(-1)
+      old_selected = old_log_probs_rows.gather(-1, placed).squeeze(-1)
+      ratio = (selected - old_selected).exp()[..., None]
+      advantage = advantages[rows]
+      ppo = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).mean()
+      log_ratio = new_log_probs.masked_fill(~allowed, 0) - old_log_probs_rows.masked_fill(
+        ~allowed, 0
+      )
+      kl = (new_log_probs.exp() * log_ratio).sum(-1).mean()
+      log_outcomes = F.log_softmax(outcome_logits.float(), dim=-1)
+      classes = (target[rows, None, :] + 1).expand(-1, LAYOUT_SIZE, -1)
+      value_loss = -log_outcomes.gather(-1, classes).mean()
+      entropy_loss = F.mse_loss(entropy.float(), entropy_targets[rows])
+      loss = ppo + 0.1 * kl + 0.5 * value_loss + entropy_loss
+      if not torch.isfinite(loss):
+        raise FloatingPointError("nonfinite Ataraxos setup loss")
+      optimizer.zero_grad(set_to_none=True)
+      loss.backward()
+      nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+      optimizer.step()
+      metrics.append(torch.stack((loss, kl, value_loss, entropy_loss)).detach())
+  return dict(
+    zip(
+      ("loss", "behavior_kl", "value_loss", "entropy_loss"),
+      torch.stack(metrics).mean(dim=0).cpu().tolist(),
+    )
+  )
+
+
+def train_tabular(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--output", required=True, type=Path)
+  parser.add_argument("--checkpoint", help="frozen move policy checkpoint (or named heuristic)")
+  parser.add_argument("--opponent", default="strategic")
+  parser.add_argument("--initial", type=Path, help="existing setup policy to continue")
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--iterations", type=int, default=4)
+  parser.add_argument("--pairs", type=int, default=128)
+  parser.add_argument("--batch-size", type=int, default=128)
+  parser.add_argument("--seed", type=int, default=20261115)
+  parser.add_argument("--lr", type=float, default=2.0)
+  args = parser.parse_args(argv)
+  if args.iterations < 0 or args.pairs < 1 or args.batch_size < 1 or not 0 < args.lr < np.inf:
+    parser.error("require nonnegative iterations, positive batch and pairs, and finite positive lr")
+  if args.iterations and not args.checkpoint:
+    parser.error("--checkpoint is required when training")
+  policy = SetupPolicy.load(args.initial) if args.initial else SetupPolicy.prior()
+  initial = policy.logits.copy()
+  policy.save(args.output)
+  if not args.iterations:
+    return
+
+  candidate = make_policy(args.checkpoint, device=args.device)
+  opponent = make_policy(args.opponent, device=args.device)
+  rng = np.random.default_rng(args.seed)
+  for iteration in range(1, args.iterations + 1):
+    start = perf_counter()
+    sampled, masks, outcomes, plies = _sample_games(
+      candidate,
+      opponent,
+      policy,
+      None,
+      args.pairs,
+      args.batch_size,
+      rng,
+    )
+    score = (outcomes.mean(axis=1) + 1) / 2
+    _reinforce_step(policy, sampled, masks, score, args.lr, initial)
+    policy.save(args.output)
+    print(
+      json.dumps(
+        {
+          "iteration": iteration,
+          "wins": int((outcomes > 0).sum()),
+          "draws": int((outcomes == 0).sum()),
+          "losses": int((outcomes < 0).sum()),
+          "score": float(score.mean()),
+          "plies": plies,
+          "seconds": perf_counter() - start,
+        }
+      ),
+      flush=True,
+    )
+
+
+def train_neural(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--output", type=Path, required=True)
+  parser.add_argument("--checkpoint", help="frozen move policy or named heuristic")
+  parser.add_argument("--opponent", help="frozen opponent move policy or named heuristic")
+  parser.add_argument("--opponent-setup", help="frozen opponent deployment policy")
+  parser.add_argument("--teacher-setup", help="frozen deployment policy for initial imitation")
+  parser.add_argument("--imitation-layouts", type=int, help="number of teacher layouts to fit once")
+  source = parser.add_mutually_exclusive_group()
+  source.add_argument("--initial", type=Path, help="start from existing setup weights")
+  source.add_argument("--resume", type=Path, help="restore setup training state")
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--threads", type=int, default=1)
+  parser.add_argument("--iterations", type=int, default=4, help="additional setup updates")
+  parser.add_argument("--max-seconds", type=float, help="soft wall-time cap between setup updates")
+  parser.add_argument(
+    "--checkpoint-every", type=int, default=0, help="frequency of immutable snapshots"
+  )
+  parser.add_argument("--pairs", type=int)
+  parser.add_argument("--batch-size", type=int, help="parallel game batch")
+  parser.add_argument("--minibatch", type=int, help="setup optimization batch")
+  parser.add_argument("--epochs", type=int)
+  parser.add_argument("--seed", type=int)
+  parser.add_argument("--lr", type=float)
+  parser.add_argument("--width", type=int)
+  parser.add_argument("--depth", type=int)
+  parser.add_argument("--heads", type=int)
+  args = parser.parse_args(argv)
+
+  # 热启动继承网络配置；完整恢复还继承优化器和采样 RNG。
+  model_config = dict(width=512, depth=4, heads=8)
+  config = dict(
+    checkpoint=None,
+    opponent="strategic",
+    opponent_setup=None,
+    pairs=128,
+    batch_size=128,
+    minibatch=64,
+    epochs=5,
+    seed=20261115,
+    lr=5e-5,
+    teacher_setup=None,
+    imitation_layouts=0,
+  )
+  try:
+    saved = (
+      read_setup_checkpoint(args.resume or args.initial) if args.resume or args.initial else None
+    )
+    if saved:
+      model_config.update(saved["model_config"])
+    if args.resume:
+      config.update(saved["config"])
+    for settings in (model_config, config):
+      for key in settings:
+        override = getattr(args, key)
+        if override is not None:
+          if (args.resume or (args.initial and key in model_config)) and override != settings[key]:
+            raise ValueError(f"checkpoint would change {key}")
+          settings[key] = override
+    if min(config[key] for key in ("pairs", "batch_size", "minibatch", "epochs")) < 1:
+      raise ValueError("pairs, batch sizes and epochs must be positive")
+    if (
+      min(args.iterations, args.checkpoint_every, config["seed"], config["imitation_layouts"]) < 0
+      or args.threads < 1
+      or not math.isfinite(config["lr"])
+      or config["lr"] <= 0
+    ):
+      raise ValueError(
+        "require nonnegative iterations and seed, positive threads and learning rate"
+      )
+    if args.max_seconds is not None and (
+      not math.isfinite(args.max_seconds) or args.max_seconds <= 0
+    ):
+      raise ValueError("max-seconds must be positive and finite")
+    if bool(config["teacher_setup"]) != (config["imitation_layouts"] > 0):
+      raise ValueError("teacher-setup and a positive imitation-layouts are required together")
+    if args.iterations and not config["checkpoint"]:
+      raise ValueError("--checkpoint is required when training")
+    if args.output.exists() and (not args.resume or args.output.resolve() != args.resume.resolve()):
+      raise ValueError("output exists; choose a new path or resume that checkpoint")
+
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(config["seed"])
+    rng = np.random.default_rng(config["seed"])
+    model = AtaraxosSetupNet(**model_config)
+    if saved:
+      model.load_state_dict(saved["model"])
+    policy = AtaraxosSetupPolicy(model, args.device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"])
+    start = 0
+    initial = args.initial
+    if args.resume:
+      optimizer.load_state_dict(saved["optimizer"])
+      rng.bit_generator.state = saved["rng"]
+      start = saved["iteration"]
+      initial = saved.get("initial")
+    began = perf_counter()
+    opponent_setup = None
+
+    if config["opponent_setup"]:
+      opponent_setup = load_setup_policy(config["opponent_setup"], device=args.device)
+    if config["teacher_setup"] and not args.resume:
+      teacher = load_setup_policy(config["teacher_setup"], device=args.device)
+      loss = _imitate(
+        policy, optimizer, teacher, rng, config["imitation_layouts"], config["minibatch"]
+      )
+      print(
+        json.dumps(
+          {
+            "stage": "imitation",
+            "layouts": config["imitation_layouts"],
+            "loss": loss,
+            "seconds": perf_counter() - began,
+          }
+        ),
+        flush=True,
+      )
+      del teacher
+
+    if not args.iterations:
+      save_setup_checkpoint(args.output, policy, optimizer, rng, start, config, initial)
+      return
+
+    candidate = make_policy(config["checkpoint"], args.device)
+    opponent = make_policy(config["opponent"], args.device)
+    if not args.resume or not args.output.exists():
+      save_setup_checkpoint(args.output, policy, optimizer, rng, start, config, initial)
+
+    deadline = None if args.max_seconds is None else began + args.max_seconds
+    for iteration in range(start + 1, start + args.iterations + 1):
+      if deadline is not None and perf_counter() >= deadline:
+        print(
+          json.dumps({"status": "time_budget", "last_iteration": iteration - 1}),
+          flush=True,
+        )
+        break
+      began = perf_counter()
+      draws, masks, outcomes, plies = _sample_games(
+        candidate,
+        opponent,
+        policy,
+        opponent_setup,
+        config["pairs"],
+        config["batch_size"],
+        rng,
+      )
+      metrics = _optimize(
+        policy,
+        optimizer,
+        rng,
+        draws,
+        masks,
+        outcomes,
+        config["minibatch"],
+        config["epochs"],
+        0.1 / iteration**0.3,
+      )
+      save_setup_checkpoint(args.output, policy, optimizer, rng, iteration, config, initial)
+      if args.checkpoint_every and iteration % args.checkpoint_every == 0:
+        snapshot = args.output.with_name(f"{args.output.stem}_{iteration:04d}{args.output.suffix}")
+        os.link(args.output, snapshot)
+      print(
+        json.dumps(
+          {
+            "iteration": iteration,
+            "games": outcomes.size,
+            "plies": plies,
+            "wins": int((outcomes > 0).sum()),
+            "draws": int((outcomes == 0).sum()),
+            "losses": int((outcomes < 0).sum()),
+            "score": float((outcomes.mean() + 1) / 2),
+            "seconds": perf_counter() - began,
+            **metrics,
+          },
+          allow_nan=False,
+        ),
+        flush=True,
+      )
+  except (OSError, ValueError) as error:
+    parser.error(str(error))
+
+
+def main(argv=None):
+  parser = argparse.ArgumentParser(add_help=False)
+  parser.add_argument("--architecture", choices=("ataraxos", "tabular"), default="ataraxos")
+  args, remaining = parser.parse_known_args(argv)
+  trainer = train_neural if args.architecture == "ataraxos" else train_tabular
+  trainer(remaining)
+
+
+if __name__ == "__main__":
+  main()

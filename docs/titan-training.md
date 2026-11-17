@@ -10,7 +10,7 @@ Titan 使用系统的 GCC 13.3，复用 `~/venvs/atdc-gpu-20261105/bin/python` �
 cd ~/code/junqi
 PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
 "$PYTHON" -m pip install --target .junqi-tools cmake==3.31.6 pybind11==3.0.4
-export PYTHONPATH="$PWD/python:$PWD/build:$PWD/.junqi-tools"
+export PYTHONPATH="$PWD/src:$PWD/build:$PWD/.junqi-tools"
 .junqi-tools/cmake/data/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DJUNQI_PYTHON=ON -DPython_EXECUTABLE="$PYTHON"
 .junqi-tools/cmake/data/bin/cmake --build build --parallel 6

@@ -11,7 +11,7 @@
 ```sh
 cd ~/code/junqi
 PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
-export PYTHONPATH="$PWD/python:$PWD/build"
+export PYTHONPATH="$PWD/src:$PWD/build"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
 RUN=runs/titan-four-20261113
@@ -21,13 +21,13 @@ START=runs/titan-fork-20261113/checkpoint_0012.pt
 card=0
 for opponent in greedy tactical strategic random; do
   CUDA_VISIBLE_DEVICES="$card" "$PYTHON" -m junqi.training \
-    --device cuda --threads 1 --output-dir "$REPRO/pilot-$opponent" \
-    --resume "$START" --fork-opponent "$opponent" --updates 10 &
+  --device cuda --threads 1 --output-dir "$REPRO/pilot-$opponent" \
+  --resume "$START" --fork-opponent "$opponent" --updates 10 &
   card=$((card + 1))
 done
 wait
 
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_policy --output "$REPRO/setup.json" \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_training --architecture tabular --output "$REPRO/setup.json" \
   --checkpoint "$REPRO/pilot-greedy/checkpoint_0022.pt" --opponent strategic \
   --device cuda --iterations 6 --pairs 128 --batch-size 128 --seed 20261115
 

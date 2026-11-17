@@ -1,0 +1,31 @@
+{
+  "PolicyValueNet": {
+    "parameters": 39004,
+    "state_schema": "2af512d2ae3042f002a19da23bd24f7a1686495f821a325f978502b3ebd0bea4",
+    "parameter_order": "986b1f9c569ba68b081b62aa7597f0825c318be8b2472707080ae154d5116c79",
+    "signatures": {
+      "__init__": "(self, width=48, history_length=16)",
+      "forward": "(self, observation, legal_ids)"
+    }
+  },
+  "AtaraxosMoveNet": {
+    "parameters": 14592003,
+    "state_schema": "1328ecbaba2344fb15a7804ba1930dc33f3cb8157f16f931cf7528c607e7f9ab",
+    "parameter_order": "354a152674d4f09d982dde01c4718742df7b1812e134ada66d3e0d801e3f3c12",
+    "signatures": {
+      "__init__": "(self, *, width=384, history_length=32, depth=8, heads=8)",
+      "forward": "(self, observation, legal_ids, *, return_outcome_logits=False)",
+      "forward_distribution": "(self, observation, legal_ids)"
+    }
+  },
+  "AtaraxosSetupNet": {
+    "parameters": 12638224,
+    "state_schema": "765807e7c8d59858a536ee6bc94fe48054d21ce06152e4c010cedd85229d6264",
+    "parameter_order": "05b4172a4264f1af60fb4c1b8695b3fe78b3a4dbc45f79efc66fc1a8e24f0812",
+    "signatures": {
+      "__init__": "(self, width=512, depth=4, heads=8)",
+      "forward": "(self, layouts)",
+      "next_logits": "(self, previous, slot, caches)"
+    }
+  }
+}

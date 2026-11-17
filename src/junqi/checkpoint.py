@@ -1,0 +1,164 @@
+"""行棋与布阵断点协议，以及完整恢复所需的随机状态。"""
+
+import json
+import os
+from dataclasses import asdict
+
+from . import RULESET
+from .utils import atomic_write
+
+CHECKPOINT_VERSION = 1
+SETUP_FORMAT = "junqi-ataraxos-setup-v1"
+
+
+def atomic_save(state, path):
+  import torch
+
+  atomic_write(path, lambda handle: torch.save(state, handle), binary=True)
+
+
+def read_checkpoint(path, *, inference=False):
+  """训练要求完整版本标识；推理同时接受历史纯权重文件。"""
+  if not path:
+    return None
+  import torch
+
+  saved = torch.load(path, map_location="cpu", weights_only=True)
+  version = saved.get("version", CHECKPOINT_VERSION if inference else None)
+  ruleset = saved.get("ruleset", RULESET if inference else None)
+  if version != CHECKPOINT_VERSION or ruleset != RULESET:
+    raise ValueError("incompatible checkpoint format or ruleset")
+  return saved
+
+
+def save_progress(
+  model,
+  optimizer,
+  config,
+  rng,
+  workers,
+  update,
+  plies,
+  latest,
+  snapshot=None,
+  snapshot_weights_only=False,
+):
+  state = checkpoint_state(model, optimizer, config, rng, workers, update, plies)
+  if workers.rank == 0:
+    atomic_save(state, latest)
+    if snapshot is not None and not snapshot.exists():
+      if snapshot_weights_only:
+        inference = {
+          key: value for key, value in state.items() if key not in ("optimizer", "rank_rng")
+        }
+        atomic_save(inference, snapshot)
+      else:
+        # latest 原子替换后，硬链接快照仍指向原来的完整文件。
+        os.link(latest, snapshot)
+
+
+def reconcile_metrics(path, update):
+  """Discard metric rows beyond the model update restored from disk."""
+  if not path.exists():
+    return
+  with path.open("r+b") as handle:
+    while line := handle.readline():
+      row_start = handle.tell() - len(line)
+      try:
+        row = json.loads(line)
+      except ValueError:
+        # A crash during append can leave the final row incomplete.
+        if handle.readline():
+          raise
+        handle.truncate(row_start)
+        break
+      if row["update"] > update:
+        handle.truncate(row_start)
+        break
+
+
+def move_config(config):
+  settings = {"width": config.width, "history_length": config.history_limit}
+  if config.architecture == "ataraxos":
+    settings.update(
+      architecture="ataraxos", depth=config.transformer_depth, heads=config.transformer_heads
+    )
+  return settings
+
+
+def rng_state(rng, device):
+  import torch
+
+  return {
+    "numpy_rng": rng.bit_generator.state,
+    "torch_rng": torch.get_rng_state(),
+    "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+  }
+
+
+def restore_rng(state, rng, device):
+  import torch
+
+  rng.bit_generator.state = state["numpy_rng"]
+  torch.set_rng_state(state["torch_rng"])
+  if device.type == "cuda" and state["cuda_rng"] is not None:
+    torch.cuda.set_rng_state(state["cuda_rng"], device)
+
+
+def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
+  states = workers.gather(rng_state(rng, workers.device))
+  if workers.rank != 0:
+    return None
+  # 字段与既有 Titan 完整断点相同，保存原模型而非 DDP 包装器。
+  return {
+    "version": CHECKPOINT_VERSION,
+    "ruleset": RULESET,
+    "update": update,
+    "plies": plies,
+    "config": asdict(config),
+    "model_config": move_config(config),
+    "history_limit": config.history_limit,
+    "model": model.state_dict(),
+    "optimizer": optimizer.state_dict(),
+    "world_size": workers.size,
+    "rank_rng": states,
+  }
+
+
+def read_setup_checkpoint(path):
+  import torch
+
+  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+  if (
+    not isinstance(checkpoint, dict)
+    or checkpoint.get("format") != SETUP_FORMAT
+    or checkpoint.get("ruleset") != RULESET
+  ):
+    raise ValueError("incompatible Ataraxos setup format or ruleset")
+  return checkpoint
+
+
+def save_setup_checkpoint(path, policy, optimizer, rng, iteration, config, initial=None):
+  atomic_save(
+    {
+      "format": SETUP_FORMAT,
+      "ruleset": RULESET,
+      "model_config": policy.model.config,
+      "model": policy.model.state_dict(),
+      "optimizer": optimizer.state_dict(),
+      "iteration": iteration,
+      "rng": rng.bit_generator.state,
+      "config": config,
+      "initial": str(initial) if initial is not None else None,
+    },
+    path,
+  )
+
+
+def latest_snapshots(directory, count):
+  snapshots = []
+  for path in directory.glob("checkpoint_*.pt"):
+    suffix = path.stem.removeprefix("checkpoint_")
+    if suffix.isascii() and suffix.isdecimal() and path.is_file():
+      snapshots.append((int(suffix), path))
+  return [path for _, path in sorted(snapshots)[-count:]]
