@@ -3,12 +3,53 @@
 import json
 import os
 from dataclasses import asdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from . import RULESET
-from .utils import atomic_write
 
 CHECKPOINT_VERSION = 1
 SETUP_FORMAT = "junqi-ataraxos-setup-v1"
+
+
+def atomic_write(path, writer, *, binary=False):
+  """在目标目录写完临时文件后替换，读者始终看到一份完整文件。"""
+  path = Path(path)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  options = {} if binary else {"encoding": "utf-8", "newline": "\n"}
+  temporary = None
+  try:
+    with NamedTemporaryFile(
+      mode="wb" if binary else "w",
+      dir=path.parent,
+      prefix=f".{path.name}.",
+      delete=False,
+      **options,
+    ) as handle:
+      temporary = Path(handle.name)
+      writer(handle)
+    # 文件关闭后再替换或清理，兼容不允许删除已打开文件的平台。
+    temporary.replace(path)
+  finally:
+    if temporary is not None:
+      temporary.unlink(missing_ok=True)
+
+
+def write_json(path, data, *, indent=2, ensure_ascii=True, compact=False):
+  """JSON 策略、阵型池和评测报告共用写入流程。"""
+
+  def write(handle):
+    json.dump(
+      data,
+      handle,
+      indent=indent,
+      ensure_ascii=ensure_ascii,
+      allow_nan=False,
+      separators=(",", ":") if compact else None,
+    )
+    handle.write("\n")
+
+  atomic_write(path, write)
 
 
 def atomic_save(state, path):

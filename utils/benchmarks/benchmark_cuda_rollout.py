@@ -9,11 +9,10 @@ import numpy as np
 import torch
 
 from junqi import NO_ACTION, Batch, judge
+from junqi.agent import load_setup_policy, make_move_network, sample_actions, tensor_observation
 from junqi.checkpoint import read_checkpoint
-from junqi.cuda_rollout import CudaBatch
-from junqi.policy import make_move_network, sample_actions, tensor_observation
-from junqi.setup_policy import load_setup_policy
-from junqi.training import _sample_rollout
+from junqi.move_train import _sample_rollout
+from utils.cuda_rollout import CudaBatch
 
 
 def cpu_batch(layouts):

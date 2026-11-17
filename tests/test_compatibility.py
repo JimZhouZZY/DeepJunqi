@@ -3,6 +3,9 @@
 import hashlib
 import inspect
 import json
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,12 +14,9 @@ import numpy as np
 import torch
 
 from junqi import Batch
-from junqi.ataraxos_move import AtaraxosMoveNet
-from junqi.ataraxos_setup import AtaraxosSetupNet
-from junqi.checkpoint import read_checkpoint
-from junqi.inference import CheckpointPolicy
-from junqi.policy import PolicyValueNet, pad_legal, tensor_observation
-from junqi.utils import atomic_write, write_json
+from junqi.agent import CheckpointPolicy, pad_legal, tensor_observation
+from junqi.checkpoint import atomic_write, read_checkpoint, write_json
+from junqi.networks import AtaraxosMoveNet, AtaraxosSetupNet, PolicyValueNet
 
 
 def fingerprint(value):
@@ -24,6 +24,28 @@ def fingerprint(value):
 
 
 class CompatibilityTests(unittest.TestCase):
+  def test_random_tools_do_not_load_networks_or_training(self):
+    # 基础对弈只需要 NumPy 与原生裁判，导入工具不会顺带加载训练框架。
+    code = """
+import sys
+from junqi.agent import make_policy
+from utils.web import Workbench
+app = Workbench([('random', '随机策略', None)])
+state = app.create({'mode': 'watch', 'seat': 0,
+                    'north_south': 'random', 'east_west': 'random'})
+assert state['ply'] == 0
+assert make_policy('random').name == 'random'
+assert not {'torch', 'junqi.networks', 'junqi.move_train', 'junqi.setup_train'} & sys.modules.keys()
+"""
+    result = subprocess.run(
+      [sys.executable, "-c", code],
+      capture_output=True,
+      text=True,
+      env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+      timeout=20,
+    )
+    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
   def test_existing_network_contracts(self):
     # 基准由重构前的三个默认网络导出，独立固定参数结构与注册顺序。
     path = Path(__file__).with_name("fixtures") / "network-contract.json"

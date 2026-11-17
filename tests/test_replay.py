@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from junqi import CELLS, NO_ACTION, Game, Kind, Outcome, judge
-from junqi.replay import build_replay, render_html
+from utils.replay import build_replay, render_html
 
 
 def json_record(game):

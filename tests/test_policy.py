@@ -7,7 +7,8 @@ import torch
 from torch.nn import functional as F
 
 from junqi import NO_ACTION, Batch
-from junqi.policy import PolicyValueNet, pad_legal, sample_actions, tensor_observation
+from junqi.agent import pad_legal, sample_actions, tensor_observation
+from junqi.networks import PolicyValueNet
 
 
 class PolicyTests(unittest.TestCase):

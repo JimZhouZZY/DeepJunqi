@@ -57,7 +57,7 @@ if(JUNQI_PYTHON)
     foreach(test_script IN ITEMS python replay web)
       add_test(NAME junqi_${test_script}
         COMMAND "${CMAKE_COMMAND}" -E env
-          "PYTHONPATH=${CMAKE_SOURCE_DIR}/src${JUNQI_PATH_SEPARATOR}$<TARGET_FILE_DIR:_junqi>"
+          "PYTHONPATH=${CMAKE_SOURCE_DIR}/src${JUNQI_PATH_SEPARATOR}${CMAKE_SOURCE_DIR}${JUNQI_PATH_SEPARATOR}$<TARGET_FILE_DIR:_junqi>"
           "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_${test_script}.py")
     endforeach()
   endif()

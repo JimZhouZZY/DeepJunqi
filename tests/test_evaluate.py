@@ -9,15 +9,15 @@ from unittest.mock import patch
 import numpy as np
 
 from junqi import CELLS, NO_ACTION, Batch, Kind, Outcome, Terrain, board, judge
+from junqi.agent import make_policy
+from junqi.agent import quiet_reversal_mask as _quiet_reversal_mask
+from junqi.agent import select_rows as _select_rows
 from junqi.checkpoint import latest_snapshots as _latest_snapshots
-from junqi.evaluation import (
+from junqi.evaluate import (
   _paired_layouts,
   evaluate,
 )
 from junqi.heuristics import HEURISTICS, _rail_danger, choose_heuristic, heuristic_scores
-from junqi.inference import make_policy
-from junqi.inference import quiet_reversal_mask as _quiet_reversal_mask
-from junqi.utils import select_rows as _select_rows
 
 
 class EvaluationTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class EvaluationTests(unittest.TestCase):
   def test_checkpoint_inference_options_use_legal_public_information(self):
     import torch
 
-    from junqi.policy import PolicyValueNet
+    from junqi.networks import PolicyValueNet
 
     class FixedLogits(PolicyValueNet):
       def forward(self, observation, legal_ids):
@@ -227,7 +227,7 @@ class EvaluationTests(unittest.TestCase):
 
     setup = FixedSetup()
     policy = make_policy("random")
-    with patch("junqi.evaluation.play_leg") as play:
+    with patch("junqi.evaluate.play_leg") as play:
       play.side_effect = lambda candidate, opponent, layouts, side, rng, **kwargs: (
         np.full(len(layouts), 1 if side == 0 else -1),
         np.full(len(layouts), 8),

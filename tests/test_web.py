@@ -11,7 +11,7 @@ from threading import Thread
 import numpy as np
 
 from junqi import SEATS, Game, judge, transform_action
-from junqi.web import Handler, RequestError, Scenario, Workbench, load_scenarios
+from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
 
 
 class RankedPolicy:

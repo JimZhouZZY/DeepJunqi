@@ -10,9 +10,9 @@ import numpy as np
 import torch
 
 from junqi import deployment_mask
+from junqi.agent import SetupPolicy, load_setup_policy
 from junqi.checkpoint import read_setup_checkpoint
-from junqi.setup_policy import SetupPolicy, load_setup_policy
-from junqi.setup_training import main
+from junqi.setup_train import main
 
 
 class SetupTrainingTests(unittest.TestCase):

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import CELLS, KINDS, LAYOUT_SIZE, SEATS
+from junqi import CELLS, KINDS, LAYOUT_SIZE, SEATS
 
 HISTORY_CAPACITY = 64
 _P = ctypes.c_void_p

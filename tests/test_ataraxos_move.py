@@ -6,8 +6,8 @@ import numpy as np
 import torch
 
 from junqi import KINDS, NO_ACTION, Batch
-from junqi.ataraxos_move import AtaraxosMoveNet
-from junqi.policy import pad_legal, sample_actions, tensor_observation
+from junqi.agent import pad_legal, sample_actions, tensor_observation
+from junqi.networks import AtaraxosMoveNet
 
 
 class AtaraxosMoveTests(unittest.TestCase):

@@ -8,11 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from . import KINDS, LAYOUT_SIZE, RULESET, SEATS, Kind, board, deployment_mask
-from .setup_policy import _geometry
-from .utils import write_json
+from junqi import LAYOUT_SIZE, RULESET, Kind, board, deployment_mask
+from junqi.agent import HUMAN_LAYOUT_FORMAT as FORMAT
+from junqi.agent import setup_geometry
+from junqi.checkpoint import write_json
 
-FORMAT = "junqi-human-layouts-v2"
 _JQL_HEADER = b"QQGame JQL File\0"
 _JQL_KINDS = (
   Kind.FLAG,
@@ -77,7 +77,7 @@ def import_layouts(source, *, include_unlabelled=False, holdout_fraction=0.1, se
     raise ValueError(f"expected an extracted JQL directory: {source}")
   if not 0 < holdout_fraction < 1:
     raise ValueError("holdout fraction must be between zero and one")
-  _, _, mirror = _geometry()
+  _, _, mirror = setup_geometry()
   stats = Counter()
   families = {}
   for path in sorted(source.rglob("*")):
@@ -108,44 +108,6 @@ def import_layouts(source, *, include_unlabelled=False, holdout_fraction=0.1, se
     holdout_families=len(holdout_keys),
   )
   return training, holdout, dict(stats)
-
-
-class HumanLayoutPolicy:
-  """Uniform over distinct layouts in their original recorded orientations."""
-
-  def __init__(self, layouts):
-    rows = np.asarray(layouts)
-    if rows.ndim != 2 or rows.shape[1] != LAYOUT_SIZE or not len(rows):
-      raise ValueError(f"expected a nonempty [N, {LAYOUT_SIZE}] array of layouts")
-    if not np.issubdtype(rows.dtype, np.integer) or np.any((rows < 0) | (rows >= KINDS)):
-      raise ValueError("layout entries must be valid integer piece kinds")
-    unique = {}
-    for row in rows.astype(np.uint8):
-      layout = row.tobytes()
-      deployment_mask(0, layout)
-      unique.setdefault(layout, None)
-    self.layouts = np.frombuffer(b"".join(unique), dtype=np.uint8).reshape(-1, LAYOUT_SIZE)
-
-  # 保留原档方向，不在采样时额外镜像；左右方向影响上下手关系。
-  def sample(self, rng, count=None):
-    size = 1 if count is None else count
-    if size < 0:
-      raise ValueError("layout count must be nonnegative")
-    layouts = self.layouts[rng.integers(len(self.layouts), size=size)]
-    return layouts[0] if count is None else layouts
-
-  def sample_layouts(self, rng, count):
-    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
-
-  @classmethod
-  def from_data(cls, data):
-    if not isinstance(data, dict) or data.get("format") != FORMAT or data.get("ruleset") != RULESET:
-      raise ValueError("incompatible human layout format or ruleset")
-    return cls(data.get("layouts"))
-
-  @classmethod
-  def load(cls, path):
-    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 def main():

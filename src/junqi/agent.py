@@ -1,0 +1,494 @@
+"""把本席观测交给策略，返回合法行棋或布阵决策。"""
+
+import json
+import math
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from . import (
+  CELLS,
+  KINDS,
+  LAYOUT_SIZE,
+  NO_ACTION,
+  RULESET,
+  SEATS,
+  Kind,
+  Outcome,
+  board,
+  deployment_mask,
+)
+from .checkpoint import read_checkpoint, read_setup_checkpoint, write_json
+from .heuristics import HEURISTICS, choose_heuristic
+
+TABULAR_SETUP_FORMAT = "junqi-setup-v1"
+HUMAN_LAYOUT_FORMAT = "junqi-human-layouts-v2"
+
+
+# 观测与合法动作打包：保留行顺序、原始 dtype 和终局占位动作。
+def subset_legal(ids, offsets, rows):
+  counts = offsets[rows + 1] - offsets[rows]
+  compact_offsets = np.concatenate(([0], np.cumsum(counts)))
+  positions = np.arange(compact_offsets[-1]) + np.repeat(
+    offsets[rows] - compact_offsets[:-1], counts
+  )
+  return ids[positions], compact_offsets
+
+
+def subset_observation(obs, rows):
+  return {name: values[rows] for name, values in obs.items()}
+
+
+def pad_legal(ids, offsets):
+  """Pack ragged legal IDs by row. Every batch has at least one column."""
+  counts = np.diff(offsets)
+  width = max(1, int(counts.max(initial=0)))
+  padded = np.full((len(counts), width), NO_ACTION, dtype=np.int32)
+  if len(ids):
+    row = np.repeat(np.arange(len(counts)), counts)
+    column = np.arange(len(ids)) - np.repeat(offsets[:-1], counts)
+    padded[row, column] = ids
+  return padded
+
+
+def select_rows(observation, ids, offsets, rows):
+  """按给定行序同时选择观测与稀疏动作，保留行内动作次序。"""
+  selected_ids, selected_offsets = subset_legal(ids, offsets, rows)
+  return subset_observation(observation, rows), selected_ids, selected_offsets
+
+
+def tensor_observation(observation, device):
+  """Copy numeric observation arrays to the model device without expanding dtypes."""
+  import torch
+
+  tensors = {
+    key: torch.as_tensor(observation[key], device=device) for key in ("cells", "history", "global")
+  }
+  if "piece_support" in observation:
+    tensors["piece_support"] = torch.as_tensor(
+      np.asarray(observation["piece_support"], dtype=np.int32), device=device
+    )
+  return tensors
+
+
+def sample_actions(logits, legal_ids):
+  """Sample action IDs and return their local indices and exact log probabilities."""
+  import torch
+  from torch.nn import functional as F
+
+  logprobs = F.log_softmax(logits, dim=1)
+  # 指数分布取负对数得到 Gumbel 噪声，在合法动作中按策略概率采样。
+  noise = torch.empty_like(logits).exponential_().log_()
+  index = (logits - noise).argmax(dim=1)
+  action = legal_ids.gather(1, index[:, None]).squeeze(1)
+  selected_logprob = logprobs.gather(1, index[:, None]).squeeze(1)
+  return action, index, selected_logprob
+
+
+# 行棋策略：工厂、历史窗口适配与推理时的动作选择。
+def make_move_network(architecture="graph", **config):
+  from .networks import AtaraxosMoveNet, PolicyValueNet
+
+  if architecture == "graph":
+    return PolicyValueNet(**config)
+  if architecture == "ataraxos":
+    return AtaraxosMoveNet(**config)
+  raise ValueError(f"unknown move architecture: {architecture}")
+
+
+@dataclass(frozen=True)
+class HeuristicPolicy:
+  name: str
+  history_length: int = 8
+
+  def __call__(self, observation, ids, offsets, rng):
+    return choose_heuristic(self.name, observation, ids, offsets, rng)
+
+
+def quiet_reversal_mask(observation, legal):
+  history = observation["history"]
+  indices = np.arange(history.shape[1])
+  if not len(indices):
+    return np.zeros(legal.shape, dtype=bool)
+  last_own = np.where(history[:, :, 0] == 0, indices, -1).max(axis=1)
+  rows = np.arange(len(legal))
+  previous = history[rows, last_own]
+  quiet = (history[:, :, 3] == Outcome.QUIET) & (history[:, :, 8] == 0)
+  quiet &= (history[:, :, 4:8] == -1).all(axis=2)
+  uninterrupted = ((indices < last_own[:, None]) | quiet).all(axis=1)
+  reverse = previous[:, 2].astype(np.int32) * CELLS + previous[:, 1]
+  empty = observation["cells"][rows, previous[:, 1], 1] == -1
+  return (
+    (legal == reverse[:, None]) & (legal >= 0) & ((last_own >= 0) & uninterrupted & empty)[:, None]
+  )
+
+
+def _last_flag_mask(observation, legal):
+  cells = observation["cells"][np.arange(len(legal))[:, None], legal % CELLS]
+  one_enemy_left = observation["global"][:, 7:10:2].sum(axis=1) == 1
+  enemy = (cells[:, :, 1] == 1) | (cells[:, :, 1] == 3)
+  return (legal >= 0) & enemy & (cells[:, :, 3] == Kind.FLAG) & one_enemy_left[:, None]
+
+
+class CheckpointPolicy:
+  def __init__(
+    self,
+    path,
+    device,
+    greedy=False,
+    *,
+    temperature=1.0,
+    reversal_penalty=0.0,
+    take_last_flag=False,
+  ):
+    import torch
+
+    if not math.isfinite(temperature) or temperature < 0:
+      raise ValueError("temperature must be finite and nonnegative")
+    if not math.isfinite(reversal_penalty) or reversal_penalty < 0:
+      raise ValueError("reversal penalty must be finite and nonnegative")
+    self.name = str(path)
+    self.device = torch.device(device)
+    self.temperature = 0.0 if greedy else float(temperature)
+    self.greedy = self.temperature == 0
+    self.reversal_penalty = float(reversal_penalty)
+    self.take_last_flag = take_last_flag
+    checkpoint = read_checkpoint(path, inference=True)
+    self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
+    self.model = make_move_network(**checkpoint["model_config"]).to(self.device).eval()
+    self.model.load_state_dict(checkpoint["model"])
+    self.model.requires_grad_(False)
+    self.generator = None if self.greedy else torch.Generator(device=self.device)
+    model_history = self.model.history_length
+    self.history_length = max(model_history, SEATS) if reversal_penalty else model_history
+    if checkpoint.get("history_limit", model_history) != model_history:
+      raise ValueError(f"inconsistent checkpoint history length: {path}")
+    if checkpoint.get("ruleset", RULESET) != RULESET:
+      raise ValueError(f"checkpoint ruleset does not match {RULESET!r}: {path}")
+
+  def _forward(self, observation, ids, offsets, *, distribution=False):
+    import torch
+
+    if self.requires_piece_support and "piece_support" not in observation:
+      raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
+    history = observation["history"]
+    # 输入窗口按权重配置裁剪或左填充，时间顺序与真实事件计数保持一致。
+    available = history.shape[1]
+    model_history = self.model.history_length
+    policy_observation = observation
+    if available != model_history:
+      policy_observation = dict(observation)
+      if available > model_history:
+        # Preserve the engine's unpadded event count when cropping.
+        policy_observation["history"] = history[:, available - model_history :]
+        global_features = observation["global"].copy()
+        global_features[:, 10] = np.minimum(global_features[:, 10], model_history)
+        policy_observation["global"] = global_features
+      else:
+        policy_observation["history"] = np.pad(
+          history,
+          ((0, 0), (model_history - available, 0), (0, 0)),
+          constant_values=-1,
+        )
+    padded = pad_legal(ids, offsets)
+    legal = torch.as_tensor(padded, device=self.device)
+    inputs = tensor_observation(policy_observation, self.device)
+    if distribution and self.requires_piece_support:
+      logits, value = self.model(inputs, legal, return_outcome_logits=True)
+    else:
+      logits, value = self.model(inputs, legal)
+    return padded, legal, logits, value
+
+  def predict(self, observation, ids, offsets):
+    """Return NumPy arrays for padded legal IDs, raw logits, and value.
+
+    Accept a canonical single observation or a batch. Padded action slots
+    have ID NO_ACTION. Value is a signed scalar per graph-network row or
+    three raw Ataraxos logits per row in loss, draw, win order.
+    """
+    import torch
+
+    if observation["cells"].ndim == 2:
+      observation = {key: value[None] for key, value in observation.items()}
+    with torch.inference_mode():
+      padded, _, logits, value = self._forward(observation, ids, offsets, distribution=True)
+      return padded, logits.cpu().numpy(), value.cpu().numpy()
+
+  def __call__(self, observation, ids, offsets, rng):
+    import torch
+
+    with torch.inference_mode():
+      padded, legal, logits, _ = self._forward(observation, ids, offsets)
+      # 折返与夺旗规则只改变推理选择，不修改网络输出或引擎规则。
+      if self.reversal_penalty:
+        reverse = torch.as_tensor(quiet_reversal_mask(observation, padded), device=self.device)
+        penalty = min(self.reversal_penalty, torch.finfo(logits.dtype).max)
+        logits = logits - reverse * penalty
+      if not self.greedy:
+        generator = self.generator.manual_seed(int(rng.integers(np.iinfo(np.int64).max)))
+        noise = torch.empty_like(logits).exponential_(generator=generator).log_()
+        if self.temperature <= 1:
+          logits = logits - noise * self.temperature
+        else:
+          logits = logits / min(self.temperature, torch.finfo(logits.dtype).max) - noise
+      if self.take_last_flag:
+        finish = torch.as_tensor(_last_flag_mask(observation, padded), device=self.device)
+        logits = logits.masked_fill(finish, torch.inf)
+      return legal.gather(1, logits.argmax(dim=1, keepdim=True)).squeeze(1).cpu().numpy()
+
+
+def make_policy(
+  spec, device="cpu", greedy=False, *, temperature=1.0, reversal_penalty=0.0, take_last_flag=False
+):
+  if spec in HEURISTICS:
+    if temperature != 1.0 or reversal_penalty or take_last_flag:
+      raise ValueError("inference options require a checkpoint policy")
+    return HeuristicPolicy(spec)
+  return CheckpointPolicy(
+    spec,
+    device,
+    greedy,
+    temperature=temperature,
+    reversal_penalty=reversal_penalty,
+    take_last_flag=take_last_flag,
+  )
+
+
+# 布阵策略：公共几何、表格先验、神经解码和原方向阵型池。
+@lru_cache(maxsize=1)
+def setup_geometry():
+  # 四席布阵沿同一本席格点顺序，镜像只交换左右列。
+  cells = board()["deployment_cells"][0].astype(np.int64)
+  rows, cols = np.divmod(cells, 5)
+  slots = {int(cell): i for i, cell in enumerate(cells)}
+  mirror = np.array([slots[5 * r + 4 - c] for r, c in zip(rows, cols)])
+  return rows, cols, mirror
+
+
+@lru_cache(maxsize=1)
+def kind_choices():
+  masks = np.arange(1 << KINDS)[:, None]
+  return (masks & (1 << np.arange(KINDS))) != 0
+
+
+def masked_probabilities(logits, choices):
+  legal = np.where(choices, logits, -np.inf)
+  weights = np.exp(legal - legal.max(axis=-1, keepdims=True))
+  return weights / weights.sum(axis=-1, keepdims=True)
+
+
+class SetupPolicy:
+  """Independent masked logits at each slot, with a random left/right reflection.
+
+  The mask conditions each draw on the complete prefix and guarantees that the
+  remainder can be filled. The same seat-local policy is used at all four seats.
+  """
+
+  def __init__(self, logits):
+    logits = np.array(logits, dtype=np.float64, copy=True)
+    if logits.shape != (LAYOUT_SIZE, KINDS) or not np.isfinite(logits).all():
+      raise ValueError("expected finite [25, 12] deployment logits")
+    self.logits = logits
+
+  @classmethod
+  def prior(cls):
+    """A soft defensive prior, symmetrized by the sampler."""
+    row, col, _ = setup_geometry()
+    rear = row >= 4
+    flank = col == 4
+    front = row == 0
+    hq = (row == 5) & ((col == 1) | (col == 3))
+    logits = np.zeros((LAYOUT_SIZE, KINDS))
+    logits[:, Kind.FLAG] = np.where(col == 3, 4.0, -4.0)
+    # Guard the flag with mines. The unused headquarters can hold a mine
+    # or a small piece, leaving mobile higher ranks outside it.
+    logits[:, Kind.MINE] = np.where(rear & (col >= 2), 1.25, -0.4)
+    logits[:, Kind.MINE] += np.where((row == 5) & flank, 1.0, 0.0)
+    logits[:, Kind.MINE] -= np.where((row == 5) & (col == 3), 5.0, 0.0)
+    logits[:, Kind.MINE] -= np.where(row == 4, 0.55, 0.0)
+    logits[:, : Kind.MINE] -= 3.0 * hq[:, None]
+    logits[:, Kind.PLATOON] += 2.0 * hq
+    logits[:, Kind.COMPANY] += 1.6 * hq
+    logits[:, Kind.BOMB] = np.where((row >= 1) & (row <= 3), 0.8, -1.0)
+    logits[:, Kind.BOMB] -= 2.0 * hq
+    logits[:, Kind.ENGINEER] += np.where((row >= 1) & (row <= 3), 0.6, -0.6)
+    logits[:, Kind.MARSHAL] += np.where(front, 1.5, np.where(rear, -1.5, 0.2))
+    logits[:, Kind.ARMY] += np.where(front | (row == 1), 0.8, -0.4)
+    return cls(logits)
+
+  def _draw(self, rng, count):
+    if count < 0:
+      raise ValueError("layout count must be nonnegative")
+    draws = np.empty((count, LAYOUT_SIZE), dtype=np.uint8)
+    masks = np.empty((count, LAYOUT_SIZE), dtype=np.uint16)
+    _, _, mirror = setup_geometry()
+    lookup = kind_choices()
+    # A Gumbel-max draw avoids rescanning a normalizing denominator.
+    noise = rng.gumbel(size=(count, LAYOUT_SIZE, KINDS))
+    for i in range(count):
+      prefix = []
+      for slot in range(LAYOUT_SIZE):
+        mask = deployment_mask(0, prefix)
+        kind = int(np.where(lookup[mask], self.logits[slot] + noise[i, slot], -np.inf).argmax())
+        masks[i, slot] = mask
+        draws[i, slot] = kind
+        prefix.append(kind)
+    reflected = rng.integers(2, size=count, dtype=np.uint8).astype(bool)
+    layouts = draws.copy()
+    layouts[reflected] = draws[reflected][:, mirror]
+    return layouts, draws, masks
+
+  def sample(self, rng, count=None):
+    """Sample one seat-local layout or an array of shape [count, 25]."""
+    layouts, _, _ = self._draw(rng, 1 if count is None else count)
+    return layouts[0] if count is None else layouts
+
+  def sample_layouts(self, rng, count):
+    """Sample one independent deployment per seat in each game."""
+    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
+
+  def save(self, path):
+    write_json(
+      path,
+      {
+        "format": TABULAR_SETUP_FORMAT,
+        "ruleset": RULESET,
+        "logits": self.logits.tolist(),
+      },
+    )
+
+  @classmethod
+  def load(cls, path):
+    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
+
+  @classmethod
+  def from_data(cls, data):
+    if (
+      not isinstance(data, dict)
+      or data.get("format") != TABULAR_SETUP_FORMAT
+      or data.get("ruleset") != RULESET
+    ):
+      raise ValueError("incompatible deployment policy format or ruleset")
+    return cls(data.get("logits"))
+
+
+class AtaraxosSetupPolicy:
+  """Place seat-local pieces causally using the engine's deployment masks."""
+
+  def __init__(self, model, device="cpu"):
+    import torch
+
+    self.device = torch.device(device)
+    self.model = model.to(self.device).eval()
+
+  def _draw(self, rng, count):
+    import torch
+
+    with torch.inference_mode():
+      if count < 0:
+        raise ValueError("layout count must be nonnegative")
+      # 掩码保证每个前缀都能补全；Gumbel 噪声由调用方 RNG 决定。
+      choices = kind_choices()
+      _, columns, mirror = setup_geometry()
+      draws = np.empty((count, LAYOUT_SIZE), dtype=np.uint8)
+      masks = np.empty((count, LAYOUT_SIZE), dtype=np.uint16)
+      noise = rng.gumbel(size=(count, LAYOUT_SIZE, KINDS)).astype(np.float32)
+      for start in range(0, count, 256):
+        end = min(start + 256, count)
+        prefixes = [[] for _ in range(end - start)]
+        previous = torch.full((len(prefixes), 1), KINDS, device=self.device)
+        caches = [None] * len(self.model.blocks)
+        for slot in range(LAYOUT_SIZE):
+          legal = np.array([deployment_mask(0, prefix) for prefix in prefixes], dtype=np.uint16)
+          # Canonicalize the flag to the right headquarters. The engine
+          # already enforces that the remaining slots admit completion.
+          if columns[slot] < 2:
+            legal &= np.uint16((1 << KINDS) - 1 - (1 << Kind.FLAG))
+          masks[start:end, slot] = legal
+          if not legal.all():
+            raise RuntimeError("setup prefix cannot be completed")
+          logits = self.model.next_logits(previous, slot, caches).float().cpu().numpy()
+          placed = np.where(choices[legal], logits + noise[start:end, slot], -np.inf).argmax(1)
+          draws[start:end, slot] = placed
+          for prefix, kind in zip(prefixes, placed):
+            prefix.append(int(kind))
+          previous = torch.as_tensor(placed, device=self.device)[:, None]
+      # 网络按统一旗位采样，完成后再随机镜像到原始棋盘。
+      reflected = rng.integers(2, size=count, dtype=np.uint8).astype(bool)
+      layouts = draws.copy()
+      layouts[reflected] = draws[reflected][:, mirror]
+      return layouts, draws, masks
+
+  def sample(self, rng, count=None):
+    layouts, _, _ = self._draw(rng, 1 if count is None else count)
+    return layouts[0] if count is None else layouts
+
+  def sample_layouts(self, rng, count):
+    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
+
+  @classmethod
+  def load(cls, path, device="cpu"):
+    from .networks import AtaraxosSetupNet
+
+    checkpoint = read_setup_checkpoint(path)
+    model = AtaraxosSetupNet(**checkpoint["model_config"])
+    model.load_state_dict(checkpoint["model"])
+    return cls(model, device)
+
+
+class HumanLayoutPolicy:
+  """Uniform over distinct layouts in their original recorded orientations."""
+
+  def __init__(self, layouts):
+    rows = np.asarray(layouts)
+    if rows.ndim != 2 or rows.shape[1] != LAYOUT_SIZE or not len(rows):
+      raise ValueError(f"expected a nonempty [N, {LAYOUT_SIZE}] array of layouts")
+    if not np.issubdtype(rows.dtype, np.integer) or np.any((rows < 0) | (rows >= KINDS)):
+      raise ValueError("layout entries must be valid integer piece kinds")
+    unique = {}
+    for row in rows.astype(np.uint8):
+      layout = row.tobytes()
+      deployment_mask(0, layout)
+      unique.setdefault(layout, None)
+    self.layouts = np.frombuffer(b"".join(unique), dtype=np.uint8).reshape(-1, LAYOUT_SIZE)
+
+  # 保留原档方向，不在采样时额外镜像；左右方向影响上下手关系。
+  def sample(self, rng, count=None):
+    size = 1 if count is None else count
+    if size < 0:
+      raise ValueError("layout count must be nonnegative")
+    layouts = self.layouts[rng.integers(len(self.layouts), size=size)]
+    return layouts[0] if count is None else layouts
+
+  def sample_layouts(self, rng, count):
+    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
+
+  @classmethod
+  def from_data(cls, data):
+    if (
+      not isinstance(data, dict)
+      or data.get("format") != HUMAN_LAYOUT_FORMAT
+      or data.get("ruleset") != RULESET
+    ):
+      raise ValueError("incompatible human layout format or ruleset")
+    return cls(data.get("layouts"))
+
+  @classmethod
+  def load(cls, path):
+    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+# 按文件协议加载布阵；基础策略和 JSON 阵型池不依赖 PyTorch。
+def load_setup_policy(path, device="cpu"):
+  path = Path(path)
+  # JSON 对应表格策略或人类阵型池；张量文件对应神经布阵。
+  if path.suffix.lower() == ".json":
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and data.get("format") == TABULAR_SETUP_FORMAT:
+      return SetupPolicy.from_data(data)
+
+    return HumanLayoutPolicy.from_data(data)
+
+  return AtaraxosSetupPolicy.load(path, device=device)

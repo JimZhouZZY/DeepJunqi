@@ -7,8 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from junqi import LAYOUT_SIZE, deployment_mask, judge
-from junqi.setup_policy import SetupPolicy
-from junqi.setup_training import _reinforce_step
+from junqi.agent import SetupPolicy
+from junqi.setup_train import _reinforce_step
 
 
 class SetupPolicyTests(unittest.TestCase):

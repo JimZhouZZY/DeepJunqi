@@ -15,7 +15,7 @@ train = ["torch>=2.5"]
 dev = ["torch>=2.5", "ruff>=0.9", "pytest>=8", "build>=1"]
 
 [tool.scikit-build]
-wheel.packages = ["src/junqi"]
+wheel.packages = ["src/junqi", "utils"]
 build-dir = "build/{wheel_tag}"
 cmake.define.JUNQI_PYTHON = "ON"
 cmake.define.JUNQI_BENCHMARK = "OFF"

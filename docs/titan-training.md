@@ -10,7 +10,7 @@ Titan 使用系统的 GCC 13.3，复用 `~/venvs/atdc-gpu-20261105/bin/python` �
 cd ~/code/junqi
 PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
 "$PYTHON" -m pip install --target .junqi-tools cmake==3.31.6 pybind11==3.0.4
-export PYTHONPATH="$PWD/src:$PWD/build:$PWD/.junqi-tools"
+export PYTHONPATH="$PWD/src:$PWD:$PWD/build:$PWD/.junqi-tools"
 .junqi-tools/cmake/data/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DJUNQI_PYTHON=ON -DPython_EXECUTABLE="$PYTHON"
 .junqi-tools/cmake/data/bin/cmake --build build --parallel 6
@@ -26,15 +26,15 @@ export PYTHONPATH="$PWD/src:$PWD/build:$PWD/.junqi-tools"
 ```sh
 export CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=2
 A=runs/titan-pilot-reproduction
-"$PYTHON" -m junqi.training --output-dir "$A" --device cuda --seed 20261113 \
+"$PYTHON" -m junqi.move_train --output-dir "$A" --device cuda --seed 20261113 \
   --envs 192 --width 32 --history-limit 16 --minibatch 256 --epochs 3 \
   --teacher tactical --opponent greedy --greedy-fraction 0.5 \
   --imitation-updates 4 --updates 4 --max-seconds 180
-"$PYTHON" -m junqi.training --output-dir "$A" --resume "$A/latest.pt" \
+"$PYTHON" -m junqi.move_train --output-dir "$A" --resume "$A/latest.pt" \
   --device cuda --updates 12 --max-seconds 300
 
 B=runs/titan-strategic-reproduction
-"$PYTHON" -m junqi.training --output-dir "$B" --device cuda --seed 20261114 \
+"$PYTHON" -m junqi.move_train --output-dir "$B" --device cuda --seed 20261114 \
   --envs 128 --width 32 --history-limit 16 --minibatch 256 --epochs 3 \
   --teacher strategic --opponent tactical --greedy-fraction 0.75 \
   --imitation-updates 4 --updates 12 --max-seconds 210
@@ -43,7 +43,7 @@ B=runs/titan-strategic-reproduction
 评测每对使用相同阵型和先手，交换候选队伍席位。默认按策略概率采样，胜、和、负记 1、0.5、0 分，按配对计算区间。训练和评测只给模型当前席位的可见输入。
 
 ```sh
-"$PYTHON" -m junqi.evaluation --candidate "$B/latest.pt" \
+"$PYTHON" -m junqi.evaluate --candidate "$B/latest.pt" \
   --opponent random --opponent greedy --opponent tactical --opponent strategic \
   --opponent "$A/latest.pt" --pairs 128 --batch-size 128 --seed 420142 \
   --device cuda --output "$B/eval-final.json"
@@ -91,7 +91,7 @@ C 从 B 的第 4 次更新分支，保留模型、优化器、随机状态和其
 
 ```sh
 C=runs/titan-fork-reproduction
-"$PYTHON" -m junqi.training --output-dir "$C" --resume "$B/checkpoint_0004.pt" \
+"$PYTHON" -m junqi.move_train --output-dir "$C" --resume "$B/checkpoint_0004.pt" \
   --fork-opponent strategic --device cuda --updates 8 --max-seconds 120
 ```
 

@@ -10,7 +10,7 @@
 
 ```bash
 NVCC=/usr/local/cuda-12.6/bin/nvcc CUDA_ARCH=sm_61 bash utils/build_cuda.sh
-export PYTHONPATH=src:build-model
+export PYTHONPATH=src:.:build-model
 python tests/cuda/check_rollout.py --library build-cuda/libjunqi_cuda_rollout.so
 ```
 

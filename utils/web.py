@@ -14,9 +14,9 @@ from threading import Lock
 
 import numpy as np
 
-from . import CELLS, RULESET, SEATS, Game, board, judge, transform_action
-from .inference import CheckpointPolicy
-from .replay import annotations
+from junqi import CELLS, RULESET, SEATS, Game, board, judge, transform_action
+from junqi.agent import CheckpointPolicy
+from utils.replay import annotations
 
 _STATIC = {
   "/": ("index.html", "text/html; charset=utf-8"),
@@ -574,8 +574,7 @@ def main():
         parser.error("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
     setup, label = None, "随机合法布阵"
     if args.layouts:
-      from .human_layouts import HumanLayoutPolicy
-      from .setup_policy import load_setup_policy
+      from junqi.agent import HumanLayoutPolicy, load_setup_policy
 
       setup = load_setup_policy(args.layouts, args.device)
       label = "人类阵型池" if isinstance(setup, HumanLayoutPolicy) else "预设布阵策略"

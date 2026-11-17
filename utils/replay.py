@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import RULESET, SEATS, board, judge
+from junqi import RULESET, SEATS, board, judge
 
 _TEMPLATE = Path(__file__).with_name("assets") / "replay_viewer.html"
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")

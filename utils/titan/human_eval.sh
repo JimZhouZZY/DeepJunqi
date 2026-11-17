@@ -4,7 +4,7 @@ set -euo pipefail
 
 run="$(cd "$(dirname "$0")" && pwd)"
 python="$HOME/venvs/atdc-gpu-20261105/bin/python"
-export PYTHONPATH="$run/runtime/src:$run/runtime/build"
+export PYTHONPATH="$run/runtime/src:$run/runtime:$run/runtime/build"
 export CUDA_VISIBLE_DEVICES=3 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
 
 # 常规评测使用固定面板与种子，方便连续检查训练进展。

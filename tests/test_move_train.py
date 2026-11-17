@@ -13,8 +13,9 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, checkpoint, training
-from junqi.training import (
+from junqi import CELLS, checkpoint, move_train
+from junqi.agent import subset_legal
+from junqi.move_train import (
   Config,
   ataraxos_returns,
   resolved_config,
@@ -22,7 +23,6 @@ from junqi.training import (
   source_uniform_log_prior,
   team_targets,
 )
-from junqi.utils import subset_legal
 
 
 class TrainingTests(unittest.TestCase):
@@ -72,7 +72,7 @@ class TrainingTests(unittest.TestCase):
         "--standalone",
         "--nproc-per-node=2",
         "-m",
-        "junqi.training",
+        "junqi.move_train",
         "--output-dir",
         str(output),
         "--updates",
@@ -107,7 +107,7 @@ class TrainingTests(unittest.TestCase):
         with socket.socket() as listener:
           listener.bind(("127.0.0.1", 0))
           port = listener.getsockname()[1]
-        worker_cmd = [sys.executable, *cmd[cmd.index("junqi.training") - 1 :]]
+        worker_cmd = [sys.executable, *cmd[cmd.index("junqi.move_train") - 1 :]]
         workers = [
           subprocess.Popen(
             worker_cmd,
@@ -266,8 +266,8 @@ class TrainingTests(unittest.TestCase):
           stop.touch()
         return metrics
 
-      real_optimize = training.optimize
-      with patch.object(training, "optimize", side_effect=request_after_three_updates):
+      real_optimize = move_train.optimize
+      with patch.object(move_train, "optimize", side_effect=request_after_three_updates):
         run(args)
       latest = output / "latest.pt"
       snapshot = output / "checkpoint_0002.pt"
@@ -315,7 +315,7 @@ class TrainingTests(unittest.TestCase):
         minibatch=128,
         epochs=1,
       )
-      real_collect = training.collect
+      real_collect = move_train.collect
       calls = 0
 
       def expire_during_second_rollout(*values, **kwargs):
@@ -324,10 +324,10 @@ class TrainingTests(unittest.TestCase):
         if calls == 2:
           values[2].random()
           torch.rand(1)
-          raise training.TimeBudgetReached
+          raise move_train.TimeBudgetReached
         return real_collect(*values, **kwargs)
 
-      with patch.object(training, "collect", side_effect=expire_during_second_rollout):
+      with patch.object(move_train, "collect", side_effect=expire_during_second_rollout):
         run(args)
       args.output_dir = root / "single"
       args.updates = 1

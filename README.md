@@ -8,9 +8,9 @@ DeepJunqi 是面向四暗四国军棋的自博弈 AI，用 C++20 实现四暗裁
 
 ## 项目架构
 
-运行源码放在 `src/`，构建、测速和运维工具放在 `utils/`，测试放在 `tests/`。Python 模块按功能组织，共用推理、断点和基础数据操作。
+`src/native/` 负责规则与环境，`src/junqi/` 用 9 个文件组织网络、策略、训练和评估。网页、回放、阵型导入、CUDA 原型与运维工具放在 `utils/`，测试放在 `tests/`。
 
-下图列出各文件的职责及模块间的主要调用方向。Python 文件均位于 `src/junqi/`。
+下图列出各文件的职责及主要调用方向。核心不依赖工具模块，网络定义集中在一个文件中。
 
 ```mermaid
 flowchart TB
@@ -31,50 +31,43 @@ flowchart TB
     rollout --> legal & board
   end
 
-  subgraph python["src/junqi：策略与应用"]
-    api["__init__.py<br/>Game、Batch、常量与枚举"]
-    judge["judge.py<br/>裁判快照、阵型、重放与分支"]
-    cuda["cuda_rollout.py<br/>CudaBatch、stream 与设备缓冲"]
-    graphnet["policy.py<br/>图网络、网络工厂与张量采样"]
-    move["ataraxos_move.py<br/>行棋 Transformer 与胜和负价值头"]
-    setup["ataraxos_setup.py<br/>布阵 Transformer 与增量采样"]
-    tabular["setup_policy.py<br/>表格布阵、镜像几何与统一加载"]
-    human["human_layouts.py<br/>JQL 导入、镜像分组切分与阵型池"]
+  subgraph python["src/junqi：9 个核心文件"]
+    api["__init__.py<br/>Game、Batch、规则常量与枚举"]
+    judge["judge.py<br/>裁判真值、阵型、重放与分支接口"]
+    networks["networks.py<br/>PolicyValueNet、AtaraxosMoveNet、AtaraxosSetupNet<br/>网络层、前向计算与布阵增量解码"]
+    agent["agent.py<br/>观测与动作打包、网络工厂、权重推理<br/>启发式适配、布阵采样与人类阵型池"]
     heuristic["heuristics.py<br/>random、greedy、tactical、strategic、railguard"]
-    inference["inference.py<br/>模型加载、观测适配、温度与动作选择"]
-    checkpoint["checkpoint.py<br/>权重、Adam、随机状态与快照协议"]
-    common["utils.py<br/>稀疏动作、观测行选择与原子文件写入"]
-    training["training.py<br/>行棋采样、回报、PPO、模仿、DDP 与计时"]
-    setup_training["setup_training.py<br/>神经网络和表格布阵训练"]
-    play["play.py<br/>单局、批量对弈与棋谱生成"]
-    evaluation["evaluation.py<br/>配对评估、布阵分配与统计诊断"]
-    replay["replay.py<br/>棋谱校验、元数据和逐帧 HTML 导出"]
-    web["web.py<br/>HTTP、对局会话、例题与模型分析"]
-    assets["assets/replay_viewer.html<br/>离线回放模板<br/>assets/web_ui/index.html / style.css / app.js<br/>在线页面、样式和棋盘交互"]
+    checkpoint["checkpoint.py<br/>权重、Adam、随机状态与断点恢复<br/>快照协议、原子文件和 JSON 写入"]
+    move_train["move_train.py<br/>行棋采样、回报、PPO、模仿、DDP 与计时"]
+    setup_train["setup_train.py<br/>神经网络和表格布阵训练"]
+    evaluate["evaluate.py<br/>单局与批量对弈、棋谱生成<br/>配对换边、置信区间与折返诊断"]
 
     api & judge --> bindings
-    cuda --> rollout
-    graphnet --> move
-    inference --> graphnet & heuristic & checkpoint
-    setup --> tabular & checkpoint
-    human --> tabular
-    training --> graphnet & inference & tabular & checkpoint
-    setup_training --> setup & tabular & play & checkpoint
-    evaluation --> play & inference
-    play --> inference & judge
-    replay --> judge & assets
-    web --> inference & tabular & replay & assets
-    graphnet & training & play & checkpoint --> common
+    networks --> api
+    agent --> networks & heuristic & checkpoint
+    move_train --> agent & checkpoint
+    setup_train --> networks & agent & evaluate & checkpoint
+    evaluate --> agent & judge & checkpoint
   end
 
-  subgraph tools["utils：项目工具"]
+  subgraph tools["utils：展示、数据与项目工具"]
+    web["web.py<br/>HTTP、对局会话、候选分析和战术例题"]
+    replay["replay.py<br/>棋谱校验、逐帧重建与独立 HTML 导出"]
+    assets["assets/replay_viewer.html<br/>离线回放模板<br/>assets/web_ui/index.html / style.css / app.js<br/>在线页面、样式和棋盘交互"]
+    layouts["import_layouts.py<br/>JQL 解码、类别筛选、去重与镜像分组切分"]
+    cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     monitor["monitor.py<br/>定期评测、报告与快照保留"]
     titan["titan/human_eval.sh<br/>固定对手面板、里程碑复验与互斥锁"]
-    benchmark["benchmarks/benchmark.cpp<br/>CPU 推进、观测与分支测速<br/>benchmarks/benchmark_cuda_rollout.py<br/>相同动作下的 CPU/GPU 与模型采样测速"]
+    benchmark["benchmarks/benchmark.cpp<br/>CPU 推进、观测与分支测速<br/>benchmarks/benchmark_cuda_rollout.py<br/>CPU/GPU 与模型采样对照"]
     build["build_cuda.sh<br/>构建 CUDA 共享库"]
+
+    web --> agent & judge & replay & assets
+    replay --> judge & assets
+    layouts --> agent & checkpoint
+    cuda --> rollout
     titan --> monitor
-    monitor --> evaluation & checkpoint
-    benchmark --> batch & cuda & training
+    monitor --> evaluate & agent & checkpoint
+    benchmark --> batch & cuda & agent & move_train
     build --> rollout
   end
 
@@ -95,7 +88,7 @@ python -m pip install -e ".[train]"
 **1. 打开对弈与分析页面。**
 
 ```sh
-python -m junqi.web
+python -m utils.web
 ```
 
 浏览器打开 [本机工作台](http://127.0.0.1:8765)。载入权重时添加 `--model 当前模型=runs/demo/train/latest.pt`，可重复传入多个模型。页面支持人机对弈、模型互弈、四席视角、候选走法和局面复盘。
@@ -103,8 +96,8 @@ python -m junqi.web
 **2. 生成并回放一盘棋。**
 
 ```sh
-python -m junqi.play --north-south tactical --east-west random --output runs/demo/game.json
-python -m junqi.replay runs/demo/game.json -o runs/demo/game.html
+python -m junqi.evaluate play --north-south tactical --east-west random --output runs/demo/game.json
+python -m utils.replay runs/demo/game.json -o runs/demo/game.html
 ```
 
 用浏览器打开生成的 HTML，可逐步查看棋盘、交战和亮旗过程。仓库中的 [示例棋谱](examples/replays/ai-vs-random.json) 也可直接导出。
@@ -114,26 +107,26 @@ python -m junqi.replay runs/demo/game.json -o runs/demo/game.html
 先用轻量网络完成一轮采样和 PPO 更新，再与随机策略进行换边评估：
 
 ```sh
-python -m junqi.training --output-dir runs/demo/train --device cpu --envs 4 --updates 1 --greedy-fraction 0 --seed 7
-python -m junqi.evaluation --candidate runs/demo/train/latest.pt --opponent random --device cpu --pairs 4 --seed 42
+python -m junqi.move_train --output-dir runs/demo/train --device cpu --envs 4 --updates 1 --greedy-fraction 0 --seed 7
+python -m junqi.evaluate --candidate runs/demo/train/latest.pt --opponent random --device cpu --pairs 4 --seed 42
 ```
 
 `latest.pt` 包含模型、优化器和随机状态。继续训练时读取该断点：
 
 ```sh
-python -m junqi.training --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
+python -m junqi.move_train --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
 ```
 
 使用 Ataraxos 行棋网络时选择 `--architecture ataraxos`，训练设备由 `--device` 指定：
 
 ```sh
-python -m junqi.training --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
+python -m junqi.move_train --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
 ```
 
 布阵训练使用冻结的行棋策略。默认训练 Transformer，`--architecture tabular` 选择表格策略；行棋训练通过 `--setup-policy` 读取布阵权重或阵型池：
 
 ```sh
-python -m junqi.setup_training --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
+python -m junqi.setup_train --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
 
 评估以一对换边对局为单位，记录胜、和、负及配对置信区间。`--diagnostics` 同时输出静默和棋与无交战折返统计。

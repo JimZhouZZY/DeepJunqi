@@ -16,6 +16,14 @@ from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
 from junqi import CELLS, NO_ACTION, SEATS, Batch, judge
+from junqi.agent import (
+  make_move_network,
+  pad_legal,
+  sample_actions,
+  subset_legal,
+  subset_observation,
+  tensor_observation,
+)
 from junqi.checkpoint import (
   atomic_save,
   checkpoint_state,
@@ -27,8 +35,6 @@ from junqi.checkpoint import (
   save_progress,
 )
 from junqi.heuristics import HEURISTICS, choose_heuristic
-from junqi.policy import make_move_network, pad_legal, sample_actions, tensor_observation
-from junqi.utils import subset_legal, subset_observation
 
 
 @dataclass(frozen=True)
@@ -819,14 +825,14 @@ def run_workers(args, workers):
   update, plies = 0, 0
   opponent, setup, teacher = None, None, None
   if config.opponent not in HEURISTICS or config.teacher not in HEURISTICS:
-    from junqi.inference import make_policy
+    from junqi.agent import make_policy
 
     if config.opponent not in HEURISTICS:
       opponent = make_policy(config.opponent, device=device)
     if config.teacher not in HEURISTICS:
       teacher = make_policy(config.teacher, device=device)
   if config.setup_policy:
-    from junqi.setup_policy import load_setup_policy
+    from junqi.agent import load_setup_policy
 
     setup = load_setup_policy(config.setup_policy, device)
 

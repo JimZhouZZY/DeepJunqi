@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from junqi import LAYOUT_SIZE, RULESET, SEATS, Kind, deployment_mask, judge
-from junqi.human_layouts import FORMAT, HumanLayoutPolicy, decode_jql, import_layouts
+from junqi.agent import HumanLayoutPolicy
+from utils.import_layouts import FORMAT, decode_jql, import_layouts
 
 _HEADER = b"QQGame JQL File\0W\x04\0\0"
 _GRID = bytes.fromhex(

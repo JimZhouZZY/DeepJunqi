@@ -8,9 +8,10 @@ import numpy as np
 import torch
 
 from junqi import KINDS, LAYOUT_SIZE, SEATS, deployment_mask
-from junqi.ataraxos_setup import AtaraxosSetupNet, AtaraxosSetupPolicy
+from junqi.agent import AtaraxosSetupPolicy
 from junqi.checkpoint import save_setup_checkpoint as _save_checkpoint
-from junqi.setup_training import _optimize
+from junqi.networks import AtaraxosSetupNet
+from junqi.setup_train import _optimize
 
 
 class AtaraxosSetupTests(unittest.TestCase):

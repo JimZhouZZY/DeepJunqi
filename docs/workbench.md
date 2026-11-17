@@ -5,7 +5,7 @@
 将裁判棋谱导出为单个 HTML 文件，然后用浏览器打开。页面提供单步、连续播放、进度跳转、裁判视角和四个席位的可见视角。示例使用 Titan 冻结的行棋模型对阵均匀随机合法走法的实际对局，双方均为合法随机布阵。
 
 ```sh
-python -m junqi.replay   examples/replays/ai-vs-random.json -o build/ai-vs-random.html
+python -m utils.replay   examples/replays/ai-vs-random.json -o build/ai-vs-random.html
 ```
 
 自己的棋谱可用同一命令导出。输入是 `junqi.judge.record(game)` 或 `record_at(batch, index)` 的 JSON 形式，将其中的 NumPy 数组用 `.tolist()` 转成列表即可。可选的 `metadata` 字段支持标题、队名、起始步和关键步注释。导出的 HTML 包含裁判掌握的完整棋谱，四暗视角用于复盘展示。
@@ -15,7 +15,7 @@ python -m junqi.replay   examples/replays/ai-vs-random.json -o build/ai-vs-rando
 构建 Python 接口后，从仓库根目录启动分析棋盘，再打开 [对弈与分析](http://127.0.0.1:8765)。该命令可以直接使用随机策略。
 
 ```sh
-python -m junqi.web
+python -m utils.web
 ```
 
 已有训练权重时，可在安装 PyTorch 后传入 `--model '当前模型=/path/to/checkpoint.pt'`。`--model 名称=路径` 可以重复传入，用于对比不同检查点。`--layouts` 可指定本地阵型池或布阵检查点，默认使用随机合法阵型。网页服务默认使用本机 CPU 推理。

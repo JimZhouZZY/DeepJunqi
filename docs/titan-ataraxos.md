@@ -20,21 +20,21 @@
 ```sh
 cd ~/code/junqi
 PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
-export PYTHONPATH="$PWD/src:$PWD/build:$PWD/.junqi-tools"
+export PYTHONPATH="$PWD/src:$PWD:$PWD/build:$PWD/.junqi-tools"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
 BASE=runs/titan-four-20261113/blueprint
 RUN=runs/titan-ataraxos-20261113
 REPRO=runs/titan-ataraxos-reproduction
 
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_training \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_train \
   --output "$REPRO/setup-main.pt" --checkpoint "$BASE/move.pt" --opponent "$BASE/move.pt" \
   --teacher-setup "$BASE/setup.json" --imitation-layouts 8192 --opponent-setup "$BASE/setup.json" \
   --device cuda --iterations 8 --pairs 96 --batch-size 96 --minibatch 128 --epochs 3 \
   --seed 2026111353 --checkpoint-every 4 --max-seconds 300
 
 CUDA_VISIBLE_DEVICES=0,1,2,3 "$PYTHON" -m torch.distributed.run --standalone \
-  --nproc-per-node=4 -m junqi.training --architecture ataraxos --device cuda --threads 1 \
+  --nproc-per-node=4 -m junqi.move_train --architecture ataraxos --device cuda --threads 1 \
   --output-dir "$REPRO/move-pilot" --envs 16 --minibatch 128 --updates 24 --max-seconds 480 \
   --checkpoint-every 4 --seed 2026111354 --teacher "$BASE/move.pt" --imitation-updates 8 \
   --opponent "$BASE/move.pt" --setup-policy "$REPRO/setup-main_0008.pt" --random-setup-fraction .25 \
@@ -44,7 +44,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$PYTHON" -m torch.distributed.run --standalone \
 `--resume` 恢复同一配置和优化器状态，行棋应保留原来的四个进程。用更新后的冻结阵型或对手开下一轮时，布阵用 `--initial`，行棋用 `--warm-start`，写入新的目录。行棋检查点的 `latest.pt` 含优化器状态，可以恢复。评测和对弈均接受新旧行棋检查点和新旧布阵文件。
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluate \
   --candidate "$RUN/move-pilot/checkpoint_0024.pt" --opponent "$BASE/move.pt" \
   --opponent railguard --device cuda --pairs 128 --batch-size 128 --seed 2026111397 \
   --diagnostics --output "$RUN/eval-move-final.json"
@@ -86,11 +86,11 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
 
 ```sh
 HUMAN="$RUN/human-layouts"
-"$PYTHON" -m junqi.human_layouts "$EXTRACTED_JQL_DIRECTORY" --archive "$SOURCE_ARCHIVE" \
+"$PYTHON" -m utils.import_layouts "$EXTRACTED_JQL_DIRECTORY" --archive "$SOURCE_ARCHIVE" \
   --train-output "$HUMAN/train.json" --holdout-output "$HUMAN/holdout.json" \
   --report "$HUMAN/import-report.json" --seed 2026111398
 
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluate \
   --candidate "$RUN/move-continuation/latest.pt" --opponent "$BASE/move.pt" \
   --shared-setup "$HUMAN/holdout.json" --device cuda --pairs 64 --batch-size 64 \
   --seed 2026111399 --diagnostics --output "$RUN/eval-human-recheck.json"

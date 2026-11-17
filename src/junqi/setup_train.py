@@ -13,11 +13,18 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import KINDS, LAYOUT_SIZE, Kind, deployment_mask, judge
-from .ataraxos_setup import AtaraxosSetupNet, AtaraxosSetupPolicy
+from .agent import (
+  AtaraxosSetupPolicy,
+  SetupPolicy,
+  kind_choices,
+  load_setup_policy,
+  make_policy,
+  masked_probabilities,
+  setup_geometry,
+)
 from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
-from .inference import make_policy
-from .play import play_leg
-from .setup_policy import SetupPolicy, _choices, _geometry, _probabilities, load_setup_policy
+from .evaluate import play_leg
+from .networks import AtaraxosSetupNet
 
 
 def _reinforce_step(policy, sampled, masks, scores, lr, initial):
@@ -25,7 +32,7 @@ def _reinforce_step(policy, sampled, masks, scores, lr, initial):
   # the same advantage. Compute the gradient under the exact sampled masks.
   advantages = (scores - scores.mean()) / max(scores.std(), 0.1)
   weights = np.repeat(advantages, 2)[:, None, None]
-  probabilities = _probabilities(policy.logits, _choices()[masks])
+  probabilities = masked_probabilities(policy.logits, kind_choices()[masks])
   indicators = np.eye(KINDS)[sampled]
   gradient = ((indicators - probabilities) * weights).mean(axis=0)
   # Keep exploration when a small outcome sample moves a probability sharply.
@@ -65,7 +72,7 @@ def _masked_log_probs(logits, allowed):
 
 def _imitate(policy, optimizer, teacher, rng, count, minibatch):
   layouts = teacher.sample(rng, count).copy()
-  _, columns, mirror = _geometry()
+  _, columns, mirror = setup_geometry()
   left_flag = (layouts[:, columns < 2] == Kind.FLAG).any(axis=1)
   layouts[left_flag] = layouts[left_flag][:, mirror]
   device, model = policy.device, policy.model
@@ -78,7 +85,7 @@ def _imitate(policy, optimizer, teacher, rng, count, minibatch):
       dtype=np.uint16,
     )
     masks[:, columns < 2] &= np.uint16((1 << KINDS) - 1 - (1 << Kind.FLAG))
-    legal = torch.as_tensor(_choices()[masks], device=device)
+    legal = torch.as_tensor(kind_choices()[masks], device=device)
     targets = torch.as_tensor(batch, device=device, dtype=torch.long)
     logits, _, _ = model(targets)
     log_probs = _masked_log_probs(logits, legal)
@@ -100,7 +107,7 @@ def _optimize(policy, optimizer, rng, draws, masks, outcomes, batch_size, epochs
   # 同一阵型的两盘结果各自计算优势，Transformer 只需编码一次。
   target = torch.as_tensor(outcomes, device=device, dtype=torch.long).repeat_interleave(2, dim=0)
   layouts = torch.as_tensor(draws, device=device, dtype=torch.long)
-  legal = torch.as_tensor(_choices()[masks], device=device)
+  legal = torch.as_tensor(kind_choices()[masks], device=device)
   model.eval()
   old_log_probs, advantages, entropy_targets = [], [], []
   with torch.no_grad():
