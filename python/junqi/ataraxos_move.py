@@ -30,6 +30,8 @@ class AtaraxosMoveNet(nn.Module):
         self.heads = heads
         self.register_buffer("cell_ids", torch.arange(CELLS), persistent=False)
         self.register_buffer("kind_bits", 1 << torch.arange(KINDS), persistent=False)
+        self.register_buffer("phase_scale", torch.tensor([1024, 70], dtype=torch.int32),
+                             persistent=False)
 
         cell_features = 4 + (SEATS + 1) + 2 * (KINDS + 1) + 4 + KINDS + 2 * history_length
         self.cell_projection = nn.Linear(cell_features, width)
@@ -69,7 +71,7 @@ class AtaraxosMoveNet(nn.Module):
         if events.shape[1] != self.history_length:
             raise ValueError("history width does not match the policy configuration")
         board = self._board_features(cells, events, observation.get("piece_support"))
-        phase = state[:, 2:4].float() / state.new_tensor([1024, 70])
+        phase = state[:, 2:4].float() / self.phase_scale
         alive = state[:, 6:10]
         first = F.one_hot(state[:, 11].long(), SEATS)
         dtype = self.cell_projection.weight.dtype

@@ -151,8 +151,78 @@ def check_deadline(deadline):
         raise TimeBudgetReached
 
 
+class RolloutProfile:
+    """Sequential wall-clock stages, with explicit CUDA boundaries when enabled."""
+
+    def __init__(self, device, envs):
+        self.device = device
+        self.clock = "cuda_synchronized_wall" if device.type == "cuda" else "cpu_wall"
+        self.stages = dict.fromkeys((
+            "setup_reset", "observe", "observation_packing", "legal_generation", "legal_packing",
+            "h2d", "learner_forward", "learner_sample", "d2h", "teacher_or_opponent",
+            "batch_step", "record", "other",
+        ), 0.0)
+        self.active_ticks = [0] * (envs + 1)
+        self.collective_seconds = 0.0
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        self.started = self.previous = time.perf_counter()
+
+    def mark(self, stage, synchronize=False):
+        if synchronize and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        now = time.perf_counter()
+        self.stages[stage] += now - self.previous
+        self.previous = now
+
+    def result(self, rank, plies):
+        return {
+            "rank": rank, "plies": plies,
+            "collect_seconds": self.previous - self.started,
+            "post_collective_seconds": self.collective_seconds,
+            "stage_seconds": self.stages,
+            "ticks_by_active_games": {str(active): ticks for active, ticks in enumerate(self.active_ticks)
+                                      if ticks},
+        }
+
+
+def _sample_rollout(logits, legal_tensor, legal, outcome_logits, track_behavior, profile=None):
+    outcome = F.softmax(outcome_logits, dim=1) if outcome_logits is not None else None
+    moves, local, log_prob = sample_actions(logits, legal_tensor)
+    behavior = F.log_softmax(logits, dim=1) if track_behavior else None
+    if not logits.is_cuda:
+        result = (moves.cpu().numpy(), local.cpu().numpy(), log_prob.cpu().numpy(),
+                  None if behavior is None else behavior[legal_tensor >= 0].cpu().numpy(),
+                  None if outcome is None else outcome.cpu().numpy())
+        if profile is not None:
+            profile.mark("learner_sample")
+        return result
+
+    # One host transfer per tick. Float32 exactly represents every action ID and local index.
+    # Compact the padded behavior distribution on the host to avoid a CUDA nonzero operation.
+    dtype = torch.promote_types(log_prob.dtype, torch.float32)
+    columns = [moves[:, None].to(dtype), local[:, None].to(dtype), log_prob[:, None]]
+    if outcome is not None:
+        columns.append(outcome)
+    behavior_start = 3 if outcome is None else 3 + outcome.shape[1]
+    if behavior is not None:
+        columns.append(behavior)
+    payload = torch.cat(columns, dim=1)
+    if profile is not None:
+        profile.mark("learner_sample", synchronize=True)
+    packed = payload.cpu().numpy()
+    if profile is not None:
+        profile.mark("d2h")
+    selected = packed[:, 0].astype(np.int32)
+    indices = packed[:, 1].astype(np.int64)
+    logprobs = packed[:, 2].copy()
+    outcome_probs = packed[:, 3:behavior_start].copy() if outcome is not None else None
+    behavior = packed[:, behavior_start:][legal >= 0] if behavior is not None else None
+    return selected, indices, logprobs, behavior, outcome_probs
+
+
 def collect(model, config, rng, device, imitation=False, deadline=None,
-            opponent=None, setup=None, teacher=None):
+            opponent=None, setup=None, teacher=None, profile=None):
     """Freeze one policy for one batch of complete games, with no mid-episode resets."""
     batch = Batch(config.envs, seed=int(rng.integers(2**63, dtype=np.int64)))
     if setup is not None:
@@ -169,14 +239,21 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
     opponent_team[opponents] = (np.arange(len(opponents)) + rng.integers(2)) % 2
     rollout = Rollout()
     plies = 0
+    actions = np.empty(config.envs, dtype=np.int32)
     model.eval()
+    if profile is not None:
+        profile.mark("setup_reset")
 
     with torch.inference_mode():
         other = teacher if imitation else opponent
         history_limit = max(config.history_limit, getattr(other, "history_length", 0))
         while True:
             check_deadline(deadline)
+            if profile is not None:
+                profile.mark("other")
             obs = batch.observe(history_limit=history_limit, canonical=True)
+            if profile is not None:
+                profile.mark("observe")
             if config.architecture == "ataraxos" and "piece_support" not in obs:
                 raise RuntimeError("Ataraxos training requires the rebuilt Junqi engine with piece_support")
             global_features = obs["global"]
@@ -189,28 +266,45 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
             seats = (first - global_features[:, 11]) % SEATS
             learner_rows = np.flatnonzero(active & ((opponent_team != seats % 2) | imitation))
             opponent_rows = np.flatnonzero(active & (opponent_team == seats % 2) & (not imitation))
+            if profile is not None:
+                profile.mark("other")
             ids, offsets = batch.legal_actions(canonical=True)
-            actions = np.full(config.envs, NO_ACTION, dtype=np.int32)
+            if profile is not None:
+                profile.mark("legal_generation")
+            actions.fill(NO_ACTION)
 
             if len(opponent_rows):
                 opponent_obs = subset_observation(obs, opponent_rows)
+                if profile is not None:
+                    profile.mark("observation_packing")
                 opponent_ids, opponent_offsets = subset_legal(ids, offsets, opponent_rows)
+                if profile is not None:
+                    profile.mark("legal_packing")
                 actions[opponent_rows] = (opponent(opponent_obs, opponent_ids, opponent_offsets, rng)
                                           if opponent is not None else choose_heuristic(
                                               config.opponent, opponent_obs, opponent_ids,
                                               opponent_offsets, rng
                                           ))
+                if profile is not None:
+                    profile.mark("teacher_or_opponent")
 
             if len(learner_rows):
-                learner_obs = subset_observation(obs, learner_rows)
+                all_learner = len(learner_rows) == config.envs
+                learner_obs = (obs if all_learner and history_limit == config.history_limit
+                               else subset_observation(obs, learner_rows))
                 if history_limit != config.history_limit:
                     start = history_limit - config.history_limit
                     learner_obs["history"] = learner_obs["history"][:, start:].copy()
                     learner_obs["global"][:, 10] = np.minimum(
                         learner_obs["global"][:, 10], config.history_limit
                     )
-                learner_ids, learner_offsets = subset_legal(ids, offsets, learner_rows)
+                if profile is not None:
+                    profile.mark("observation_packing")
+                learner_ids, learner_offsets = ((ids, offsets) if all_learner
+                                                else subset_legal(ids, offsets, learner_rows))
                 legal = pad_legal(learner_ids, learner_offsets)
+                if profile is not None:
+                    profile.mark("legal_packing")
                 behavior = None
                 outcome_probs = None
                 if imitation:
@@ -222,27 +316,49 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
                         selected = teacher(teacher_obs, learner_ids, learner_offsets, rng)
                     indices = np.argmax(legal == selected[:, None], axis=1)
                     logprobs = np.zeros(len(indices), dtype=np.float32)
+                    if profile is not None:
+                        profile.mark("teacher_or_opponent")
                 else:
-                    inputs = tensor_observation(learner_obs, device)
-                    legal_tensor = torch.from_numpy(legal).to(device)
+                    host_inputs = tensor_observation(learner_obs, "cpu")
+                    host_legal = torch.from_numpy(legal)
+                    if profile is not None:
+                        profile.mark("observation_packing")
+                    inputs = {key: value.to(device, non_blocking=True)
+                              for key, value in host_inputs.items()}
+                    legal_tensor = host_legal.to(device, non_blocking=True)
+                    if profile is not None:
+                        profile.mark("h2d" if device.type == "cuda" else "observation_packing",
+                                     synchronize=True)
+                    outcome_logits = None
                     if config.architecture == "ataraxos":
                         logits, outcome_logits = model(inputs, legal_tensor, return_outcome_logits=True)
-                        outcome_probs = F.softmax(outcome_logits, dim=1).cpu().numpy()
                     else:
                         logits, _ = model(inputs, legal_tensor)
-                    moves, local, log_prob = sample_actions(logits, legal_tensor)
-                    selected = moves.cpu().numpy()
-                    indices = local.cpu().numpy()
-                    logprobs = log_prob.cpu().numpy()
-                    if config.target_kl > 0:
-                        behavior = F.log_softmax(logits, dim=1)[legal_tensor >= 0].cpu().numpy()
+                    if profile is not None:
+                        profile.mark("learner_forward", synchronize=True)
+                    selected, indices, logprobs, behavior, outcome_probs = _sample_rollout(
+                        logits, legal_tensor, legal, outcome_logits, config.target_kl > 0, profile
+                    )
                 actions[learner_rows] = selected
                 rollout.add(learner_obs, learner_ids, learner_offsets, learner_rows,
                             seats[learner_rows], indices, logprobs, behavior, outcome_probs)
+                if profile is not None:
+                    profile.mark("record")
+            if profile is not None:
+                profile.mark("other")
             batch.step(actions, canonical=True)
-            plies += int(active.sum())
+            if profile is not None:
+                profile.mark("batch_step")
+            advanced = int(active.sum())
+            plies += advanced
+            if profile is not None:
+                profile.active_ticks[advanced] += 1
 
+    if profile is not None:
+        profile.mark("other")
     rollout.finish(winner)
+    if profile is not None:
+        profile.mark("record")
     stats = {
         "games": config.envs,
         "plies": plies,
@@ -256,6 +372,8 @@ def collect(model, config, rng, device, imitation=False, deadline=None,
         stats["opponent_wins"] = int(np.count_nonzero((versus_opponent >= 0) &
                                                    (versus_opponent != opponent_team[opponents])))
         stats["opponent_draws"] = int(np.count_nonzero(versus_opponent < 0))
+    if profile is not None:
+        profile.mark("other")
     return rollout, stats
 
 
@@ -550,6 +668,8 @@ def validate_config(config, args):
         raise ValueError("invalid annealing schedule")
     if args.updates < 0:
         raise ValueError("updates must be nonnegative")
+    if min(getattr(args, "profile_rollout_updates", 0), getattr(args, "profile_rollout_skip", 0)) < 0:
+        raise ValueError("profile rollout updates and skip must be nonnegative")
     if args.checkpoint_every < 1 or getattr(args, "latest_every", 1) < 1 or args.threads < 1:
         raise ValueError("checkpoint-every, latest-every and threads must be positive")
     if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
@@ -698,6 +818,8 @@ def run_workers(args, workers):
     last_saved = update
     limit = update + args.updates if args.updates else None
     deadline = None if args.max_seconds is None else time.monotonic() + args.max_seconds
+    profile_start = update + 1 + getattr(args, "profile_rollout_skip", 0)
+    profile_end = profile_start + getattr(args, "profile_rollout_updates", 0)
     for index in count(update + 1):
         if limit is not None and index > limit:
             break
@@ -710,15 +832,18 @@ def run_workers(args, workers):
         imitation = index <= config.imitation_updates
         started = time.monotonic()
         before_rollout = rng_state(rng, device) if deadline is not None and update != last_saved else None
+        profile = RolloutProfile(device, config.envs) if profile_start <= index < profile_end else None
         if workers.size > 1:
             # A rank may reach its collection deadline before its peers. Agree
             # collectively before entering DDP backward or checkpoint gathers.
             expired = 0
             try:
                 rollout, stats = collect(model, config, rng, device, imitation, deadline,
-                                         opponent, setup, teacher)
+                                         opponent, setup, teacher, profile)
             except TimeBudgetReached:
                 expired = 1
+            if profile is not None:
+                before_collective = time.monotonic()
             if workers.reduce((expired,), dist.ReduceOp.MAX, torch.int64)[0]:
                 if before_rollout is not None:
                     restore_rng(before_rollout, rng, device)
@@ -726,12 +851,14 @@ def run_workers(args, workers):
                     print(json.dumps({"status": "time_budget", "last_update": index - 1}), flush=True)
                 break
             sampled = time.monotonic()
+            if profile is not None:
+                profile.collective_seconds = sampled - before_collective
             metrics = optimize(model, learner, optimizer, rollout, config, rng, workers, index,
                                imitation)
         else:
             try:
                 rollout, stats = collect(model, config, rng, device, imitation, deadline,
-                                         opponent, setup, teacher)
+                                         opponent, setup, teacher, profile)
                 sampled = time.monotonic()
                 # A complete update must be checkpointable even if optimization
                 # finishes slightly past the rollout time budget.
@@ -745,6 +872,8 @@ def run_workers(args, workers):
         finished = time.monotonic()
         elapsed, collection = workers.reduce((finished - started, sampled - started),
                                              dist.ReduceOp.MAX)
+        if profile is not None:
+            rank_profiles = workers.gather(profile.result(workers.rank, stats["plies"]))
         keys = [key for key, value in stats.items() if isinstance(value, int)]
         stats.update(zip(keys, workers.reduce([stats[key] for key in keys], dist.ReduceOp.SUM,
                                               torch.int64)))
@@ -756,6 +885,8 @@ def run_workers(args, workers):
                    "world_size": workers.size, "total_plies": plies, **stats, **metrics,
                    "rollout_seconds": collection, "optimize_seconds": elapsed - collection,
                    "plies_per_second": stats["plies"] / elapsed}
+            if profile is not None:
+                row["rollout_profile"] = {"clock": profile.clock, "ranks": rank_profiles}
             line = json.dumps(row, allow_nan=False)
             with metrics_path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
@@ -782,6 +913,10 @@ def parse_args():
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--updates", type=int, default=8, help="additional complete-game updates, 0 for unlimited")
     parser.add_argument("--max-seconds", type=float, help="soft wall-clock cap")
+    parser.add_argument("--profile-rollout-updates", type=int, default=0,
+                        help="add per-rank rollout stages to metrics, synchronizing CUDA in profiled updates")
+    parser.add_argument("--profile-rollout-skip", type=int, default=0,
+                        help="complete this many updates before starting rollout profiling")
     parser.add_argument("--checkpoint-every", type=int, default=1)
     parser.add_argument("--latest-every", type=int, default=1, help="refresh the resumable checkpoint every N updates")
     parser.add_argument("--snapshot-weights-only", action="store_true",

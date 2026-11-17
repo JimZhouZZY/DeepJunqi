@@ -81,7 +81,7 @@ class CheckpointPolicy:
         if checkpoint.get("ruleset", RULESET) != RULESET:
             raise ValueError(f"checkpoint ruleset does not match {RULESET!r}: {path}")
 
-    def __call__(self, observation, ids, offsets, rng):
+    def _forward(self, observation, ids, offsets, *, distribution=False):
         import torch
 
         from .policy import pad_legal, tensor_observation
@@ -106,9 +106,34 @@ class CheckpointPolicy:
                     constant_values=-1,
                 )
         padded = pad_legal(ids, offsets)
+        legal = torch.as_tensor(padded, device=self.device)
+        inputs = tensor_observation(policy_observation, self.device)
+        if distribution and self.requires_piece_support:
+            logits, value = self.model(inputs, legal, return_outcome_logits=True)
+        else:
+            logits, value = self.model(inputs, legal)
+        return padded, legal, logits, value
+
+    def predict(self, observation, ids, offsets):
+        """Return NumPy arrays for padded legal IDs, raw logits, and value.
+
+        Accept a canonical single observation or a batch. Padded action slots
+        have ID NO_ACTION. Value is a signed scalar per graph-network row or
+        three raw Ataraxos logits per row in loss, draw, win order.
+        """
+        import torch
+
+        if observation["cells"].ndim == 2:
+            observation = {key: value[None] for key, value in observation.items()}
         with torch.inference_mode():
-            legal = torch.as_tensor(padded, device=self.device)
-            logits, _ = self.model(tensor_observation(policy_observation, self.device), legal)
+            padded, _, logits, value = self._forward(observation, ids, offsets, distribution=True)
+            return padded, logits.cpu().numpy(), value.cpu().numpy()
+
+    def __call__(self, observation, ids, offsets, rng):
+        import torch
+
+        with torch.inference_mode():
+            padded, legal, logits, _ = self._forward(observation, ids, offsets)
             if self.reversal_penalty:
                 reverse = torch.as_tensor(_quiet_reversal_mask(observation, padded), device=self.device)
                 penalty = min(self.reversal_penalty, torch.finfo(logits.dtype).max)

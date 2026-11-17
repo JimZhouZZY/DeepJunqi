@@ -1,17 +1,44 @@
 """Check that periodic cleanup preserves recoverable and referenced models."""
 
 from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from junqi.monitor import _SHANGHAI, _checkpoint, _prune_snapshots
+from junqi.monitor import _SHANGHAI, _checkpoint, _prune_snapshots, main
 
 
 class MonitorTests(unittest.TestCase):
+    def test_new_panel_writes_report_even_if_legacy_report_exists(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "checkpoint_1504.pt"
+            snapshot.touch()
+            legacy = root / "eval" / "checkpoint_1504.json"
+            legacy.parent.mkdir()
+            legacy.write_text("[]\n", encoding="utf-8")
+            panel = legacy.parent / "panel-1504"
+            arguments = ["monitor", "--run-dir", str(root), "--report-dir", str(panel),
+                         "--setup", "holdout.json", "--opponent", "reference-1504.pt", "--once"]
+
+            with (patch.object(sys, "argv", arguments),
+                  patch("junqi.monitor.load_setup_policy", return_value=object()),
+                  patch("junqi.monitor.make_policy", side_effect=lambda name, **_: SimpleNamespace(name=name)),
+                  patch("junqi.monitor.evaluate", return_value={"pairs": 64}) as evaluate):
+                main()
+
+            evaluate.assert_called_once()
+            self.assertEqual(evaluate.call_args.args[1].name, "reference-1504.pt")
+            self.assertEqual(legacy.read_text(encoding="utf-8"), "[]\n")
+            self.assertEqual(json.loads((panel / legacy.name).read_text(encoding="utf-8"))[0]["pairs"], 64)
+
     def test_cleanup_keeps_recent_daily_recovery_and_protected_files(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

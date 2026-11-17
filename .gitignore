@@ -4,3 +4,9 @@ __pycache__/
 *.py[cod]
 /.junqi-tools/
 /runs/
+.DS_Store
+.pytest_cache/
+*.pt
+*.pth
+*.safetensors
+*.jql

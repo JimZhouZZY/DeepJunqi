@@ -94,6 +94,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", required=True, type=Path,
                         help="directory with immutable checkpoint_NNNN.pt files")
+    parser.add_argument("--report-dir", type=Path,
+                        help="report directory for this evaluation panel (default: RUN_DIR/eval)")
     parser.add_argument("--setup", required=True, type=Path, help="fixed shared evaluation layout pool")
     parser.add_argument("--opponent", required=True, action="append", help="fixed checkpoint or named heuristic")
     parser.add_argument("--pairs", type=int, default=64)
@@ -127,8 +129,8 @@ def main():
     setup = load_setup_policy(args.setup, device=args.device)
     opponents = [make_policy(spec, device=args.device) for spec in dict.fromkeys(args.opponent)]
     protected = {Path(spec).resolve() for spec in args.opponent} if args.keep_recent else set()
-    output_dir = args.run_dir / "eval"
-    output_dir.mkdir(exist_ok=True)
+    output_dir = args.report_dir if args.report_dir is not None else args.run_dir / "eval"
+    output_dir.mkdir(parents=True, exist_ok=True)
     while True:
         started = monotonic()
         checkpoint = args.checkpoint or _checkpoint(args.run_dir)

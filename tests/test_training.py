@@ -69,7 +69,7 @@ class TrainingTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             whole, split = Path(tmp) / "whole", Path(tmp) / "split"
-            train(whole, 2)
+            train(whole, 2, "--profile-rollout-updates", "1", "--profile-rollout-skip", "1")
             train(split, 1)
             train(split, 1, "--resume", str(split / "latest.pt"))
             complete = torch.load(whole / "latest.pt", map_location="cpu", weights_only=True)
@@ -80,10 +80,31 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(resumed["plies"], complete["plies"])
             for key, weight in complete["model"].items():
                 torch.testing.assert_close(resumed["model"][key], weight, rtol=0, atol=0)
+            for unprofiled, profiled in zip(resumed["rank_rng"], complete["rank_rng"], strict=True):
+                self.assertEqual(unprofiled["numpy_rng"], profiled["numpy_rng"])
+                torch.testing.assert_close(unprofiled["torch_rng"], profiled["torch_rng"], rtol=0, atol=0)
             rows = [json.loads(line) for line in (split / "metrics.jsonl").read_text().splitlines()]
             self.assertTrue(all(row["games"] == 4 and row["used_samples"] % 2 == 0 for row in rows))
             self.assertAlmostEqual(rows[0]["damping"], 0.04)
             self.assertAlmostEqual(rows[1]["damping"], 0.02)
+            self.assertTrue(all("rollout_profile" not in row for row in rows))
+            first, second = [json.loads(line) for line in (whole / "metrics.jsonl").read_text().splitlines()]
+            self.assertNotIn("rollout_profile", first)
+            profile = second["rollout_profile"]
+            self.assertEqual(profile["clock"], "cpu_wall")
+            ranks = profile["ranks"]
+            self.assertEqual([entry["rank"] for entry in ranks], [0, 1])
+            self.assertEqual(sum(entry["plies"] for entry in ranks), second["plies"])
+            for entry in ranks:
+                stages = entry["stage_seconds"]
+                self.assertAlmostEqual(sum(stages.values()), entry["collect_seconds"])
+                self.assertGreater(stages["learner_forward"], 0)
+                self.assertGreater(stages["observe"], 0)
+                self.assertEqual(stages["h2d"], 0)
+                self.assertEqual(stages["d2h"], 0)
+                self.assertGreaterEqual(entry["post_collective_seconds"], 0)
+                self.assertEqual(sum(int(active) * ticks for active, ticks in entry["ticks_by_active_games"].items()),
+                                 entry["plies"])
 
     def test_resume_reproduces_uninterrupted_updates(self):
         from argparse import Namespace
