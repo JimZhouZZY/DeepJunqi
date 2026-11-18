@@ -588,29 +588,47 @@ void Game::propagate_support(Seat owner) {
       cells[count++] = cell;
     }
   }
+  const auto occupied = std::span<const Cell>(cells).first(count);
   for (Seat viewer = 0; viewer < kSeats; ++viewer) {
-    constrain_inventory(support_[viewer], std::span<const Cell>(cells).first(count),
-                        remaining_[viewer][owner]);
+    auto &support = support_[viewer];
+    // 活跃席仍有军旗；只有一个候选时可确定旗位，其他棋种只有库存上界。
+    Cell flag = kNoCell;
+    unsigned candidates = 0;
+    for (Cell cell : occupied) {
+      if (support[cell] & kind_bit(Kind::Flag)) {
+        flag = cell;
+        ++candidates;
+      }
+    }
+    if (state_.alive[owner] && candidates == 1) {
+      support[flag] = kind_bit(Kind::Flag);
+    }
+    constrain_inventory(support, occupied, remaining_[viewer][owner]);
   }
 }
 
 void Game::update_piece_support(const Event &event, bool engineer_move, Seat defender_owner) {
   const auto [src, dst] = event.move;
   const auto movement = engineer_move ? kind_bit(Kind::Engineer) : kMovableKinds;
+  // 阵亡司令必亮旗；未亮旗同样是公开证据，但不能用来排除存活司令。
+  const auto casualty_support = [&](Seat owner, bool removed) {
+    if (!removed) {
+      return kAllKinds;
+    }
+    return event.revealed_flags[owner] != kNoCell
+             ? kind_bit(Kind::Marshal)
+             : std::uint16_t(kAllKinds & ~kind_bit(Kind::Marshal));
+  };
   bool inventory_changed = event.outcome != Outcome::Quiet;
   for (Seat viewer = 0; viewer < kSeats; ++viewer) {
     auto &support = support_[viewer];
     auto attacker = static_cast<std::uint16_t>(support[src] & movement);
     auto defender = support[dst];
-    inventory_changed |= std::has_single_bit(attacker) && !std::has_single_bit(support[src]);
+    inventory_changed |= (std::has_single_bit(attacker) && !std::has_single_bit(support[src])) ||
+                         (support[src] & kind_bit(Kind::Flag));
     if (event.outcome != Outcome::Quiet) {
-      // 亮旗只指认对应席位的阵亡司令，不使用裁判隐藏棋种。
-      if (event.revealed_flags[event.actor] != kNoCell) {
-        attacker &= kind_bit(Kind::Marshal);
-      }
-      if (event.revealed_flags[defender_owner] != kNoCell) {
-        defender &= kind_bit(Kind::Marshal);
-      }
+      attacker &= casualty_support(event.actor, event.outcome != Outcome::AttackerWins);
+      defender &= casualty_support(defender_owner, event.outcome != Outcome::DefenderWins);
       const auto outcome = static_cast<unsigned>(event.outcome) - 1;
       const auto compatible_attacker =
         std::uint16_t(attacker & kAttackerSupport[outcome][defender]);
@@ -651,7 +669,7 @@ void Game::update_piece_support(const Event &event, bool engineer_move, Seat def
       }
     }
   }
-  // 普通静默移动仅搬运候选；出现新确定身份或战损时才重新传播库存。
+  // 出现确定身份、军旗候选减少或战损时传播；其余静默移动只搬运候选。
   if (inventory_changed) {
     propagate_support(event.actor);
     if (defender_owner != kNoSeat) {

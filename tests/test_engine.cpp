@@ -1080,6 +1080,87 @@ void identity_inventory() {
           "fixture must reconstruct public Marshal death");
 }
 
+void certain_identity_deductions() {
+  const auto bit = [](Kind kind) { return std::uint16_t(1U << static_cast<unsigned>(kind)); };
+  const auto &board = Board::get();
+
+  // 唯一军旗候选是本席推断，不能变成公开亮旗；逐席检查绝对和 canonical 编码。
+  for (Seat owner = 0; owner < kSeats; ++owner) {
+    auto state = fixture();
+    state.turn = owner;
+    auto game = Game::from_position(state);
+    const Cell flag = sector_cell(owner, 5, 1);
+    for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+      if (viewer != owner) {
+        require(!std::has_single_bit(game.piece_support(viewer)[flag]),
+                "two possible flags must remain ambiguous");
+      }
+    }
+    game.step(id(sector_cell(owner, 5, 4), sector_cell(owner, 4, 4)));
+    for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+      require(game.piece_support(viewer)[flag] == bit(Kind::Flag),
+              "the only remaining flag candidate must be certain");
+      const auto view = observe(game, viewer, 0, true);
+      const Cell canonical = board.rotate(flag, -int(viewer));
+      require(view.piece_support[canonical] == bit(Kind::Flag) &&
+                view.cells[canonical * kCellFeatures + 3] == -1,
+              "inferred flag must stay private in canonical observations");
+    }
+    require(game.state().revealed_flags[owner] == kNoCell &&
+              game.history().back().revealed_flags[owner] == kNoCell,
+            "identity deduction must not emit a flag reveal");
+  }
+
+  // 未知战损可能占用其他棋种的库存，不能把唯一军长候选直接确定为军长。
+  PieceSupport support{};
+  const std::array<Cell, 1> cells{30};
+  support[30] = bit(Kind::Army) | bit(Kind::Company);
+  constrain_inventory(support, cells);
+  require(support[30] == (bit(Kind::Army) | bit(Kind::Company)),
+          "an inventory upper bound must not become an exact live count");
+
+  // 司令双亡和普通等大双亡不证明炸弹；只亮一旗才证明另一枚阵亡棋子是炸弹。
+  for (bool enemy_attacks : {false, true}) {
+    for (Kind enemy : {Kind::Bomb, Kind::Marshal, Kind::Company}) {
+      auto state = fixture();
+      const Kind own = enemy == Kind::Company ? Kind::Company : Kind::Marshal;
+      state.turn = enemy_attacks ? 1 : 0;
+      state.board[124] = {state.turn, enemy_attacks ? enemy : own};
+      state.board[125] = {static_cast<Seat>(1 - state.turn), enemy_attacks ? own : enemy};
+      state.board[0] = {1, Kind::Bomb};
+      state.board[1] = {0, Kind::Mine};
+      state.board[54] = {1, Kind::Platoon};
+      auto game = Game::from_position(state);
+      game.step(id(124, 125));
+      const auto &event = game.history().back();
+      require(event.outcome == Outcome::BothRemoved &&
+                (event.revealed_flags[0] != kNoCell) == (own == Kind::Marshal) &&
+                (event.revealed_flags[1] != kNoCell) == (enemy == Kind::Marshal),
+              "fixture must distinguish one, two and zero flag reveals");
+      require(game.piece_support(0)[54] & bit(Kind::Bomb),
+              "one known bomb casualty must leave the other bomb possible");
+
+      // 第二枚炸弹撞本席地雷，可由本席确定；旁观席不能借用该地雷的私有等级。
+      if (enemy_attacks) {
+        game.step(id(89, 84));
+        game.step(id(119, 114));
+        game.step(id(29, 24));
+      }
+      auto branch = game;
+      game.step(id(0, 1));
+      branch.step(id(0, 1));
+      require(bool(game.piece_support(0)[54] & bit(Kind::Bomb)) == (enemy != Kind::Bomb),
+              "only two proven bomb casualties may exhaust the bomb inventory");
+      require(game.piece_support(2)[54] & bit(Kind::Bomb),
+              "a teammate's private mine identity must not leak to the observer");
+      for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+        require(observe(game, viewer, 0) == observe(branch, viewer, 0),
+                "branches must preserve deductions and known casualties");
+      }
+    }
+  }
+}
+
 void seeded_oracle_and_replay() {
   std::mt19937_64 rng(210927);
   std::size_t compared = 0;
@@ -1216,6 +1297,7 @@ int main() {
     deployment_and_ids();
     hidden_information();
     identity_inventory();
+    certain_identity_deductions();
     seeded_oracle_and_replay();
     batch_isolation();
     std::cout << "All native Junqi validation checks passed.\n";

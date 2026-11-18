@@ -12,6 +12,27 @@ def compare_observations(test, actual, expected):
 
 
 class JunqiTests(unittest.TestCase):
+  def test_inferred_flag_survives_replay_without_public_reveal(self):
+    # 固定对局中，东席在第 493 步可以确定尚未公开的北席军旗。
+    game = junqi.Game(seed=3)
+    rng = np.random.default_rng(29)
+    for _ in range(493):
+      game.step(int(rng.choice(game.legal_actions())))
+
+    replay = judge.replay(**judge.record(game))
+    for viewer in range(junqi.SEATS):
+      absolute = judge.observe_for(game, viewer, history_limit=0)
+      self.assertEqual(absolute["cells"][28, 1], 0)
+      if viewer == 1:
+        self.assertEqual(absolute["piece_support"][28], 1 << junqi.Kind.FLAG)
+      self.assertEqual(absolute["cells"][28, 3], -1)
+      canonical = judge.observe_for(game, viewer, history_limit=0, canonical=True)
+      rotated = junqi.board()["rotations"][-viewer, 28]
+      self.assertEqual(canonical["piece_support"][rotated], absolute["piece_support"][28])
+      compare_observations(self, absolute, judge.observe_for(replay, viewer, history_limit=0))
+    self.assertEqual(judge.snapshot(game)["revealed_flags"][0], -1)
+    self.assertEqual(game.status(), replay.status())
+
   def test_action_diagnostics_and_coordinate_conventions(self):
     for first in range(junqi.SEATS):
       game = junqi.Game(seed=71, first=first)
