@@ -1,22 +1,18 @@
 # DeepJunqi
 
-## 概览
+DeepJunqi 是面向四暗四国军棋的自博弈 AI。四席对家组队，各自只知道本席棋种，通过走子、交战和亮旗推断其他棋子的身份。规则对标 [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)：军旗被夺或无棋可走的席位退场，一队全部退场即负，连续 70 步无碰撞判和。
 
-DeepJunqi 是面向四暗四国军棋的自博弈 AI，用 C++20 实现四暗裁判和批量环境，通过 Python 训练布阵与行棋策略，并提供模型评估、网页对弈和确定性复盘。四个席位各自读取本席观测，对家组队，共享终局回报。
+训练参考 [Ataraxos](https://www.nature.com/articles/s41586-026-11036-y) 的布阵与行棋建模思路，将两类策略分开学习，并以队伍的终局胜负作为训练反馈。项目提供启发式教师模仿学习、PPO 自博弈训练和换边评估。
 
-行棋与布阵 Transformer 参考 [Ataraxos](https://www.nature.com/articles/s41586-026-11036-y)。项目同时保留轻量图网络、表格布阵策略、人类阵型池，以及六种启发式对手。`strong` 使用公开局面的战果分支与回吃风险评估，可直接对弈、评测或充当训练教师。训练支持 PPO、模仿学习、分布式采样和断点恢复。
+项目以 C++ 实现裁判和批量环境，以 Python 组织网络、策略与训练，并提供网页对弈和棋谱复盘。源码、工具、测试和文档按职责组织，便于独立开发与验证。
 
 ## 项目架构
-
-`src/native/` 负责规则与环境，`src/junqi/` 用 9 个文件组织网络、策略、训练和评估。网页、回放、阵型导入、CUDA 原型与运维工具放在 `utils/`，测试放在 `tests/`。
-
-下图列出各文件的职责及主要调用方向。核心不依赖工具模块，网络定义集中在一个文件中。
 
 ```mermaid
 flowchart TB
   subgraph native["src/native：原生环境"]
     board["board.hpp / board.cpp<br/>格点、道路、铁路射线与旋转"]
-    engine["engine.hpp / engine.cpp<br/>布阵、走子、战斗、身份约束和终局"]
+    engine["engine.hpp / engine.cpp<br/>布阵、走子、战斗与身份约束<br/>终局、席位淘汰原因与非法动作诊断"]
     observation["observation.hpp / observation.cpp<br/>本席可见信息、身份概率与静默历史位置<br/>canonical 编码与公共局面资料"]
     batch["batch.hpp / batch.cpp<br/>批量推进、重置与独立分支"]
     bindings["bindings/python.cpp<br/>pybind11 与 NumPy 数据转换"]
@@ -54,7 +50,7 @@ flowchart TB
   subgraph tools["utils：展示、数据与项目工具"]
     web["web.py<br/>HTTP、对局会话、候选分析和战术例题"]
     replay["replay.py<br/>棋谱校验、逐帧重建与独立 HTML 导出"]
-    assets["assets/replay_viewer.html<br/>离线回放模板<br/>assets/web_ui/index.html / style.css / app.js<br/>在线页面、样式和棋盘交互"]
+    assets["assets/replay_viewer.html / assets/replays/<br/>离线回放模板与示范棋谱<br/>assets/web_ui/index.html / style.css / app.js<br/>在线页面、样式和棋盘交互"]
     layouts["import_layouts.py<br/>JQL 解码、类别筛选、去重与镜像分组切分"]
     cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     monitor["monitor.py<br/>定期评测、报告与快照保留"]
@@ -78,34 +74,56 @@ flowchart TB
   validation -.-> native & python & tools
 ```
 
-## 快速开始
+## 运行
 
-使用 Python 3.10 或以上及支持 C++20 的编译器，在项目根目录安装：
+以下命令均在项目根目录执行。
+
+### 安装
+
+使用 Python 3.10 或以上版本及支持 C++20 的编译器，安装项目和训练依赖：
 
 ```sh
 python -m pip install -e ".[train]"
 ```
 
-**1. 打开对弈与分析页面。**
+### 网页对弈
+
+启动工作台：
 
 ```sh
 python -m utils.web
 ```
 
-浏览器打开 [本机工作台](http://127.0.0.1:8765)，可直接选择“强启发式”或随机策略。载入权重时添加 `--model 当前模型=runs/demo/train/latest.pt`，可重复传入多个模型。页面支持人机对弈、模型互弈、四席视角、候选走法和局面复盘。
+浏览器打开 [本机工作台](http://127.0.0.1:8765)。可直接使用内置的“强启发式”或随机策略，选择人机对弈或模型互弈，切换席位视角并查看候选走法。
 
-**2. 生成并回放一盘棋。**
+完成下方训练示例后，可以载入生成的行棋权重：
+
+```sh
+python -m utils.web --model "当前模型=runs/demo/train/latest.pt"
+```
+
+多个模型可重复添加 `--model 名称=路径`；`--layouts` 可指定布阵权重或人类阵型池。页面操作和局面例题见 [工作台与复盘](docs/workbench.md)。
+
+### 生成棋谱与复盘
+
+让北南队的强启发式与东西队的随机策略对局，并导出 HTML：
 
 ```sh
 python -m junqi.arena play --north-south strong --east-west random --output runs/demo/game.json
 python -m utils.replay runs/demo/game.json -o runs/demo/game.html
 ```
 
-用浏览器打开生成的 HTML，可逐步查看棋盘、交战和亮旗过程。仓库中的 [示例棋谱](examples/replays/ai-vs-random.json) 也可直接导出。
+JSON 保存开局阵型和完整走子记录；用浏览器打开 HTML，即可逐步查看走子、交战、亮旗和各席视角。
+
+也可以直接导出仓库自带的 [示范棋谱](utils/assets/replays/ai-vs-random.json)：
+
+```sh
+python -m utils.replay utils/assets/replays/ai-vs-random.json -o runs/demo/example.html
+```
 
 ### 开发验证
 
-开发时安装检查工具，运行测试和格式检查：
+安装开发依赖，运行功能测试和格式检查：
 
 ```sh
 python -m pip install -e ".[dev]"
@@ -114,7 +132,7 @@ python -m ruff check src utils tests
 python -m ruff format --check src utils tests
 ```
 
-原生引擎可独立构建和验证：
+原生引擎也可独立构建和测试：
 
 ```sh
 cmake -S . -B build-native
@@ -122,45 +140,51 @@ cmake --build build-native --config Release
 ctest --test-dir build-native -C Release --output-on-failure
 ```
 
-## 训练与评估
+## 训练
 
-先用轻量网络完成一轮采样和 PPO 更新，再与随机策略进行换边评估：
+### 行棋训练
+
+先用 CPU 上的小规模图网络完成一次自博弈采样与 PPO 更新：
 
 ```sh
 python -m junqi.move_train --output-dir runs/demo/train --device cpu --envs 4 --updates 1 --greedy-fraction 0 --seed 7
-python -m junqi.arena --candidate runs/demo/train/latest.pt --opponent random --device cpu --pairs 4 --seed 42
 ```
 
-`latest.pt` 包含模型、优化器和随机状态。继续训练时读取该断点：
+`--envs` 指定并行对局数，`--updates` 指定本次新增的训练更新次数。输出目录中的 `metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态；继续训练时读取该断点：
 
 ```sh
 python -m junqi.move_train --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
 ```
 
-使用 Ataraxos 行棋网络时选择 `--architecture ataraxos`，训练设备由 `--device` 指定：
+使用 Ataraxos 行棋网络时选择 `--architecture ataraxos`，通过 `--device` 指定训练设备：
 
 ```sh
 python -m junqi.move_train --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
 ```
 
-布阵训练使用冻结的行棋策略。默认训练 Transformer，`--architecture tabular` 选择表格策略；行棋训练通过 `--setup-policy` 读取布阵权重或阵型池：
+### 布阵训练
+
+固定行棋策略，通过对局结果更新布阵策略。默认使用 Transformer，`--architecture tabular` 可切换为表格策略：
 
 ```sh
 python -m junqi.setup_train --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
 
-评估以一对换边对局为单位，记录胜、和、负及配对置信区间。`--diagnostics` 同时输出静默和棋与无交战折返统计。
+行棋训练通过 `--setup-policy` 读取布阵权重或阵型池；网页通过 `--layouts` 使用同一份文件。
 
-启发式对手可直接用名称评测，也可用作模仿教师与 PPO 对手：
+### 换边评估
+
+将训练权重与随机策略进行配对换边评估：
 
 ```sh
-python -m junqi.arena --candidate strong --opponent railguard --pairs 8 --seed 42
-python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --imitation-updates 1 --opponent strong --envs 4 --updates 2 --device cpu
+python -m junqi.arena --candidate runs/demo/train/latest.pt --opponent random --device cpu --pairs 4 --seed 42 --diagnostics
 ```
 
-## 启发式算法设计
+`--pairs 4` 表示四对、共八盘对局。结果包含胜、和、负及配对置信区间；`--diagnostics` 补充静默和棋与折返统计。`--candidate` 和 `--opponent` 均可填写权重路径或内置策略名称。
 
-所有启发式策略统一在 `src/junqi/heuristics.py` 中评分和选招，仅接收当前行棋席位的观测与合法动作。并列最佳动作由调用方随机数决定，空行返回 `NO_ACTION`。
+## PS：启发式策略
+
+六种策略均根据当前行棋席位的可见信息选择合法动作，可用于直接对弈、评估或作为训练教师。
 
 | 策略 | 设计 |
 | --- | --- |
@@ -169,11 +193,14 @@ python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --i
 | `tactical` | 在交换收益上加入行营保护、邻近敌子威胁和对家支援。 |
 | `strategic` | 向仍有效的敌方大本营推进，结合交换收益、落点压力、对家支援与折返惩罚。 |
 | `railguard` | 在 `strategic` 上检查铁路射线上的首个阻挡子，估计腾空出发点后暴露的回击风险。 |
-| `strong` | 按进攻方存活、防守方存活、同归于尽和吃旗分支评分；结合条件身份后验、回吃、两步逼旗应对、五步目标路径和重复局面惩罚。 |
+| `strong` | 按战果分支评估交换，结合回吃、保旗、目标路径与重复局面惩罚。 |
 
-局面信息与决策分开组织。原生 `observation` 层通过 `position_info` 整理可见棋子、身份候选概率和连续静默历史位置；概率使用每席库存上界和军旗数量约束。`position_moves` 与 `combat_outcomes` 提供原生移动和战斗规则查询。Python 策略消费这些资料，在局面副本上计算评分；棋子价值、风险系数、目标选择和重复惩罚均由策略定义。 六种策略共用拓扑缓存、交换收益计算和折返惩罚；各自的价值权重与风险模型保留在策略内部。训练、评估和网页通过 `agent.py` 的统一接口调用策略。
+例如，评估强启发式与铁路防守策略，或先模仿强启发式再进入 PPO 训练：
 
-`strong` 会先对同一个回吃或保旗动作的候选身份求期望，再选择应对动作。对家的私有等级保留为未知分布；同队只剩一席时提高保旗优先级。炸弹炸旗也淘汰该席，只有夺取敌队最后一面旗才直接视为必胜动作。策略保留 32 步公开历史，持续身份候选集独立于该窗口，教师与学习网络可以使用不同长度的历史。
+```sh
+python -m junqi.arena --candidate strong --opponent railguard --pairs 8 --seed 42
+python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --imitation-updates 1 --opponent strong --envs 4 --updates 2 --device cpu
+```
 
 ## 相关文档
 
@@ -181,7 +208,7 @@ python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --i
 | --- | --- |
 | [代码哲学与开发约定](docs/PHILOSOPHY.md) | 目录组织、职责分离、去冗、兼容性与 Agent 开发原则 |
 | [规则](docs/rules.md) | `four-dark-v1` 棋盘、布阵、战斗、可见信息与终局约定 |
-| [Python 接口](docs/python-api.md) | 观测形状、动作编码、批量操作和裁判接口 |
+| [Python 接口](docs/python-api.md) | 观测、动作、批量操作、终局原因与非法动作诊断 |
 | [工作台与复盘](docs/workbench.md) | 模型加载、候选走法、视角、例题和静默和棋观测 |
 | [基础设施记录](docs/milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |
 | [Titan 基础训练](docs/titan-training.md) | 环境、短跑和断点恢复 |
