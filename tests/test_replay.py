@@ -37,6 +37,8 @@ class ReplayTests(unittest.TestCase):
       np.testing.assert_array_equal(contents, state["board"])
       self.assertEqual(frame["turn"], state["turn"])
       self.assertEqual(frame["flags"], state["revealed_flags"])
+      self.assertEqual(frame["terminal_reason"], state["terminal_reason"])
+      self.assertEqual(frame["elimination_reasons"], state["elimination_reasons"])
       for seat, obs in enumerate(all_views):
         for cell, piece in enumerate(frame["pieces"]):
           self.assertEqual(obs["cells"][cell, 1], -1 if piece is None else piece[0])
@@ -77,9 +79,10 @@ class ReplayTests(unittest.TestCase):
     self.assertEqual(json.loads(payload.split("</script>", 1)[0])["title"], hostile)
 
   def test_example_record_finishes(self):
-    record_file = Path(__file__).resolve().parents[1] / "examples/replays/ai-vs-random.json"
+    record_file = Path(__file__).resolve().parents[1] / "utils/assets/replays/ai-vs-random.json"
     data = build_replay(json.loads(record_file.read_text(encoding="utf-8")))
     self.assertTrue(data["frames"][-1]["done"])
+    self.assertEqual(data["frames"][-1]["terminal_reason"], "TEAM_ELIMINATED")
     winner = data["frames"][-1]["winner"]
     self.assertGreaterEqual(winner, 0)
     self.assertIn("AI", data["teams"][winner])
@@ -99,6 +102,7 @@ class ReplayTests(unittest.TestCase):
       self.assertEqual(previous["pieces"][event["dst"]][:2], [defender, Kind.FLAG])
       self.assertEqual(event["outcome"], Outcome.ATTACKER_WINS)
       self.assertEqual(event["eliminated"], [defender])
+      self.assertEqual(frame["elimination_reasons"][defender], "FLAG_CAPTURED")
 
 
 if __name__ == "__main__":

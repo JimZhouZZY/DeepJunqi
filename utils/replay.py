@@ -65,6 +65,8 @@ def _frame(game):
     "turn": game.turn,
     "done": game.done,
     "winner": game.winner,
+    "terminal_reason": state["terminal_reason"],
+    "elimination_reasons": state["elimination_reasons"],
     "event": event,
   }
 

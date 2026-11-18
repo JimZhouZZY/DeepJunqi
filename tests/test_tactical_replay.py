@@ -6,10 +6,63 @@ from pathlib import Path
 
 import numpy as np
 
-from junqi import Batch, Kind, Outcome, action_id, board, decode_action, judge
+from junqi import Batch, Kind, Outcome, action_id, board, decode_action, judge, position_info
 
 
 class TacticalReplayTests(unittest.TestCase):
+  def test_marshal_death_propagates_across_pieces_and_branches(self):
+    fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
+    record = json.loads(fixture.read_text(encoding="utf-8"))
+    actions = record["actions"]
+    game = judge.replay(**{**record, "actions": actions[:209]})
+    before = judge.observe_for(game, 0, history_limit=0)
+    marshal = 1 << Kind.MARSHAL
+    east = before["cells"][:, 1] == 1
+    self.assertGreater(np.count_nonzero(before["piece_support"][east] & marshal), 0)
+
+    game.step(actions[209])
+    event = judge.observe_for(game, 0, history_limit=1)["history"][-1]
+    self.assertGreaterEqual(event[5], 0)
+    for viewer in range(4):
+      view = judge.observe_for(game, viewer, history_limit=0)
+      east = view["cells"][:, 1] == 1
+      self.assertFalse(np.any(view["piece_support"][east] & marshal))
+      np.testing.assert_array_equal(
+        view["piece_support"],
+        judge.observe_for(game, viewer, history_limit=32)["piece_support"],
+      )
+    view = judge.observe_for(game, 0, history_limit=0)
+    info = position_info(view["cells"], view["piece_support"])
+    self.assertEqual(float(info["probabilities"][east, Kind.MARSHAL].sum()), 0.0)
+
+    batch = Batch(1)
+    judge.reset_layouts(batch, [record["layouts"]])
+    for action in actions[:210]:
+      batch.step([action])
+    branches = judge.fork(batch, [0, 0])
+    expected = game.observe(history_limit=0, canonical=True)["piece_support"]
+    for actual in branches.observe(history_limit=0, canonical=True)["piece_support"]:
+      np.testing.assert_array_equal(actual, expected)
+
+    # 继续重放可验证库存状态随分支复制；重置后则从新布局重新累计。
+    for action in actions[210:230]:
+      game.step(action)
+      branches.step([action, action])
+    for actual in branches.observe(history_limit=0, canonical=True)["piece_support"]:
+      np.testing.assert_array_equal(
+        actual, game.observe(history_limit=0, canonical=True)["piece_support"]
+      )
+    judge.reset_layouts(batch, [record["layouts"]])
+    branches = judge.fork(batch, [0, 0])
+    fresh = judge.replay(**{**record, "actions": []})
+    for action in actions[:210]:
+      branches.step([action, action])
+      fresh.step(action)
+    for actual in branches.observe(history_limit=0, canonical=True)["piece_support"]:
+      np.testing.assert_array_equal(
+        actual, fresh.observe(history_limit=0, canonical=True)["piece_support"]
+      )
+
   def test_prior_battle_constrains_the_unchanged_target(self):
     fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
     record = json.loads(fixture.read_text(encoding="utf-8"))

@@ -7,6 +7,7 @@
 #include <compare>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace junqi {
@@ -38,6 +39,12 @@ inline constexpr std::array<std::uint8_t, kKindCount> kInventory{3, 3, 3, 2, 2, 
 using Layout = std::array<Kind, kLayoutSize>;
 using Layouts = std::array<Layout, kSeats>;
 using PieceSupport = std::array<std::uint16_t, kCells>;
+using SeatInventory = std::array<std::array<std::uint8_t, kKindCount>, kSeats>;
+inline constexpr SeatInventory kFullInventory{kInventory, kInventory, kInventory, kInventory};
+
+// 同席确定身份占满库存后，迭代收紧其余棋子的候选；不求解联合身份分配。
+void constrain_inventory(PieceSupport &support, std::span<const Cell> cells,
+                         const std::array<std::uint8_t, kKindCount> &remaining = kInventory);
 using ActionId = std::int32_t;
 inline constexpr ActionId kNoAction = -1;
 
@@ -64,6 +71,27 @@ struct Piece {
 std::bitset<kCells> movement_destinations(std::span<const Piece, kCells> position, Cell source,
                                           Piece mover, bool use_engineer = true);
 
+enum class TerminalReason : std::uint8_t { None, TeamEliminated, NoCollisionLimit };
+enum class EliminationReason : std::uint8_t { None, FlagCaptured, NoLegalMove, Unknown };
+enum class ActionError : std::uint8_t {
+  None,
+  GameFinished,
+  OutOfRange,
+  SameSquare,
+  EmptySource,
+  NotYourTurn,
+  ImmobilePiece,
+  HeadquartersExit,
+  AlliedDestination,
+  CampProtected,
+  Unreachable
+};
+
+// 稳定错误码供 C++ 异常、Python 查询和日志共用；不改变训练观测编码。
+std::string_view reason_code(TerminalReason reason);
+std::string_view reason_code(EliminationReason reason);
+std::string_view reason_code(ActionError reason);
+
 struct State {
   std::array<Piece, kCells> board{};
   std::array<bool, kSeats> alive{true, true, true, true};
@@ -73,6 +101,8 @@ struct State {
   unsigned ply{};
   bool done{};
   int winner{-1};
+  TerminalReason terminal_reason{};
+  std::array<EliminationReason, kSeats> elimination_reasons{};
   std::bitset<kCells> moved{};
   std::bitset<kCells> known_engineer{};
   bool operator==(const State &) const = default;
@@ -125,6 +155,7 @@ public:
   [[nodiscard]] std::vector<ActionId> legal_actions() const;
   void legal_actions(std::vector<ActionId> &output) const;
   [[nodiscard]] bool is_legal(ActionId action) const;
+  [[nodiscard]] ActionError check_action(ActionId action) const;
   void step(ActionId action);
 
 private:
@@ -133,14 +164,22 @@ private:
 
   std::bitset<kCells> destinations(Cell source, bool use_engineer) const;
   bool has_move(Seat seat) const;
-  void update_piece_support(const Event &event, bool engineer_move);
+  void update_piece_support(const Event &event, bool engineer_move, Seat defender);
+  void propagate_support(Seat owner);
   void apply(Move move);
-  void eliminate(Seat seat, Event &event);
+  void eliminate(Seat seat, EliminationReason reason, Event &event);
   void advance(Seat candidate, Event &event);
+  void finish(TerminalReason reason, int winner = -1);
   bool finish_if_eliminated();
 
   State state_;
   std::array<PieceSupport, kSeats> support_{};
+  // 每个观察席只扣除自己已确定身份的阵亡棋子，未知阵亡不计入。
+  std::array<SeatInventory, kSeats> remaining_ = [] {
+    std::array<SeatInventory, kSeats> result;
+    result.fill(kFullInventory);
+    return result;
+  }();
   Layouts layouts_{};
   Seat first_{};
   std::vector<Event> history_;
