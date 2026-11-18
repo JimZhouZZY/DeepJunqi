@@ -58,6 +58,58 @@ int visible_cell(Cell cell) {
   return cell == kNoCell ? -1 : static_cast<int>(cell);
 }
 
+// 查询和 step 共用输入解码；连续且对齐的 int32 数组直接借用，不复制整批动作。
+template <typename Function> auto with_actions(py::iterable input, Function &&function) {
+  using ActionArray = py::array_t<ActionId, py::array::c_style>;
+  if (py::isinstance<py::array>(input) && input.cast<py::array>().ndim() != 1) {
+    throw std::invalid_argument("actions must be one-dimensional");
+  }
+  if (ActionArray::check_(input)) {
+    const auto values = py::reinterpret_borrow<ActionArray>(input);
+    if (reinterpret_cast<std::uintptr_t>(values.data()) % alignof(ActionId) == 0) {
+      return function(std::span<const ActionId>(values.data(), values.size()));
+    }
+  }
+  const auto values = integer_vector<ActionId>(input);
+  return function(std::span<const ActionId>(values));
+}
+
+// 保留越界或同格动作交由引擎分类，避免 canonical 旋转抢先抛出通用错误。
+ActionId rotate_input(ActionId action, int rotation) {
+  if (action < 0 || action >= kCells * kCells) {
+    return action;
+  }
+  const auto &board = Board::get();
+  return board.rotate(static_cast<Cell>(action / kCells), rotation) * kCells +
+         board.rotate(static_cast<Cell>(action % kCells), rotation);
+}
+
+py::dict action_check(ActionId action, ActionError error) {
+  const bool in_range = action >= 0 && action < kCells * kCells;
+  py::dict result;
+  result["legal"] = error == ActionError::None;
+  result["code"] = reason_code(error);
+  result["action"] = action;
+  result["src"] = in_range ? action / kCells : -1;
+  result["dst"] = in_range ? action % kCells : -1;
+  return result;
+}
+
+// 状态原因使用绝对席位顺序，和固定形状的网络观测分开提供。
+py::dict game_status(const Game &game) {
+  const auto &state = game.state();
+  py::dict result;
+  result["done"] = state.done;
+  result["winner"] = state.winner;
+  result["terminal_reason"] = reason_code(state.terminal_reason);
+  py::list reasons;
+  for (const auto reason : state.elimination_reasons) {
+    reasons.append(py::str(reason_code(reason)));
+  }
+  result["elimination_reasons"] = std::move(reasons);
+  return result;
+}
+
 void check_history_limit(std::size_t limit) {
   if (limit > kMaxHistory) {
     throw std::invalid_argument("history_limit exceeds MAX_HISTORY");
@@ -176,9 +228,7 @@ void step_batch(Batch &batch, std::span<const ActionId> actions, bool canonical)
   std::vector<ActionId> absolute;
   absolute.reserve(actions.size());
   for (std::size_t index = 0; index < actions.size(); ++index) {
-    const auto action = actions[index];
-    absolute.push_back(
-      action == kNoAction ? kNoAction : transform_action(action, observer(batch.games()[index])));
+    absolute.push_back(rotate_input(actions[index], observer(batch.games()[index])));
   }
   batch.step(absolute);
 }
@@ -280,7 +330,7 @@ py::dict snapshot(const Game &game) {
     contents(cell, 0) = visible_seat(piece.seat);
     contents(cell, 1) = piece.kind == Kind::Unknown ? -1 : static_cast<int>(piece.kind);
   }
-  py::dict result;
+  auto result = game_status(game);
   result["board"] = std::move(board);
   result["alive"] = state.alive;
   std::array<int, kSeats> flags;
@@ -293,8 +343,6 @@ py::dict snapshot(const Game &game) {
   result["first"] = game.first();
   result["ply"] = state.ply;
   result["quiet_plies"] = state.quiet_plies;
-  result["done"] = state.done;
-  result["winner"] = state.winner;
   return result;
 }
 
@@ -483,6 +531,15 @@ PYBIND11_MODULE(_junqi, module) {
     .def_property_readonly("done", &Game::done)
     .def_property_readonly("winner", &Game::winner)
     .def_property_readonly("ply", &Game::ply)
+    .def("status", &game_status)
+    .def(
+      "check_action",
+      [](const Game &game, py::handle input, bool canonical) {
+        const auto action = exact_integer<ActionId>(input);
+        const auto absolute = canonical ? rotate_input(action, observer(game)) : action;
+        return action_check(action, game.check_action(absolute));
+      },
+      py::arg("action"), py::arg("canonical") = false)
     .def(
       "observe",
       [](const Game &game, std::size_t limit, bool canonical) {
@@ -499,11 +556,8 @@ PYBIND11_MODULE(_junqi, module) {
     .def(
       "step",
       [](Game &game, py::handle input, bool canonical) {
-        auto action = exact_integer<ActionId>(input);
-        if (canonical && action != kNoAction) {
-          action = transform_action(action, observer(game));
-        }
-        game.step(action);
+        const auto action = exact_integer<ActionId>(input);
+        game.step(canonical ? rotate_input(action, observer(game)) : action);
       },
       py::arg("action"), py::arg("canonical") = false);
 
@@ -513,6 +567,34 @@ PYBIND11_MODULE(_junqi, module) {
     .def("reset", py::overload_cast<std::uint64_t>(&Batch::reset), py::arg("seed"))
     .def("reset_at", &Batch::reset_at, py::arg("index"), py::arg("seed"), py::arg("first") = 0)
     .def("observe", &observe_batch, py::arg("history_limit") = 40, py::arg("canonical") = false)
+    .def("status",
+         [](const Batch &batch) {
+           py::list result;
+           for (const auto &game : batch.games()) {
+             result.append(game_status(game));
+           }
+           return result;
+         })
+    .def(
+      "check_actions",
+      [](const Batch &batch, py::iterable input, bool canonical) {
+        return with_actions(input, [&](std::span<const ActionId> actions) {
+          if (actions.size() != batch.games().size()) {
+            throw std::invalid_argument("expected one action per environment");
+          }
+          py::list result;
+          for (std::size_t index = 0; index < actions.size(); ++index) {
+            const auto action = actions[index];
+            const auto absolute =
+              canonical ? rotate_input(action, observer(batch.games()[index])) : action;
+            auto check = action_check(action, batch.check_action(index, absolute));
+            check["environment"] = index;
+            result.append(std::move(check));
+          }
+          return result;
+        });
+      },
+      py::arg("actions"), py::arg("canonical") = false)
     .def(
       "legal_actions",
       [](const Batch &batch, bool canonical) {
@@ -525,18 +607,8 @@ PYBIND11_MODULE(_junqi, module) {
     .def(
       "step",
       [](Batch &batch, py::iterable actions, bool canonical) {
-        using ActionArray = py::array_t<ActionId, py::array::c_style>;
-        if (py::isinstance<py::array>(actions) && actions.cast<py::array>().ndim() != 1) {
-          throw std::invalid_argument("actions must be one-dimensional");
-        }
-        if (ActionArray::check_(actions)) {
-          const auto values = py::reinterpret_borrow<ActionArray>(actions);
-          if (reinterpret_cast<std::uintptr_t>(values.data()) % alignof(ActionId) == 0) {
-            step_batch(batch, {values.data(), static_cast<std::size_t>(values.size())}, canonical);
-            return;
-          }
-        }
-        step_batch(batch, integer_vector<ActionId>(actions), canonical);
+        with_actions(
+          actions, [&](std::span<const ActionId> values) { step_batch(batch, values, canonical); });
       },
       py::arg("actions"), py::arg("canonical") = false);
 

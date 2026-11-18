@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
@@ -42,6 +43,82 @@ ActionId id(Cell src, Cell dst) {
 
 void board_topology() {
   const auto &board = Board::get();
+  std::array<std::bitset<kCells>, kCells> road{}, rail{};
+  const auto edge = [](auto &graph, Cell a, Cell b) {
+    graph[a].set(b);
+    graph[b].set(a);
+  };
+  const auto camp = [](int local) {
+    return local == 6 || local == 8 || local == 12 || local == 16 || local == 18;
+  };
+  // 从排、列和中央九宫格独立列出邻接关系，不读取生产实现的线路与射线。
+  constexpr std::array entrances{
+    std::array<Cell, 3>{120, 121, 122}, std::array<Cell, 3>{122, 125, 128},
+    std::array<Cell, 3>{128, 127, 126}, std::array<Cell, 3>{126, 123, 120}};
+  for (int seat = 0; seat < kSeats; ++seat) {
+    for (int row = 0; row < 6; ++row) {
+      for (int col = 0; col < 5; ++col) {
+        const auto cell = sector_cell(seat, row, col);
+        if (row < 5) {
+          edge(road, cell, sector_cell(seat, row + 1, col));
+        }
+        if (col < 4) {
+          edge(road, cell, sector_cell(seat, row, col + 1));
+        }
+        for (int next : {col - 1, col + 1}) {
+          if (row < 5 && next >= 0 && next < 5 &&
+              (camp(row * 5 + col) || camp((row + 1) * 5 + next))) {
+            edge(road, cell, sector_cell(seat, row + 1, next));
+          }
+        }
+        if (col < 4 && (row == 0 || row == 4)) {
+          edge(rail, cell, sector_cell(seat, row, col + 1));
+        }
+        if (row < 4 && (col == 0 || col == 4)) {
+          edge(rail, cell, sector_cell(seat, row + 1, col));
+        }
+      }
+    }
+    edge(rail, sector_cell(seat, 0, 4), sector_cell((seat + 1) % 4, 0, 0));
+    for (int col = 0; col < 3; ++col) {
+      edge(rail, sector_cell(seat, 0, 2 * col), entrances[seat][col]);
+    }
+  }
+  for (int row = 0; row < 3; ++row) {
+    for (int col = 0; col < 3; ++col) {
+      if (row < 2) {
+        edge(rail, center_cell(row, col), center_cell(row + 1, col));
+      }
+      if (col < 2) {
+        edge(rail, center_cell(row, col), center_cell(row, col + 1));
+      }
+    }
+  }
+  for (Cell src = 0; src < kCells; ++src) {
+    const int local = src % 30;
+    const auto expected_terrain = src >= 120                   ? Terrain::Center
+                                  : camp(local)                ? Terrain::Camp
+                                  : local == 26 || local == 28 ? Terrain::Headquarters
+                                                               : Terrain::Station;
+    require(board.terrain[src] == expected_terrain, "wrong terrain at cell " + std::to_string(src));
+    Coordinates expected_coordinates;
+    if (src < 120) {
+      const int row = local / 5, col = local % 5;
+      const std::array<Coordinates, 4> coordinates{
+        Coordinates{6 + col, 5 - row}, Coordinates{11 + row, 6 + col},
+        Coordinates{10 - col, 11 + row}, Coordinates{5 - row, 10 - col}};
+      expected_coordinates = coordinates[src / 30];
+    } else {
+      expected_coordinates = {6 + 2 * ((src - 120) % 3), 6 + 2 * ((src - 120) / 3)};
+    }
+    require(board.coordinates[src] == expected_coordinates,
+            "reference movement geometry requires correct absolute coordinates");
+    for (Cell dst = 0; dst < kCells; ++dst) {
+      require(contains(board.rail[src], dst) == rail[src][dst] &&
+                contains(board.road[src], dst) == (road[src][dst] && !rail[src][dst]),
+              "topology differs from independent grid construction");
+    }
+  }
   require(kCells == 129, "board must contain 120 home-sector cells and 9 central cells");
   std::size_t road_entries = 0;
   std::size_t rail_entries = 0;
@@ -182,6 +259,193 @@ std::vector<ActionId> reference_actions(const State &state) {
   return result;
 }
 
+// 独立按棋种含义判断战果，不使用引擎的战果表或枚举大小比较。
+Outcome reference_combat(Kind attacker, Kind defender) {
+  if (attacker == Kind::Bomb || defender == Kind::Bomb) {
+    return Outcome::BothRemoved;
+  }
+  if (defender == Kind::Flag) {
+    return Outcome::AttackerWins;
+  }
+  if (defender == Kind::Mine) {
+    return attacker == Kind::Engineer ? Outcome::AttackerWins : Outcome::DefenderWins;
+  }
+  constexpr std::array ranks{Kind::Engineer,  Kind::Platoon,  Kind::Company,
+                             Kind::Battalion, Kind::Regiment, Kind::Brigade,
+                             Kind::Division,  Kind::Army,     Kind::Marshal};
+  const auto attack_rank = std::ranges::find(ranks, attacker);
+  const auto defense_rank = std::ranges::find(ranks, defender);
+  return attack_rank == defense_rank
+           ? Outcome::BothRemoved
+           : (attack_rank > defense_rank ? Outcome::AttackerWins : Outcome::DefenderWins);
+}
+
+// 参考裁判只操作公开 State，独立完成走子、亮旗、清场、计数和轮转。
+Event reference_step(State &state, ActionId action) {
+  const auto [src, dst] = decode_action(action);
+  const auto attacker = state.board[src];
+  const auto defender = state.board[dst];
+  Event event;
+  event.actor = state.turn;
+  event.move = {src, dst};
+  event.outcome =
+    defender.seat == kNoSeat ? Outcome::Quiet : reference_combat(attacker.kind, defender.kind);
+  bool engineer = state.known_engineer[src];
+  if (attacker.kind == Kind::Engineer) {
+    auto ordinary = state;
+    ordinary.board[src].kind = Kind::Company;
+    engineer |= !std::ranges::binary_search(reference_actions(ordinary), action);
+  }
+
+  const auto clear = [&](Cell cell) {
+    state.board[cell] = {};
+    state.moved[cell] = false;
+    state.known_engineer[cell] = false;
+  };
+  clear(src);
+  if (event.outcome == Outcome::Quiet || event.outcome == Outcome::AttackerWins) {
+    state.board[dst] = attacker;
+    state.moved[dst] = true;
+    state.known_engineer[dst] = engineer;
+  } else if (event.outcome == Outcome::BothRemoved) {
+    clear(dst);
+  }
+
+  for (const auto piece : {attacker, defender}) {
+    const bool removed =
+      piece.seat == attacker.seat
+        ? event.outcome == Outcome::DefenderWins || event.outcome == Outcome::BothRemoved
+        : event.outcome == Outcome::AttackerWins || event.outcome == Outcome::BothRemoved;
+    if (piece.kind == Kind::Marshal && removed) {
+      for (Cell cell = 0; cell < kCells; ++cell) {
+        if (state.board[cell] == Piece{piece.seat, Kind::Flag}) {
+          state.revealed_flags[piece.seat] = event.revealed_flags[piece.seat] = cell;
+        }
+      }
+    }
+  }
+  const auto eliminate = [&](Seat seat, EliminationReason reason) {
+    state.alive[seat] = false;
+    state.elimination_reasons[seat] = reason;
+    state.revealed_flags[seat] = kNoCell;
+    event.eliminated |= 1U << seat;
+    for (Cell cell = 0; cell < kCells; ++cell) {
+      if (state.board[cell].seat == seat) {
+        clear(cell);
+      }
+    }
+  };
+  if (defender.kind == Kind::Flag) {
+    eliminate(defender.seat, EliminationReason::FlagCaptured);
+  }
+  ++state.ply;
+  state.quiet_plies = event.outcome == Outcome::Quiet ? state.quiet_plies + 1 : 0;
+
+  const auto terminal = [&] {
+    std::array<unsigned, 2> live{};
+    for (Seat seat = 0; seat < kSeats; ++seat) {
+      live[seat % 2] += state.alive[seat];
+    }
+    if (live[0] && live[1]) {
+      return false;
+    }
+    state.done = true;
+    state.turn = kNoSeat;
+    state.winner = live[0] ? 0 : (live[1] ? 1 : -1);
+    state.terminal_reason = TerminalReason::TeamEliminated;
+    return true;
+  };
+  if (!terminal()) {
+    if (state.quiet_plies == 70) {
+      state.done = true;
+      state.turn = kNoSeat;
+      state.winner = -1;
+      state.terminal_reason = TerminalReason::NoCollisionLimit;
+    } else {
+      Seat next = static_cast<Seat>((attacker.seat + 1) % kSeats);
+      while (!terminal()) {
+        if (state.alive[next]) {
+          state.turn = next;
+          if (!reference_actions(state).empty()) {
+            break;
+          }
+          eliminate(next, EliminationReason::NoLegalMove);
+        }
+        next = static_cast<Seat>((next + 1) % kSeats);
+      }
+    }
+  }
+  event.done = state.done;
+  event.winner = state.winner;
+  return event;
+}
+
+bool reference_placement(Cell local, Kind kind) {
+  return kind == Kind::Flag   ? local == 26 || local == 28
+         : kind == Kind::Mine ? local >= 20
+         : kind == Kind::Bomb ? local >= 5
+                              : static_cast<unsigned>(kind) < 9;
+}
+
+// 用通用二分图匹配验证剩余棋子能否填入剩余格点，不复用生产实现的容量公式。
+std::uint16_t reference_deployment(Seat seat, std::span<const Kind> prefix) {
+  constexpr std::array<unsigned, 12> inventory{3, 3, 3, 2, 2, 2, 2, 1, 1, 3, 2, 1};
+  std::vector<Cell> cells;
+  for (Cell cell = 0; cell < 30; ++cell) {
+    if (cell != 6 && cell != 8 && cell != 12 && cell != 16 && cell != 18) {
+      cells.push_back(cell);
+    }
+  }
+  auto remaining = inventory;
+  for (Kind kind : prefix) {
+    --remaining[static_cast<unsigned>(kind)];
+  }
+  if (prefix.size() == cells.size()) {
+    return 0;
+  }
+  std::uint16_t mask = 0;
+  for (unsigned kind = 0; kind < inventory.size(); ++kind) {
+    if (!remaining[kind] || !reference_placement(cells[prefix.size()], static_cast<Kind>(kind))) {
+      continue;
+    }
+    --remaining[kind];
+    std::vector<Kind> pieces;
+    for (unsigned other = 0; other < inventory.size(); ++other) {
+      pieces.insert(pieces.end(), remaining[other], static_cast<Kind>(other));
+    }
+    ++remaining[kind];
+    std::array<int, 25> matched;
+    matched.fill(-1);
+    const auto augment = [&](auto &&self, int piece, std::bitset<25> &visited) -> bool {
+      for (std::size_t slot = prefix.size() + 1; slot < cells.size(); ++slot) {
+        if (visited[slot] || !reference_placement(cells[slot], pieces[piece])) {
+          continue;
+        }
+        visited[slot] = true;
+        if (matched[slot] < 0 || self(self, matched[slot], visited)) {
+          matched[slot] = piece;
+          return true;
+        }
+      }
+      return false;
+    };
+    bool feasible = true;
+    for (std::size_t piece = 0; piece < pieces.size(); ++piece) {
+      std::bitset<25> visited;
+      if (!augment(augment, static_cast<int>(piece), visited)) {
+        feasible = false;
+        break;
+      }
+    }
+    if (feasible) {
+      mask |= 1U << kind;
+    }
+  }
+  // 四席部署格点局部顺序相同，参考算法无需读取生产棋盘的格点列表。
+  require(seat < kSeats, "invalid seat in deployment reference");
+  return mask;
+}
+
 State fixture() {
   State state{};
   state.alive.fill(true);
@@ -235,6 +499,85 @@ void movement_examples() {
   require(!game.is_legal(static_cast<ActionId>(29) * kCells + 29), "null move must not be legal");
 }
 
+void exhaustive_movement_boundaries() {
+  std::size_t compared = 0;
+  // 单个阻挡子遍历所有格点与本席、对家、敌方身份，覆盖绕路和首个阻挡终点。
+  for (Kind kind : {Kind::Company, Kind::Engineer}) {
+    for (Cell src = 0; src < kCells; ++src) {
+      const auto check = [&](Cell blocker, Seat owner) {
+        State state;
+        state.board[src] = {0, kind};
+        if (blocker != kNoCell) {
+          state.board[blocker] = {owner, Kind::Mine};
+        }
+        std::bitset<kCells> expected;
+        for (auto action : reference_actions(state)) {
+          expected.set(decode_action(action).dst);
+        }
+        const auto actual = movement_destinations(state.board, src, state.board[src]);
+        require(actual == expected, "single-blocker movement mismatch at source " +
+                                      std::to_string(src) + " blocker " + std::to_string(blocker));
+        require(!actual[src], "railway cycles must never permit a null move");
+        ++compared;
+      };
+      check(kNoCell, kNoSeat);
+      for (Cell blocker = 0; blocker < kCells; ++blocker) {
+        if (blocker != src) {
+          for (Seat owner : {0, 1, 2}) {
+            check(blocker, owner);
+          }
+        }
+      }
+    }
+  }
+  std::cout << "Movement oracle agreed on " << compared << " empty/single-blocker positions.\n";
+}
+
+void exhaustive_combat_boundaries() {
+  std::size_t compared = 0;
+  for (Seat actor = 0; actor < kSeats; ++actor) {
+    const Seat opponent = static_cast<Seat>((actor + 1) % kSeats);
+    const Cell src = sector_cell(opponent, 4, 1);
+    const Cell dst = sector_cell(opponent, 5, 1);
+    for (unsigned attack = 0; attack < kKindCount; ++attack) {
+      if (attack == static_cast<unsigned>(Kind::Mine) ||
+          attack == static_cast<unsigned>(Kind::Flag)) {
+        continue;
+      }
+      for (unsigned defense = 0; defense < kKindCount; ++defense) {
+        auto state = fixture();
+        state.turn = actor;
+        state.quiet_plies = 69;
+        state.board[src] = {actor, static_cast<Kind>(attack)};
+        state.board[dst] = {opponent, static_cast<Kind>(defense)};
+        if (defense != static_cast<unsigned>(Kind::Flag)) {
+          state.board[sector_cell(opponent, 5, 3)] = {opponent, Kind::Flag};
+        }
+        auto game = Game::from_position(state);
+        auto expected = game.state();
+        const auto event = reference_step(expected, id(src, dst));
+        game.step(id(src, dst));
+        require(game.state() == expected && game.history().back() == event,
+                "combat transition mismatch for attacker " + std::to_string(attack) + " defender " +
+                  std::to_string(defense) + " seat " + std::to_string(actor));
+        require(game.state().quiet_plies == 0 && !game.done(),
+                "combat on the 70th ply must reset quiet count, including a single flag exit");
+        for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+          for (Cell cell = 0; cell < kCells; ++cell) {
+            const auto piece = game.state().board[cell];
+            require(piece.seat == kNoSeat ? game.piece_support(viewer)[cell] == 0
+                                          : (game.piece_support(viewer)[cell] &
+                                             (1U << static_cast<unsigned>(piece.kind))) != 0,
+                    "combat inference excluded the surviving true kind");
+          }
+        }
+        ++compared;
+      }
+    }
+  }
+  std::cout << "Combat oracle agreed on " << compared << " kind/seat combinations.\n";
+}
+
 void combat_examples() {
   struct Collision {
     Kind attacker;
@@ -250,6 +593,9 @@ void combat_examples() {
     Collision{Kind::Army, Kind::Mine, Outcome::DefenderWins, 1},
     Collision{Kind::Bomb, Kind::Mine, Outcome::BothRemoved, kNoSeat},
     Collision{Kind::Marshal, Kind::Bomb, Outcome::BothRemoved, kNoSeat},
+    Collision{Kind::Bomb, Kind::Marshal, Outcome::BothRemoved, kNoSeat},
+    Collision{Kind::Marshal, Kind::Marshal, Outcome::BothRemoved, kNoSeat},
+    Collision{Kind::Marshal, Kind::Mine, Outcome::DefenderWins, 1},
   };
   for (const auto &example : examples) {
     auto state = fixture();
@@ -270,6 +616,20 @@ void combat_examples() {
                 static_cast<std::int16_t>(Kind::Flag),
               "flag must be public after reveal");
     }
+    for (Seat owner = 0; owner < kSeats; ++owner) {
+      if (event.revealed_flags[owner] == kNoCell) {
+        continue;
+      }
+      for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+        for (Cell cell = 0; cell < kCells; ++cell) {
+          if (game.state().board[cell].seat == owner) {
+            require(
+              !(game.piece_support(viewer)[cell] & (1U << static_cast<unsigned>(Kind::Marshal))),
+              "Marshal reveal must constrain all pieces for every observer");
+          }
+        }
+      }
+    }
   }
 }
 
@@ -281,6 +641,9 @@ void termination_examples() {
   require(!game.done() && game.turn() == 2, "defeated seat must be skipped, its teammate plays");
   require(game.history().back().outcome == Outcome::BothRemoved, "bomb must die taking flag");
   require((game.history().back().eliminated & (1 << 1)) != 0, "flag loss must eliminate its seat");
+  require(game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
+            game.state().terminal_reason == TerminalReason::None,
+          "losing one flag must record a seat exit without ending the match");
   require(
     std::ranges::none_of(game.state().board, [](const Piece &piece) { return piece.seat == 1; }),
     "defeated seat must be removed from board");
@@ -294,7 +657,13 @@ void termination_examples() {
   game.step(id(51, 56));
   require(game.done() && game.winner() == 0 && game.turn() == kNoSeat,
           "destroying the last opposing flag must win for team 0");
+  require(game.state().terminal_reason == TerminalReason::TeamEliminated &&
+            game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
+            game.state().elimination_reasons[3] == EliminationReason::Unknown,
+          "terminal cause must preserve the final exit and unknown fixture history");
   require(game.legal_actions().empty(), "terminal game has legal actions");
+  require(game.check_action(id(29, 24)) == ActionError::GameFinished,
+          "terminal game must explain rejected moves");
 
   state = fixture();
   state.board[59] = {1, Kind::Mine};
@@ -303,15 +672,176 @@ void termination_examples() {
   require(game.turn() == 2 && !game.state().alive[1], "next seat without a move must be skipped");
   require((game.history().back().eliminated & (1 << 1)) != 0,
           "no-move elimination must be recorded");
+  require(game.state().elimination_reasons[1] == EliminationReason::NoLegalMove,
+          "immobilized seat must record its actual exit cause");
+
+  // 无合法走法也可能淘汰敌队最后一席，不一定由吃旗触发终局。
+  state.board[119] = {3, Kind::Mine};
+  game = Game::from_position(state);
+  game.step(id(29, 24));
+  game.step(id(89, 84));
+  require(game.done() && game.state().terminal_reason == TerminalReason::TeamEliminated &&
+            game.state().elimination_reasons[3] == EliminationReason::NoLegalMove,
+          "last immobilized opponent must end the match with its exit cause");
 
   state = fixture();
   state.quiet_plies = 69;
   game = Game::from_position(state);
   game.step(id(29, 24));
   require(game.done() && game.winner() == -1, "70th quiet ply must cause a draw");
+  require(game.state().terminal_reason == TerminalReason::NoCollisionLimit,
+          "quiet draw must have a distinct terminal reason");
+
+  // 第 70 步先判静默和棋，尚未轮到的无棋席位此时不应提前淘汰。
+  state.board[59] = {1, Kind::Mine};
+  game = Game::from_position(state);
+  game.step(id(29, 24));
+  require(game.state().alive[1] && game.state().elimination_reasons[1] == EliminationReason::None &&
+            game.state().terminal_reason == TerminalReason::NoCollisionLimit,
+          "new metadata must preserve quiet-draw precedence over turn advance");
+
+  state = fixture();
+  state.board[29] = {0, Kind::Mine};
+  game = Game::from_position(state);
+  require(game.turn() == 1 && game.state().elimination_reasons[0] == EliminationReason::NoLegalMove,
+          "opening no-move elimination must be recorded without a prior event");
+}
+
+void compound_rule_boundaries() {
+  // 重复局面不提前判和，严格按实际走子累计到 70 步；查询不计步。
+  auto game = Game::from_position(fixture());
+  for (unsigned ply = 0; ply < 70; ++ply) {
+    const Seat seat = static_cast<Seat>(ply % 4);
+    const bool returning = (ply / 4) % 2;
+    const auto source = sector_cell(seat, returning ? 4 : 5, 4);
+    const auto target = sector_cell(seat, returning ? 5 : 4, 4);
+    require(game.turn() == seat && !game.done(), "quiet loop ended or changed turn too early");
+    for (int query = 0; query < 3; ++query) {
+      require(game.is_legal(id(source, target)), "quiet loop move became illegal");
+    }
+    game.step(id(source, target));
+    require(game.ply() == ply + 1 && game.state().quiet_plies == ply + 1,
+            "only executed moves may increase quiet count");
+  }
+  require(game.done() && game.winner() == -1 &&
+            game.state().terminal_reason == TerminalReason::NoCollisionLimit,
+          "repeated quiet loop must finish exactly at 70 plies");
+
+  // 无论本阵、对家还是敌阵，大本营中的可动子力进入后均不可再移出。
+  for (Seat home = 0; home < kSeats; ++home) {
+    auto state = fixture();
+    const auto source = sector_cell(home, 4, 3);
+    const auto headquarters = sector_cell(home, 5, 3);
+    state.board[source] = {0, Kind::Company};
+    game = Game::from_position(state);
+    game.step(id(source, headquarters));
+    for (int other = 0; other < 3; ++other) {
+      game.step(game.legal_actions().front());
+    }
+    require(game.turn() == 0 && game.state().moved[headquarters] &&
+              game.check_action(id(headquarters, source)) == ActionError::HeadquartersExit,
+            "headquarters must immobilize an entering piece in every sector");
+  }
+
+  auto state = fixture();
+  state.board[0] = {0, Kind::Company};
+  state.board[7] = {1, Kind::Company};
+  game = Game::from_position(state);
+  game.step(id(0, 6));
+  require(game.check_action(id(7, 6)) == ActionError::CampProtected,
+          "a newly occupied camp must immediately protect its occupant");
+
+  // 一次走子可触发多个席位连锁退场，但不能额外累计走子或静默步数。
+  for (Seat seat : {1, 2, 3}) {
+    state = fixture();
+    for (Seat immobile = 1; immobile <= seat; ++immobile) {
+      state.board[sector_cell(immobile, 5, 4)] = {immobile, Kind::Mine};
+    }
+    game = Game::from_position(state);
+    auto expected = game.state();
+    const auto event = reference_step(expected, id(29, 24));
+    game.step(id(29, 24));
+    require(game.state() == expected && game.history().back() == event,
+            "cascade elimination differs from the reference");
+    require(game.ply() == 1 && game.state().quiet_plies == 1,
+            "automatic exits must not count as moves");
+    require(game.done() == (seat == 3), "cascade should finish only when one team is gone");
+  }
+
+  // 司令双亡后，该席可能同一步无棋可走：历史保留亮旗，盘面清除已退场军旗。
+  state = fixture();
+  state.board[51] = {0, Kind::Bomb};
+  state.board[56] = {1, Kind::Marshal};
+  state.board[58] = {1, Kind::Flag};
+  state.board[59] = {};
+  game = Game::from_position(state);
+  game.step(id(51, 56));
+  require(game.history().back().revealed_flags[1] == 58 &&
+            game.history().back().eliminated == (1U << 1) &&
+            game.state().revealed_flags[1] == kNoCell &&
+            game.state().elimination_reasons[1] == EliminationReason::NoLegalMove,
+          "Marshal reveal and immediate no-move exit must both be recorded correctly");
+  for (Cell cell = 0; cell < kCells; ++cell) {
+    if (cell >= 30 && cell < 60) {
+      require(!game.state().known_engineer[cell] && !game.state().moved[cell],
+              "seat cleanup retained public piece flags");
+    }
+  }
+}
+
+void illegal_action_reasons() {
+  auto state = fixture();
+  state.board[0] = {0, Kind::Company};
+  state.board[6] = {1, Kind::Platoon};
+  state.board[28] = {0, Kind::Marshal};
+  state.board[20] = {0, Kind::Mine};
+  state.board[123] = {0, Kind::Company};
+  state.board[124] = {2, Kind::Platoon};
+  auto game = Game::from_position(state);
+  const std::array examples{std::pair{kNoAction, ActionError::OutOfRange},
+                            std::pair{ActionId{kCells * kCells}, ActionError::OutOfRange},
+                            std::pair{ActionId{29 * kCells + 29}, ActionError::SameSquare},
+                            std::pair{id(5, 0), ActionError::EmptySource},
+                            std::pair{id(59, 54), ActionError::NotYourTurn},
+                            std::pair{id(20, 21), ActionError::ImmobilePiece},
+                            std::pair{id(26, 21), ActionError::ImmobilePiece},
+                            std::pair{id(28, 23), ActionError::HeadquartersExit},
+                            std::pair{id(123, 124), ActionError::AlliedDestination},
+                            std::pair{id(0, 6), ActionError::CampProtected},
+                            std::pair{id(0, 7), ActionError::Unreachable},
+                            std::pair{id(29, 24), ActionError::None}};
+  for (const auto &[action, reason] : examples) {
+    require(game.check_action(action) == reason, "wrong action diagnostic");
+    require(game.is_legal(action) == (reason == ActionError::None),
+            "diagnostics and execution legality must agree");
+    if (reason != ActionError::None) {
+      const auto before = game.state();
+      require_rejected([&] { game.step(action); }, "illegal action was accepted");
+      require(game.state() == before && game.history().empty(),
+              "diagnostic failure must not advance any state");
+    }
+  }
+
+  state = fixture();
+  state.board[2] = {0, Kind::Company};
+  game = Game::from_position(state);
+  require(game.check_action(id(2, 125)) == ActionError::Unreachable,
+          "ordinary railway turns must be rejected by the shared movement rules");
+  state.board[2].kind = Kind::Engineer;
+  game = Game::from_position(state);
+  require(game.check_action(id(2, 125)) == ActionError::None,
+          "engineer turns must remain legal in diagnostics");
+  state.board[121] = {1, Kind::Company};
+  state.board[1] = {2, Kind::Platoon};
+  state.board[3] = {2, Kind::Company};
+  game = Game::from_position(state);
+  require(game.check_action(id(2, 62)) == ActionError::Unreachable,
+          "blocked railway must remain unreachable even for an engineer");
 }
 
 void deployment_and_ids() {
+  constexpr std::array<std::uint8_t, 12> inventory{3, 3, 3, 2, 2, 2, 2, 1, 1, 3, 2, 1};
+  require(kInventory == inventory && kLayoutSize == 25, "piece inventory differs from JJ rules");
   std::mt19937_64 rng(920117);
   for (int iteration = 0; iteration < 24; ++iteration) {
     Layouts layouts;
@@ -334,12 +864,16 @@ void deployment_and_ids() {
   }
 
   constexpr auto flag_bit = std::uint16_t{1} << static_cast<unsigned>(Kind::Flag);
+  std::size_t prefix_checks = 0;
   for (std::uint64_t seed = 0; seed < 24; ++seed) {
     const auto layouts = random_layouts(seed);
     for (Seat seat = 0; seat < kSeats; ++seat) {
       auto prefix = std::span<const Kind>(layouts[seat]).first(0);
       for (const auto piece : layouts[seat]) {
         const auto mask = deployment_mask(seat, prefix);
+        require(mask == reference_deployment(seat, prefix),
+                "deployment mask differs from independent matching oracle");
+        ++prefix_checks;
         require((mask & (std::uint16_t{1} << static_cast<unsigned>(piece))) != 0,
                 "valid full layout must be reachable using deployment masks");
         prefix = std::span<const Kind>(layouts[seat]).first(prefix.size() + 1);
@@ -361,6 +895,55 @@ void deployment_and_ids() {
   auto invalid = random_layouts(281);
   invalid[0][0] = Kind::Flag;
   require_rejected([&] { const Game game(invalid); }, "invalid deployment was accepted");
+
+  // 保持库存不变，交换每种棋子到每个布阵位置，单独检查部署位置限制。
+  std::size_t placements = 0;
+  const auto base = random_layouts(87621);
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    const auto cells = Board::get().deployment_cells(seat);
+    for (std::size_t slot = 0; slot < kLayoutSize; ++slot) {
+      for (unsigned kind = 0; kind < kKindCount; ++kind) {
+        auto layouts = base;
+        const auto other = static_cast<std::size_t>(
+          std::ranges::find(layouts[seat], static_cast<Kind>(kind)) - layouts[seat].begin());
+        std::swap(layouts[seat][slot], layouts[seat][other]);
+        const bool legal = reference_placement(cells[slot] % 30, layouts[seat][slot]) &&
+                           reference_placement(cells[other] % 30, layouts[seat][other]);
+        if (legal) {
+          const Game game(layouts);
+          require(!game.done(), "legal deployment swap unexpectedly finished a game");
+        } else {
+          require_rejected([&] { const Game game(layouts); }, "illegal deployment swap accepted");
+        }
+        ++placements;
+      }
+    }
+    // 位置合法但库存错误的输入也必须拒绝，不能只校验特殊棋子的位置。
+    for (unsigned kind = 0; kind < kKindCount; ++kind) {
+      auto layouts = base;
+      for (std::size_t slot = 0; slot < kLayoutSize; ++slot) {
+        if (layouts[seat][slot] != static_cast<Kind>(kind) &&
+            reference_placement(cells[slot] % 30, static_cast<Kind>(kind))) {
+          layouts[seat][slot] = static_cast<Kind>(kind);
+          break;
+        }
+      }
+      require_rejected([&] { const Game game(layouts); }, "wrong inventory accepted");
+    }
+  }
+  for (Kind kind : {Kind::Unknown, static_cast<Kind>(255)}) {
+    auto layouts = base;
+    layouts[0][0] = kind;
+    require_rejected([&] { const Game game(layouts); }, "invalid kind caused unchecked indexing");
+  }
+  const std::array<Kind, 4> too_many_engineers{Kind::Engineer, Kind::Engineer, Kind::Engineer,
+                                               Kind::Engineer};
+  require_rejected([&] { deployment_mask(0, too_many_engineers); }, "prefix exceeds inventory");
+  const std::array<Kind, 26> too_long{};
+  require_rejected([&] { deployment_mask(0, too_long); }, "oversized prefix accepted");
+  require_rejected([&] { deployment_mask(kNoSeat, {}); }, "invalid deployment seat accepted");
+  std::cout << "Deployment oracle checked " << placements << " swaps and " << prefix_checks
+            << " prefix masks with independent matching.\n";
 
   for (Cell src = 0; src < kCells; ++src) {
     for (Cell dst = 0; dst < kCells; ++dst) {
@@ -430,10 +1013,77 @@ void hidden_information() {
           "identical public collision outcome exposed the defending rank");
 }
 
+void identity_inventory() {
+  const auto bit = [](Kind kind) { return std::uint16_t(1U << static_cast<unsigned>(kind)); };
+
+  // 库存满额可以连续确定其他身份，直到候选集不再变化。
+  PieceSupport support{};
+  const std::array<Cell, 5> cells{30, 31, 32, 33, 34};
+  support[30] = support[31] = bit(Kind::Bomb);
+  support[32] = bit(Kind::Bomb) | bit(Kind::Marshal);
+  support[33] = bit(Kind::Marshal) | bit(Kind::Army);
+  support[34] = bit(Kind::Army) | bit(Kind::Company);
+  constrain_inventory(support, cells);
+  require(support[32] == bit(Kind::Marshal) && support[33] == bit(Kind::Army) &&
+            support[34] == bit(Kind::Company),
+          "inventory deductions must reach a fixed point");
+  support[34] = bit(Kind::Bomb);
+  require_rejected([&] { constrain_inventory(support, cells); },
+                   "inventory contradiction must be rejected");
+
+  auto state = fixture();
+  state.board[4] = {0, Kind::Platoon};
+  for (Cell cell : {35, 40, 45}) {
+    state.board[cell] = {1, Kind::Engineer};
+  }
+  for (Cell cell : {35, 40}) {
+    state.known_engineer.set(cell);
+    state.moved.set(cell);
+  }
+  state.board[54] = {1, Kind::Mine};
+  auto game = Game::from_position(state);
+  require(game.piece_support(0)[54] & bit(Kind::Engineer),
+          "two known engineers must leave the third identity possible");
+  game.step(id(4, 35));
+  auto branch = game;
+  require(game.piece_support(0)[54] & bit(Kind::Engineer),
+          "one known casualty and one live engineer leave one possible engineer");
+  game.step(id(45, 52));
+  branch.step(id(45, 52));
+  require(!(game.piece_support(0)[54] & bit(Kind::Engineer)),
+          "known dead and live engineers together must exhaust the stock");
+  for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+    require(observe(game, viewer, 0) == observe(branch, viewer, 0),
+            "copy must retain observer-specific casualty counts");
+  }
+
+  // 只改变已阵亡暗子的真实等级，同样的公开战果不得暴露其身份。
+  auto left = fixture();
+  left.board[4] = {0, Kind::Company};
+  left.board[35] = {1, Kind::Mine};
+  auto right = left;
+  right.board[4].kind = Kind::Battalion;
+  auto a = Game::from_position(left);
+  auto b = Game::from_position(right);
+  a.step(id(4, 35));
+  b.step(id(4, 35));
+  for (Seat viewer : {1, 2, 3}) {
+    require(observe(a, viewer) == observe(b, viewer),
+            "unknown casualty must not decrement its hidden true kind");
+  }
+
+  // 从公开亮旗的中盘开始，也应立即排除同席所有司令候选。
+  state = fixture();
+  state.revealed_flags[1] = 56;
+  game = Game::from_position(state);
+  require(!(game.piece_support(0)[59] & bit(Kind::Marshal)),
+          "fixture must reconstruct public Marshal death");
+}
+
 void seeded_oracle_and_replay() {
   std::mt19937_64 rng(210927);
   std::size_t compared = 0;
-  constexpr int game_count = 24;
+  constexpr int game_count = 128;
   for (int iteration = 0; iteration < game_count; ++iteration) {
     const auto seed = rng();
     const auto first = static_cast<Seat>(iteration % kSeats);
@@ -461,11 +1111,23 @@ void seeded_oracle_and_replay() {
       require(actual == reference, "legal actions differ from reference at game " +
                                      std::to_string(iteration) + " ply " +
                                      std::to_string(game.ply()));
+      if (iteration < kSeats && game.ply() == 0) {
+        for (ActionId action = 0; action < kCells * kCells; ++action) {
+          require((game.check_action(action) == ActionError::None) ==
+                    std::ranges::binary_search(actual, action),
+                  "diagnostic legality must agree for every encoded action and first seat");
+        }
+      }
       ++compared;
       require(!actual.empty(), "live game must expose at least one legal action");
       const auto action = actual[rng() % actual.size()];
       require(game.is_legal(action), "enumerated move failed is_legal");
+      auto expected = game.state();
+      const auto event = reference_step(expected, action);
       game.step(action);
+      require(game.state() == expected && game.history().back() == event,
+              "state transition differs from reference at game " + std::to_string(iteration) +
+                " ply " + std::to_string(game.ply()));
       moves.push_back(action);
       require(moves.size() < 8000, "random game did not terminate");
     }
@@ -475,6 +1137,9 @@ void seeded_oracle_and_replay() {
     }
     require(replay.history() == game.history() && replay.winner() == game.winner(),
             "identical layouts and actions must replay to identical events and outcome");
+    require(replay.state().terminal_reason == game.state().terminal_reason &&
+              replay.state().elimination_reasons == game.state().elimination_reasons,
+            "replay must reproduce all termination causes");
     for (Seat seat = 0; seat < kSeats; ++seat) {
       require(observe(replay, seat, 16, true) == observe(game, seat, 16, true),
               "replay must reproduce each seat's terminal observation");
@@ -539,12 +1204,18 @@ void batch_isolation() {
 
 int main() {
   try {
+    std::cout << std::unitbuf;
     board_topology();
     movement_examples();
+    exhaustive_movement_boundaries();
     combat_examples();
+    exhaustive_combat_boundaries();
     termination_examples();
+    compound_rule_boundaries();
+    illegal_action_reasons();
     deployment_and_ids();
     hidden_information();
+    identity_inventory();
     seeded_oracle_and_replay();
     batch_isolation();
     std::cout << "All native Junqi validation checks passed.\n";

@@ -12,6 +12,75 @@ def compare_observations(test, actual, expected):
 
 
 class JunqiTests(unittest.TestCase):
+  def test_action_diagnostics_and_coordinate_conventions(self):
+    for first in range(junqi.SEATS):
+      game = junqi.Game(seed=71, first=first)
+      before = game.observe(history_limit=0)
+      cells = before["cells"]
+      own = np.flatnonzero(cells[:, 1] == first)
+      other = np.flatnonzero((cells[:, 1] >= 0) & (cells[:, 1] != first))[0]
+      empty = np.flatnonzero(cells[:, 1] < 0)[0]
+      mine = next(cell for cell in own if cells[cell, 2] == junqi.Kind.MINE)
+      legal = int(game.legal_actions()[0])
+      examples = (
+        (legal, "OK"),
+        (-2, "ACTION_OUT_OF_RANGE"),
+        (junqi.CELLS**2, "ACTION_OUT_OF_RANGE"),
+        (int(own[0]) * junqi.CELLS + int(own[0]), "SAME_SQUARE"),
+        (junqi.action_id(int(empty), int(own[0])), "EMPTY_SOURCE"),
+        (junqi.action_id(int(other), int(empty)), "NOT_YOUR_TURN"),
+        (junqi.action_id(int(mine), int(empty)), "IMMOBILE_PIECE"),
+      )
+      for action, code in examples:
+        with self.subTest(first=first, action=action):
+          result = game.check_action(action)
+          self.assertEqual(result["code"], code)
+          self.assertEqual(result["legal"], code == "OK")
+          if 0 <= action < junqi.CELLS**2:
+            source, target = divmod(action, junqi.CELLS)
+            rotations = junqi.board()["rotations"][-first]
+            canonical = int(rotations[source]) * junqi.CELLS + int(rotations[target])
+          else:
+            canonical = action
+          rotated = game.check_action(canonical, canonical=True)
+          self.assertEqual(rotated["code"], code)
+          self.assertEqual(rotated["action"], canonical)
+          expected_cells = (
+            divmod(canonical, junqi.CELLS) if 0 <= canonical < junqi.CELLS**2 else (-1, -1)
+          )
+          self.assertEqual((rotated["src"], rotated["dst"]), expected_cells)
+          if code != "OK":
+            with self.assertRaisesRegex(ValueError, code):
+              game.step(canonical, canonical=True)
+      compare_observations(self, game.observe(history_limit=0), before)
+      for invalid in (True, 1.5):
+        with self.assertRaises(TypeError):
+          game.check_action(invalid)
+
+  def test_batch_diagnostics_are_readonly_and_transactional(self):
+    batch = junqi.Batch(4, seed=17)
+    before = batch.observe(history_limit=0)
+    statuses = batch.status()
+    ids, offsets = batch.legal_actions(canonical=True)
+    valid = ids[offsets[:-1]]
+    self.assertTrue(all(item["legal"] for item in batch.check_actions(valid, canonical=True)))
+    invalid = valid.copy()
+    invalid[-1] = junqi.NO_ACTION
+    result = batch.check_actions(invalid, canonical=True)
+    self.assertEqual([item["environment"] for item in result], list(range(4)))
+    self.assertEqual(result[-1]["code"], "ACTION_OUT_OF_RANGE")
+    self.assertTrue(all(item["legal"] for item in result[:-1]))
+    with self.assertRaisesRegex(ValueError, "environment 3: ACTION_OUT_OF_RANGE"):
+      batch.step(invalid, canonical=True)
+    compare_observations(self, batch.observe(history_limit=0), before)
+    self.assertEqual(batch.status(), statuses)
+    with self.assertRaises(ValueError):
+      batch.check_actions(valid[:-1])
+    with self.assertRaises(ValueError):
+      batch.check_actions(valid.reshape(2, 2))
+    with self.assertRaises(TypeError):
+      batch.check_actions(valid.astype(np.float32))
+
   def test_observations_and_legal_actions(self):
     game = junqi.Game(seed=17, first=2)
     observation = game.observe(history_limit=3)
@@ -103,7 +172,10 @@ class JunqiTests(unittest.TestCase):
     other = judge.game_from_layouts(other_layouts)
     self.assertFalse(np.array_equal(judge.snapshot(game)["board"], judge.snapshot(other)["board"]))
     compare_observations(self, game.observe(), other.observe())
+    self.assertEqual(game.status(), other.status())
     np.testing.assert_array_equal(game.legal_actions(), other.legal_actions())
+    for action in (0, 129**2, int(game.legal_actions()[0])):
+      self.assertEqual(game.check_action(action), other.check_action(action))
 
   def test_transaction_and_independent_branches(self):
     batch = junqi.Batch(2, seed=27)
@@ -177,21 +249,42 @@ class JunqiTests(unittest.TestCase):
       self.fail("four random games did not finish within 8,000 steps")
 
     final = batch.observe(history_limit=2)
+    statuses = batch.status()
     self.assertTrue(np.all(final["global"][:, 1] == -1))
     self.assertFalse(batch.legal_mask().any())
     for index in range(len(batch)):
       replay = judge.replay(**judge.record_at(batch, index))
       self.assertTrue(replay.done)
       self.assertEqual(replay.turn, -1)
+      self.assertEqual(replay.status(), statuses[index])
+      self.assertIn(statuses[index]["terminal_reason"], ("TEAM_ELIMINATED", "NO_COLLISION_LIMIT"))
+      self.assertEqual(replay.check_action(0)["code"], "GAME_FINISHED")
+      snapshot = judge.snapshot_at(batch, index)
+      for key, value in statuses[index].items():
+        self.assertEqual(snapshot[key], value)
       compare_observations(
         self,
         replay.observe(history_limit=2),
         {key: array[index] for key, array in final.items()},
       )
+    self.assertTrue(
+      all(item["legal"] for item in batch.check_actions([junqi.NO_ACTION] * len(batch)))
+    )
+    self.assertTrue(
+      all(item["code"] == "GAME_FINISHED" for item in batch.check_actions([0] * len(batch)))
+    )
+    branches = judge.fork(batch, [1, 1])
+    self.assertEqual(branches.status(), [statuses[1], statuses[1]])
     batch.step([junqi.NO_ACTION] * len(batch))
+    self.assertEqual(batch.status(), statuses)
     compare_observations(self, batch.observe(history_limit=2), final)
     batch.reset(seed=8)
     self.assertTrue(np.all(batch.observe()["global"][:, 4] == 0))
+    self.assertTrue(all(item["terminal_reason"] == "NONE" for item in batch.status()))
+    self.assertTrue(all(item["elimination_reasons"] == ["NONE"] * 4 for item in batch.status()))
+    branches.reset_at(0, seed=8)
+    self.assertEqual(branches.status()[0]["terminal_reason"], "NONE")
+    self.assertEqual(branches.status()[1], statuses[1])
 
 
 if __name__ == "__main__":

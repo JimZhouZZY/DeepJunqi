@@ -43,15 +43,21 @@ void Batch::reset_at(std::size_t index, std::uint64_t seed, Seat first) {
   games_.at(index) = Game::random(seed, first);
 }
 
+// 批量环境允许已结束的槽位提交 NO_ACTION，单局 step 仍不接受空动作。
+ActionError Batch::check_action(std::size_t index, ActionId action) const {
+  const auto &game = games_.at(index);
+  return game.done() && action == kNoAction ? ActionError::None : game.check_action(action);
+}
+
 // 先验证整批动作，再统一推进；非法输入不会让部分棋局提前走子。
 void Batch::step(std::span<const ActionId> actions) {
   if (actions.size() != games_.size()) {
     throw std::invalid_argument("expected one action per environment");
   }
   for (std::size_t i = 0; i < actions.size(); ++i) {
-    const bool valid = games_[i].done() ? actions[i] == kNoAction : games_[i].is_legal(actions[i]);
-    if (!valid) {
-      throw std::invalid_argument("illegal batch action at environment " + std::to_string(i));
+    if (const auto reason = check_action(i, actions[i]); reason != ActionError::None) {
+      throw std::invalid_argument("illegal batch action at environment " + std::to_string(i) +
+                                  ": " + std::string(reason_code(reason)));
     }
   }
   for (std::size_t i = 0; i < actions.size(); ++i) {

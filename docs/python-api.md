@@ -35,7 +35,7 @@ Each output is owned by Python and survives later calls, resets, and destruction
 
 Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The history limit is configurable from 0 to `MAX_HISTORY`.
 
-`piece_support` retains constraints from legal deployment, movement, public combat results and reveals, and the observing seat's own ranks. The mask follows a surviving piece across the board and persists independently of `history_limit`. An allied seat's private ranks are unavailable to the observer. The masks describe individual pieces and may include kinds ruled out only by joint inventory or earlier combat correlations.
+`piece_support` records the observing seat's inferred kind candidates, independently of `history_limit`. An allied seat's private ranks are unavailable to the observer. Propagation and inventory handling are described in [身份推断与策略输入](#身份推断与策略输入).
 
 `board()` returns public topology as coordinates, terrain IDs, undirected road and rail edge lists, deployment cell IDs and the four cell permutations for clockwise quarter turns. Observations and moves use absolute coordinates by default. `canonical=True` on `observe`, `legal_actions`, `legal_mask`, and `step` puts the viewer at north and rotates seat IDs, including the winner parity and eliminated-seat bitmask. Use the same convention for all of those calls in a policy loop.
 
@@ -46,6 +46,22 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 - `combat_outcomes()`：返回 `(KINDS, KINDS)` 的原生战果表，行列分别对应进攻方和防守方棋种，取值为 `Outcome`。
 - `rail_paths()`：返回原生棋盘的普通铁路射线，形状为 `(CELLS, 射线数上限, 射线长度上限)`，不足部分以 `CELLS` 填充。
 
+## 身份推断与策略输入
+
+原生引擎为每个观察席独立维护身份候选。开局从合法部署位置建立候选；走子排除不可移动的棋种，只有普通子力无法完成的合法路线才证明工兵身份；战斗则依据双方存亡结果及本席已知身份收紧候选。
+
+司令阵亡亮旗后，排除同席其他棋子的司令候选。确定身份的存活棋子与已确定身份的阵亡棋子共同占用库存，满额后从其余暗子中排除该棋种，并迭代传播新的确定身份。每个观察席只扣除自己能确定的阵亡身份，身份不明的战损保留为未知；当前实现不保存不确定阵亡棋子的候选，也不求解所有棋子的联合身份分配。
+
+候选集跟随存活棋子移动，不依赖策略的历史窗口。分支复制候选与已知战损，重放按相同事件恢复，重置从新布阵重新建立。
+
+原生 `observation` 层的 `position_info` 将候选集、每席库存上界和军旗数量约束转成边际概率，并整理可见棋子和连续静默历史中的本席位置。`position_moves` 与 `combat_outcomes` 提供共用移动和战斗规则，`rail_paths` 提供原生棋盘的铁路射线。策略使用这些资料，在局面副本上计算期望收益和动作评分。
+
+六种启发式策略的评分与选招集中在 `heuristics.py`，共用拓扑缓存、交换收益和折返判定，各自保留棋子价值、风险模型和惩罚权重。并列最佳动作使用调用方的随机数决定，空行返回 `NO_ACTION`。`agent.py` 负责策略构建、输入适配、权重推理和统一分析，训练、评估与网页通过相同接口调用策略。
+
+`strong` 按进攻方存活、防守方存活、同归于尽及夺旗分支评估动作，结合条件身份后验、回吃、两步保旗应对、五步目标路径与重复局面惩罚。对同一个应对动作，先对可能身份求期望，再选择应对动作。对家私有等级保持未知，同队只剩一席时提高保旗优先级；只有夺取敌队最后一面旗才直接视为必胜。
+
+策略自行声明所需历史长度，`strong` 使用 32 步公开历史。教师、对手和学习网络可以读取各自需要的历史窗口；持续身份候选始终独立保留。
+
 ## Actions
 
 `action_id(src, dst)` packs a move as `src * CELLS + dst`. `decode_action` returns `(src, dst)`. `transform_action` rotates an ID by an integer number of clockwise quarter turns. Encoding a move supplies an ID for a pair of cells. Query the current game to check legality.
@@ -53,6 +69,46 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 `Game.legal_actions()` returns a sorted `int32` vector. `Batch.legal_actions()` returns sorted IDs per game packed into one `int32` vector plus `int64` offsets of length `len(batch) + 1`. For game `i` the IDs are `ids[offsets[i]:offsets[i+1]]`. `legal_mask()` provides the equivalent dense boolean mask of length `CELLS**2` per game.
 
 `deployment_mask(seat, prefix)` returns a bit per `Kind` for the next deployment cell. Fill in the order given by `board()["deployment_cells"][seat]`. A full legal prefix returns zero. The simulation driver can combine four layouts and submit them through `judge.game_from_layouts` or `judge.reset_layouts`. Give each deployment policy only its own partial layout.
+
+## 状态与动作诊断
+
+`Game.status()` 返回一个状态字典，`Batch.status()` 按环境顺序返回状态字典列表。原因信息采用绝对席位顺序，与 `canonical` 观测分开；不增加网络输入特征，也不改变胜和负回报。
+
+| 字段 | 含义 |
+| --- | --- |
+| `done` / `winner` | 是否终局及获胜队伍，与现有属性一致。 |
+| `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。 |
+| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：轮到该席但无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
+
+一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段；棋谱输入格式保持不变。
+
+`Game.check_action(action, canonical=False)` 返回 `legal`、`code`、`action`、`src`、`dst`，查询不推进棋局。`src` 和 `dst` 与传入动作使用相同坐标；动作编号超出编码范围时两者均为 `-1`。`Batch.check_actions(actions, canonical=False)` 返回逐环境诊断列表，每项另含 `environment` 索引。
+
+| `code` | 含义 |
+| --- | --- |
+| `OK` | 合法动作。 |
+| `GAME_FINISHED` | 棋局已经结束。 |
+| `ACTION_OUT_OF_RANGE` | 动作编号越界，或未结束的环境提交了 `NO_ACTION`。 |
+| `SAME_SQUARE` | 起点与终点相同。 |
+| `EMPTY_SOURCE` | 起点没有棋子。 |
+| `NOT_YOUR_TURN` | 起点棋子不属于当前行棋席位。 |
+| `IMMOBILE_PIECE` | 军旗或地雷不能移动。 |
+| `HEADQUARTERS_EXIT` | 大本营内棋子不能移出。 |
+| `ALLIED_DESTINATION` | 终点被本席或对家占据。 |
+| `CAMP_PROTECTED` | 不能攻击行营内棋子。 |
+| `UNREACHABLE` | 现有公路、铁路和占位下不可达，包括阻挡和普通子力无法完成的铁路转向。 |
+
+多项条件同时不满足时，按上表优先返回第一个原因。非整数输入、动作超出 `int32` 表示范围、批次长度或维度不符仍作为输入格式错误抛出异常。已结束的批量槽位接受 `NO_ACTION`，诊断返回 `OK`；单局 `step()` 不接受空动作。
+
+```python
+from junqi import Game
+
+game = Game(seed=42)
+print(game.status())
+print(game.check_action(0))  # SAME_SQUARE：动作 0 的起终点都是格点 0。
+```
+
+非法 `step()` 保持抛出 `ValueError`，消息包含相同错误码；批量消息还包含环境索引。整批动作全部合法后才推进，诊断失败不会使部分环境提前走子。
 
 ## Judge and simulation driver
 

@@ -1,7 +1,6 @@
 #include "junqi/observation.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
@@ -73,37 +72,7 @@ position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cel
         rows.push_back(cell);
       }
     }
-    // 确定身份用尽的棋种不能再出现在其余暗子中，尤其是已公开的军旗。
-    for (std::size_t iteration = 0; iteration < rows.size(); ++iteration) {
-      std::array<unsigned, kKindCount> used{};
-      for (Cell cell : rows) {
-        if (std::has_single_bit(masks[cell])) {
-          ++used[std::countr_zero(masks[cell])];
-        }
-      }
-      std::uint16_t available = all;
-      for (std::size_t kind = 0; kind < kKindCount; ++kind) {
-        if (used[kind] > kInventory[kind]) {
-          throw std::invalid_argument("public identities exceed the seat inventory");
-        }
-        if (used[kind] == kInventory[kind]) {
-          available &= ~std::uint16_t(1U << kind);
-        }
-      }
-      bool changed = false;
-      for (Cell cell : rows) {
-        const auto restricted =
-          std::has_single_bit(masks[cell]) ? masks[cell] : std::uint16_t(masks[cell] & available);
-        if (restricted == 0) {
-          throw std::invalid_argument("identity candidates contradict the seat inventory");
-        }
-        changed |= restricted != masks[cell];
-        masks[cell] = restricted;
-      }
-      if (!changed) {
-        break;
-      }
-    }
+    constrain_inventory(masks, rows);
     for (Cell cell : rows) {
       double mass = 0.;
       for (std::size_t kind = 0; kind < kKindCount; ++kind) {

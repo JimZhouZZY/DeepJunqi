@@ -65,6 +65,8 @@ class ScenarioTests(unittest.TestCase):
         actions=self.record["actions"][:index],
       )
       self.assertEqual(frame["legal"], [])
+      self.assertEqual(frame["terminal_reason"], game.status()["terminal_reason"])
+      self.assertEqual(frame["elimination_reasons"], game.status()["elimination_reasons"])
       self.assertEqual(
         frame["history"], game.observe(history_limit=min(index, 1))["history"].tolist()
       )

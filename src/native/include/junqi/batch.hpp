@@ -18,6 +18,7 @@ public:
   void reset(std::span<const Layouts> layouts);
   void reset_at(std::size_t index, std::uint64_t seed, Seat first = 0);
   void step(std::span<const ActionId> actions);
+  [[nodiscard]] ActionError check_action(std::size_t index, ActionId action) const;
 
   [[nodiscard]] LegalBatch legal_actions() const;
   [[nodiscard]] Batch fork(std::span<const std::size_t> indices) const;
