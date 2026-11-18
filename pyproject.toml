@@ -1,0 +1,36 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "deepjunqi"
+version = "0.1.0"
+description = "四暗四国军棋的规则引擎、自博弈训练与对局分析"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+train = ["torch>=2.5"]
+dev = ["torch>=2.5", "ruff>=0.9", "pytest>=8", "build>=1"]
+
+[tool.scikit-build]
+wheel.packages = ["src/junqi", "utils"]
+build-dir = "build/{wheel_tag}"
+cmake.define.JUNQI_PYTHON = "ON"
+cmake.define.JUNQI_BENCHMARK = "OFF"
+cmake.define.BUILD_TESTING = "OFF"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+indent-width = 2
+extend-exclude = ["build*", ".venv"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+

@@ -1,0 +1,450 @@
+"""执行单局或批量策略对局，生成棋谱并进行换边配对评估。"""
+
+import argparse
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
+from .agent import CheckpointPolicy, make_policy, select_rows
+from .checkpoint import latest_snapshots, write_json
+from .heuristics import quiet_reversal_mask
+
+
+def play_game(
+  north_south,
+  east_west,
+  *,
+  layout_seed,
+  move_seed,
+  first=0,
+  north_south_setup=None,
+  east_west_setup=None,
+):
+  """Run each policy on only its acting seat's canonical view."""
+  layout_rng = np.random.default_rng(layout_seed)
+  move_rngs = [np.random.default_rng(child) for child in np.random.SeedSequence(move_seed).spawn(2)]
+  layouts = judge.random_layouts(layout_seed)
+  for side, setup in enumerate((north_south_setup, east_west_setup)):
+    if setup is not None:
+      layouts[side::2] = setup.sample(layout_rng, 2)
+  game = judge.game_from_layouts(layouts, first=first)
+  teams = (north_south, east_west)
+  while not game.done:
+    side = game.turn % 2
+    policy = teams[side]
+    view = game.observe(history_limit=policy.history_length, canonical=True)
+    batched_view = {key: value[None] for key, value in view.items()}
+    legal = game.legal_actions(canonical=True)
+    actions = policy(batched_view, legal, np.array([0, len(legal)]), move_rngs[side])
+    game.step(int(actions[0]), canonical=True)
+  record = judge.record(game)
+  record["layouts"] = record["layouts"].tolist()
+  record["actions"] = record["actions"].tolist()
+  return game.winner, record
+
+
+def play_leg(
+  candidate, opponent, layouts, candidate_side, rng, *, diagnostics=None, max_quiet=None
+):
+  batch = Batch(len(layouts))
+  judge.reset_layouts(batch, layouts)
+  first = np.arange(len(layouts)) % SEATS
+  history = max(candidate.history_length, opponent.history_length)
+  while True:
+    observation = batch.observe(history_limit=history, canonical=True)
+    if diagnostics is not None:
+      np.maximum(max_quiet, observation["global"][:, 3], out=max_quiet)
+    active = observation["global"][:, 4] == 0
+    if not active.any():
+      result = batch.observe(history_limit=0)["global"]
+      winner = result[:, 5]
+      outcomes = np.where(winner < 0, 0, np.where(winner == candidate_side, 1, -1))
+      if diagnostics is not None:
+        diagnostics.quiet_limit_draws += int(np.count_nonzero((winner < 0) & (result[:, 3] == 70)))
+      return outcomes, result[:, 2]
+
+    ids, offsets = batch.legal_actions(canonical=True)
+    # canonical 首席编号是绝对首席减去当前席位，据此恢复绝对队伍。
+    actor_side = (first - observation["global"][:, 11]) % 2
+    candidate_rows = actor_side == candidate_side
+    actions = np.full(len(layouts), NO_ACTION, dtype=np.int32)
+    for policy, mask in ((candidate, candidate_rows), (opponent, ~candidate_rows)):
+      rows = np.flatnonzero(active & mask)
+      if rows.size:
+        obs_subset, ids_subset, offsets_subset = select_rows(observation, ids, offsets, rows)
+        actions[rows] = policy(obs_subset, ids_subset, offsets_subset, rng)
+    # 诊断单独补足公开历史，不改变策略实际收到的观测。
+    if diagnostics is not None:
+      rows = np.flatnonzero(candidate_rows & (actions >= 0))
+      if rows.size:
+        # 旧权重的历史窗口不足四步时，单独读取诊断所需的公开历史。
+        diagnostic_view = (
+          observation if history >= SEATS else batch.observe(history_limit=SEATS, canonical=True)
+        )
+        reversal_view = {key: diagnostic_view[key][rows] for key in ("cells", "history")}
+        diagnostics.candidate_moves += len(rows)
+        diagnostics.candidate_quiet_reversals += int(
+          np.count_nonzero(quiet_reversal_mask(reversal_view, actions[rows, None]))
+        )
+    batch.step(actions, canonical=True)
+
+
+@dataclass
+class _Diagnostics:
+  candidate_moves: int = 0
+  candidate_quiet_reversals: int = 0
+  quiet_limit_draws: int = 0
+
+
+def _result(outcomes):
+  wins = int(np.count_nonzero(outcomes > 0))
+  draws = int(np.count_nonzero(outcomes == 0))
+  losses = int(np.count_nonzero(outcomes < 0))
+  return {
+    "games": wins + draws + losses,
+    "wins": wins,
+    "draws": draws,
+    "losses": losses,
+    "score": (wins + 0.5 * draws) / (wins + draws + losses),
+  }
+
+
+def _sample_layouts(setup, count, rng):
+  sampled = np.asarray(setup.sample(rng, count))
+  if sampled.shape != (count, LAYOUT_SIZE) or sampled.dtype.kind not in "iu":
+    raise ValueError("setup policy must return one integer layout per seat")
+  if np.any((sampled < 0) | (sampled >= KINDS)):
+    raise ValueError("setup policy returned a piece outside the ruleset")
+  return sampled.astype(np.uint8, copy=False)
+
+
+def _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng):
+  """Return the two legs, keeping each custom setup with the policy that drew it."""
+  if candidate_setup is None and opponent_setup is None:
+    return layouts, layouts
+  first_leg = np.array(layouts, dtype=np.uint8, copy=True)
+  count = len(first_leg)
+  for side, setup in enumerate((candidate_setup, opponent_setup)):
+    if setup is None:
+      continue
+    sampled = _sample_layouts(setup, count * 2, setup_rng)
+    first_leg[:, side::2] = sampled.reshape(count, 2, LAYOUT_SIZE)
+  return first_leg, np.roll(first_leg, 1, axis=1)
+
+
+def evaluate(
+  candidate,
+  opponent,
+  *,
+  pairs,
+  batch_size,
+  seed,
+  candidate_setup=None,
+  opponent_setup=None,
+  shared_setup=None,
+  diagnostics=False,
+):
+  """Swap sides and keep the absolute first seat fixed within each pair."""
+  if pairs < 1 or batch_size < 1:
+    raise ValueError("pairs and batch-size must be positive")
+  team_setups = candidate_setup is not None or opponent_setup is not None
+  if shared_setup is not None and team_setups:
+    raise ValueError("shared setup is incompatible with team setup policies")
+  start = perf_counter()
+  # 阵型、两盘行棋、区间重采样各用独立随机流，互不影响采样序列。
+  layouts_rng, even_rng, odd_rng, interval_rng, setup_rng = [
+    np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(5)
+  ]
+  if shared_setup is not None:
+    shared_layouts = _sample_layouts(shared_setup, pairs * SEATS, setup_rng)
+    shared_layouts = shared_layouts.reshape(pairs, SEATS, LAYOUT_SIZE)
+  else:
+    layouts_seeds = layouts_rng.integers(np.iinfo(np.int64).max, size=pairs)
+  outcomes = np.empty((pairs, 2), dtype=np.int8)
+  lengths = np.empty((pairs, 2), dtype=np.int32)
+  report = _Diagnostics() if diagnostics else None
+  max_quiet = np.zeros((pairs, 2), dtype=np.int32) if diagnostics else None
+  for begin in range(0, pairs, batch_size):
+    stop = min(pairs, begin + batch_size)
+    if shared_setup is not None:
+      layouts = shared_layouts[begin:stop]
+      legs = (layouts, layouts)
+    else:
+      layouts = [judge.random_layouts(int(value)) for value in layouts_seeds[begin:stop]]
+      legs = _paired_layouts(layouts, candidate_setup, opponent_setup, setup_rng)
+    for side, (leg, rng) in enumerate(zip(legs, (even_rng, odd_rng))):
+      outcomes[begin:stop, side], lengths[begin:stop, side] = play_leg(
+        candidate,
+        opponent,
+        leg,
+        side,
+        rng,
+        diagnostics=report,
+        max_quiet=max_quiet[begin:stop, side] if diagnostics else None,
+      )
+
+  # 以整对对局为单位重采样，保留同阵型两盘之间的关联。
+  pair_scores = (outcomes.mean(axis=1) + 1) / 2
+  confidence = None
+  if pairs > 1:
+    resampled = np.empty(4_000)
+    for start_index in range(0, len(resampled), 128):
+      length = min(128, len(resampled) - start_index)
+      indices = interval_rng.integers(pairs, size=(length, pairs))
+      resampled[start_index : start_index + length] = pair_scores[indices].mean(axis=1)
+    confidence = np.quantile(resampled, (0.025, 0.975)).tolist()
+
+  result = {
+    "candidate": candidate.name,
+    "opponent": opponent.name,
+    "ruleset": RULESET,
+    "deployment": (
+      "paired_shared_setups"
+      if shared_setup is not None
+      else "paired_policy_setups"
+      if team_setups
+      else "engine_random"
+    ),
+    "pairs": pairs,
+    "seed": seed,
+    "batch_size": batch_size,
+    **_result(outcomes),
+    "paired_bootstrap_95": confidence,
+    "candidate_starts": _result(outcomes[np.arange(pairs), (np.arange(pairs) % batch_size) % 2]),
+    "candidate_moves_second": _result(
+      outcomes[np.arange(pairs), 1 - (np.arange(pairs) % batch_size) % 2]
+    ),
+    "plies": int(lengths.sum()),
+    "mean_plies_per_game": float(lengths.mean()),
+    "wall_seconds": perf_counter() - start,
+  }
+  if report is not None:
+    reversal_rate = report.candidate_quiet_reversals / max(report.candidate_moves, 1)
+    result["diagnostics"] = {
+      "candidate_moves": report.candidate_moves,
+      "candidate_quiet_reversals": report.candidate_quiet_reversals,
+      "candidate_quiet_reversal_rate": reversal_rate,
+      "quiet_limit_draws": report.quiet_limit_draws,
+      "median_max_quiet_plies": float(np.median(max_quiet)),
+    }
+  return result
+
+
+def evaluate_main(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--candidate", required=True, help="checkpoint path or named heuristic")
+  parser.add_argument(
+    "--opponent",
+    action="append",
+    default=[],
+    help="checkpoint path or named heuristic (repeat for several)",
+  )
+  parser.add_argument(
+    "--opponent-dir",
+    type=Path,
+    help="also evaluate the last immutable checkpoint_*.pt snapshots in this directory",
+  )
+  parser.add_argument("--opponent-count", type=int, default=3)
+  parser.add_argument("--candidate-setup", type=Path, help="setup policy for the candidate team")
+  parser.add_argument("--opponent-setup", type=Path, help="setup policy for each opponent team")
+  parser.add_argument(
+    "--shared-setup",
+    type=Path,
+    help="draw all four layouts once and keep their seats fixed across both legs",
+  )
+  parser.add_argument("--pairs", type=int, default=64)
+  parser.add_argument("--batch-size", type=int, default=32)
+  parser.add_argument("--seed", type=int, default=420142)
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--greedy", action="store_true", help="use argmax for checkpoints")
+  parser.add_argument(
+    "--candidate-temperature",
+    type=float,
+    help="checkpoint sampling temperature, zero for argmax; overrides --greedy",
+  )
+  parser.add_argument(
+    "--candidate-reversal-penalty",
+    type=float,
+    default=0.0,
+    help="subtract this many logits from an immediate quiet reversal",
+  )
+  parser.add_argument(
+    "--candidate-take-last-flag",
+    action="store_true",
+    help="take a legal capture of the opposing team's final revealed flag",
+  )
+  parser.add_argument(
+    "--diagnostics",
+    action="store_true",
+    help="report candidate quiet reversals and quiet-limit draws",
+  )
+  parser.add_argument("--output", type=Path, help="write JSON results")
+  args = parser.parse_args(argv)
+
+  opponents = args.opponent.copy()
+  if args.opponent_dir:
+    if args.opponent_count < 1:
+      parser.error("--opponent-count must be positive")
+    snapshots = latest_snapshots(args.opponent_dir, args.opponent_count)
+    if not snapshots:
+      parser.error(f"no immutable checkpoints in {args.opponent_dir}")
+    opponents.extend(str(path) for path in snapshots)
+  if not opponents:
+    parser.error("supply --opponent or --opponent-dir")
+  if args.shared_setup and (args.candidate_setup or args.opponent_setup):
+    parser.error("--shared-setup is incompatible with --candidate-setup or --opponent-setup")
+  candidate_setup = opponent_setup = shared_setup = None
+  if args.candidate_setup or args.opponent_setup or args.shared_setup:
+    from .agent import load_setup_policy
+
+    if args.candidate_setup:
+      candidate_setup = load_setup_policy(args.candidate_setup, args.device)
+    if args.opponent_setup:
+      opponent_setup = load_setup_policy(args.opponent_setup, args.device)
+    if args.shared_setup:
+      shared_setup = load_setup_policy(args.shared_setup, args.device)
+  try:
+    candidate = make_policy(
+      args.candidate,
+      args.device,
+      args.greedy and args.candidate_temperature is None,
+      temperature=1.0 if args.candidate_temperature is None else args.candidate_temperature,
+      reversal_penalty=args.candidate_reversal_penalty,
+      take_last_flag=args.candidate_take_last_flag,
+    )
+  except ValueError as error:
+    parser.error(str(error))
+  results = []
+  for spec in dict.fromkeys(opponents):
+    opponent = make_policy(spec, args.device, args.greedy)
+    result = evaluate(
+      candidate,
+      opponent,
+      pairs=args.pairs,
+      batch_size=args.batch_size,
+      seed=args.seed,
+      candidate_setup=candidate_setup,
+      opponent_setup=opponent_setup,
+      shared_setup=shared_setup,
+      diagnostics=args.diagnostics,
+    )
+    if args.candidate_setup or args.opponent_setup:
+      result["candidate_setup"] = str(args.candidate_setup) if args.candidate_setup else None
+      result["opponent_setup"] = str(args.opponent_setup) if args.opponent_setup else None
+    if args.shared_setup:
+      result["shared_setup"] = str(args.shared_setup)
+    result["checkpoint_sampling"] = "argmax" if args.greedy else "categorical"
+    if isinstance(candidate, CheckpointPolicy) and (
+      args.candidate_temperature is not None
+      or args.candidate_reversal_penalty
+      or args.candidate_take_last_flag
+    ):
+      result["candidate_inference"] = {
+        "temperature": candidate.temperature,
+        "reversal_penalty": candidate.reversal_penalty,
+        "take_last_flag": candidate.take_last_flag,
+      }
+      result["opponent_temperature"] = getattr(opponent, "temperature", None)
+      result.pop("checkpoint_sampling")
+    results.append(result)
+    print(json.dumps(result), flush=True)
+  if args.output:
+    write_json(args.output, results)
+
+
+def play_main(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--north-south", required=True, help="checkpoint or named policy")
+  parser.add_argument("--east-west", default="random", help="checkpoint or named policy")
+  parser.add_argument("--north-south-setup", type=Path)
+  parser.add_argument("--east-west-setup", type=Path)
+  sides = ("north_south", "east_west")
+  for side in sides:
+    option = side.replace("_", "-")
+    parser.add_argument(
+      f"--{option}-temperature",
+      type=float,
+      default=1.0,
+      help="checkpoint sampling temperature (0 chooses the top move)",
+    )
+    parser.add_argument(
+      f"--{option}-reversal-penalty",
+      type=float,
+      default=0.0,
+      help="subtract this score for reversing the seat's last quiet move",
+    )
+    parser.add_argument(
+      f"--{option}-take-last-flag",
+      action="store_true",
+      help="capture a revealed final enemy flag when legally reachable",
+    )
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--layout-seed", type=int, default=27)
+  parser.add_argument("--move-seed", type=int, default=71)
+  parser.add_argument("--first", type=int, choices=range(4), default=0)
+  parser.add_argument("--output", type=Path, required=True)
+  args = parser.parse_args(argv)
+
+  def load_setup(path):
+    if path is None:
+      return None
+    from .agent import load_setup_policy
+
+    return load_setup_policy(path, args.device)
+
+  try:
+    names = [getattr(args, side) for side in sides]
+    inference = [
+      {
+        key: getattr(args, f"{side}_{key}")
+        for key in ("temperature", "reversal_penalty", "take_last_flag")
+      }
+      for side in sides
+    ]
+    policies = [
+      make_policy(name, args.device, **options) for name, options in zip(names, inference)
+    ]
+    winner, record = play_game(
+      *policies,
+      layout_seed=args.layout_seed,
+      move_seed=args.move_seed,
+      first=args.first,
+      north_south_setup=load_setup(args.north_south_setup),
+      east_west_setup=load_setup(args.east_west_setup),
+    )
+    record["metadata"] = {
+      "title": "四暗军棋实战",
+      "teams": [Path(name).name for name in names],
+      "provenance": {
+        "policies": names,
+        "layout_seed": args.layout_seed,
+        "move_seed": args.move_seed,
+        "setups": [
+          str(path) if path else None for path in (args.north_south_setup, args.east_west_setup)
+        ],
+        "inference": inference,
+      },
+    }
+    write_json(args.output, record, ensure_ascii=False)
+  except (ValueError, OSError) as error:
+    parser.error(str(error))
+  print(json.dumps({"winner": winner, "plies": len(record["actions"]), "record": str(args.output)}))
+
+
+def main(argv=None):
+  """默认执行评估，play 子命令生成单局棋谱。"""
+  import sys
+
+  argv = list(sys.argv[1:] if argv is None else argv)
+  if argv and argv[0] == "play":
+    play_main(argv[1:])
+  else:
+    evaluate_main(argv[1:] if argv and argv[0] == "evaluate" else argv)
+
+
+if __name__ == "__main__":
+  main()

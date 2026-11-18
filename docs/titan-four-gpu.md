@@ -11,7 +11,7 @@
 ```sh
 cd ~/code/junqi
 PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
-export PYTHONPATH="$PWD/python:$PWD/build"
+export PYTHONPATH="$PWD/src:$PWD:$PWD/build"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
 RUN=runs/titan-four-20261113
@@ -20,19 +20,19 @@ START=runs/titan-fork-20261113/checkpoint_0012.pt
 
 card=0
 for opponent in greedy tactical strategic random; do
-  CUDA_VISIBLE_DEVICES="$card" "$PYTHON" -m junqi.training \
-    --device cuda --threads 1 --output-dir "$REPRO/pilot-$opponent" \
-    --resume "$START" --fork-opponent "$opponent" --updates 10 &
+  CUDA_VISIBLE_DEVICES="$card" "$PYTHON" -m junqi.move_train \
+  --device cuda --threads 1 --output-dir "$REPRO/pilot-$opponent" \
+  --resume "$START" --fork-opponent "$opponent" --updates 10 &
   card=$((card + 1))
 done
 wait
 
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_policy --output "$REPRO/setup.json" \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.setup_train --architecture tabular --output "$REPRO/setup.json" \
   --checkpoint "$REPRO/pilot-greedy/checkpoint_0022.pt" --opponent strategic \
   --device cuda --iterations 6 --pairs 128 --batch-size 128 --seed 20261115
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-"$PYTHON" -m torch.distributed.run --standalone --nproc-per-node=4 -m junqi.training \
+"$PYTHON" -m torch.distributed.run --standalone --nproc-per-node=4 -m junqi.move_train \
   --device cuda --threads 1 --output-dir "$REPRO/ddp-main" \
   --warm-start "$REPRO/pilot-greedy/checkpoint_0022.pt" \
   --opponent "$REPRO/pilot-strategic/checkpoint_0022.pt" --greedy-fraction .50 \
@@ -70,7 +70,7 @@ export CUDA_VISIBLE_DEVICES=0,1,2,3
 固定双方都使用第 28 次更新的行棋模型，训练后的布阵对随机布阵得分 64.3%（321 / 16 / 175，区间 60.0–68.5%），对训练前的手写先验得分 51.7%（254 / 21 / 237，区间 47.1–56.3%）。当前样本支持使用这套布阵，学习更新在先验基础上的净收益尚待确认。组合策略在另一批 512 局（种子 `650219`）中，对随机布阵的 `railguard` 得分 81.8%（362 / 114 / 36，区间 79.1–84.6%）。这些结果来自一条四卡训练主跑和程序对手，尚无真人对局数据。
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
   --candidate "$RUN/blueprint/move.pt" --candidate-setup "$RUN/blueprint/setup.json" \
   --opponent railguard --device cuda --pairs 256 --batch-size 256 --seed 650219 \
   --output "$RUN/blueprint/railguard-recheck.json"
@@ -82,11 +82,11 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
 
 ```sh
 BLUEPRINT="$RUN/blueprint"
-"$PYTHON" -m junqi.play \
+"$PYTHON" -m junqi.arena play \
   --north-south "$BLUEPRINT/move.pt" --north-south-setup "$BLUEPRINT/setup.json" \
   --east-west railguard --device cpu --layout-seed 113838 --move-seed 770221 \
   --output "$BLUEPRINT/replay.json"
-"$PYTHON" -m junqi.replay "$BLUEPRINT/replay.json" -o "$BLUEPRINT/replay.html"
+"$PYTHON" -m utils.replay "$BLUEPRINT/replay.json" -o "$BLUEPRINT/replay.html"
 ```
 
 ## 复盘后的推理改进
@@ -107,13 +107,13 @@ Titan 上用新种子 `247109` 和正式评测入口比较推理设置，每行 
 相同阵型的示例对局中，改进版在第 370 步获胜，最长无交战段从 43 步变为 35 步。按表中的条件，折返从 4 次变为 3 次。若同时计入两手之间发生交战或淘汰的折返，原版有 5 次，改进版有 11 次。这类折返是否有战术作用要逐局判断。
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluation \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
   --candidate "$BLUEPRINT/move.pt" --candidate-setup "$BLUEPRINT/setup.json" \
   --candidate-temperature .5 --candidate-reversal-penalty 1 --candidate-take-last-flag \
   --opponent railguard --opponent strategic --device cuda --pairs 256 --batch-size 256 \
   --seed 247109 --diagnostics --output "$RUN/inference-cli/recheck.json"
 
-"$PYTHON" -m junqi.play \
+"$PYTHON" -m junqi.arena play \
   --north-south "$BLUEPRINT/move.pt" --north-south-setup "$BLUEPRINT/setup.json" \
   --north-south-temperature .5 --north-south-reversal-penalty 1 --north-south-take-last-flag \
   --east-west railguard --device cpu --layout-seed 113838 --move-seed 770221 \
