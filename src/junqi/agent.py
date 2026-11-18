@@ -2,26 +2,23 @@
 
 import json
 import math
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from . import (
-  CELLS,
   KINDS,
   LAYOUT_SIZE,
   NO_ACTION,
   RULESET,
   SEATS,
   Kind,
-  Outcome,
   board,
   deployment_mask,
 )
 from .checkpoint import read_checkpoint, read_setup_checkpoint, write_json
-from .heuristics import HEURISTICS, choose_heuristic
+from .heuristics import HEURISTICS, HeuristicPolicy, last_flag_mask, quiet_reversal_mask
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
 HUMAN_LAYOUT_FORMAT = "junqi-human-layouts-v2"
@@ -96,40 +93,6 @@ def make_move_network(architecture="graph", **config):
   if architecture == "ataraxos":
     return AtaraxosMoveNet(**config)
   raise ValueError(f"unknown move architecture: {architecture}")
-
-
-@dataclass(frozen=True)
-class HeuristicPolicy:
-  name: str
-  history_length: int = 8
-
-  def __call__(self, observation, ids, offsets, rng):
-    return choose_heuristic(self.name, observation, ids, offsets, rng)
-
-
-def quiet_reversal_mask(observation, legal):
-  history = observation["history"]
-  indices = np.arange(history.shape[1])
-  if not len(indices):
-    return np.zeros(legal.shape, dtype=bool)
-  last_own = np.where(history[:, :, 0] == 0, indices, -1).max(axis=1)
-  rows = np.arange(len(legal))
-  previous = history[rows, last_own]
-  quiet = (history[:, :, 3] == Outcome.QUIET) & (history[:, :, 8] == 0)
-  quiet &= (history[:, :, 4:8] == -1).all(axis=2)
-  uninterrupted = ((indices < last_own[:, None]) | quiet).all(axis=1)
-  reverse = previous[:, 2].astype(np.int32) * CELLS + previous[:, 1]
-  empty = observation["cells"][rows, previous[:, 1], 1] == -1
-  return (
-    (legal == reverse[:, None]) & (legal >= 0) & ((last_own >= 0) & uninterrupted & empty)[:, None]
-  )
-
-
-def _last_flag_mask(observation, legal):
-  cells = observation["cells"][np.arange(len(legal))[:, None], legal % CELLS]
-  one_enemy_left = observation["global"][:, 7:10:2].sum(axis=1) == 1
-  enemy = (cells[:, :, 1] == 1) | (cells[:, :, 1] == 3)
-  return (legal >= 0) & enemy & (cells[:, :, 3] == Kind.FLAG) & one_enemy_left[:, None]
 
 
 class CheckpointPolicy:
@@ -234,7 +197,7 @@ class CheckpointPolicy:
         else:
           logits = logits / min(self.temperature, torch.finfo(logits.dtype).max) - noise
       if self.take_last_flag:
-        finish = torch.as_tensor(_last_flag_mask(observation, padded), device=self.device)
+        finish = torch.as_tensor(last_flag_mask(observation, padded), device=self.device)
         logits = logits.masked_fill(finish, torch.inf)
       return legal.gather(1, logits.argmax(dim=1, keepdim=True)).squeeze(1).cpu().numpy()
 
@@ -254,6 +217,38 @@ def make_policy(
     reversal_penalty=reversal_penalty,
     take_last_flag=take_last_flag,
   )
+
+
+def softmax(scores, temperature=1.0):
+  """将单行评分转换为概率，供策略分析和价值显示共用。"""
+  scores = np.asarray(scores, dtype=np.float64)
+  with np.errstate(over="ignore"):
+    weights = np.exp((scores - scores.max()) / temperature)
+  return weights / weights.sum()
+
+
+def analyze_policy(policy, observation, ids, offsets, temperature=1.0):
+  """统一策略分析接口；展示层只接收评分、动作概率与可选价值。"""
+  value = None
+  if policy is None:
+    scores = np.zeros(len(ids), dtype=np.float64)
+  elif isinstance(policy, HeuristicPolicy):
+    scores = policy.score_actions(observation, ids, offsets)
+  else:
+    _, padded_scores, value = policy.predict(observation, ids, offsets)
+    valid = np.arange(padded_scores.shape[1])[None] < np.diff(offsets)[:, None]
+    scores = padded_scores[valid]
+  probabilities = np.empty(len(ids), dtype=np.float64)
+  for begin, end in zip(offsets[:-1], offsets[1:]):
+    if begin == end:
+      continue
+    row = scores[begin:end]
+    if isinstance(policy, HeuristicPolicy):
+      best = row == row.max()
+      probabilities[begin:end] = best / best.sum()
+    else:
+      probabilities[begin:end] = softmax(row, temperature or 1.0)
+  return scores, probabilities, value
 
 
 # 布阵策略：公共几何、表格先验、神经解码和原方向阵型池。
@@ -279,7 +274,22 @@ def masked_probabilities(logits, choices):
   return weights / weights.sum(axis=-1, keepdims=True)
 
 
-class SetupPolicy:
+class _SetupSampler:
+  """布阵策略共用单席采样、四席打包与 JSON 读取接口。"""
+
+  def sample(self, rng, count=None):
+    layouts, _, _ = self._draw(rng, 1 if count is None else count)
+    return layouts[0] if count is None else layouts
+
+  def sample_layouts(self, rng, count):
+    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
+
+  @classmethod
+  def load(cls, path):
+    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+class SetupPolicy(_SetupSampler):
   """Independent masked logits at each slot, with a random left/right reflection.
 
   The mask conditions each draw on the complete prefix and guarantees that the
@@ -340,15 +350,6 @@ class SetupPolicy:
     layouts[reflected] = draws[reflected][:, mirror]
     return layouts, draws, masks
 
-  def sample(self, rng, count=None):
-    """Sample one seat-local layout or an array of shape [count, 25]."""
-    layouts, _, _ = self._draw(rng, 1 if count is None else count)
-    return layouts[0] if count is None else layouts
-
-  def sample_layouts(self, rng, count):
-    """Sample one independent deployment per seat in each game."""
-    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
-
   def save(self, path):
     write_json(
       path,
@@ -358,10 +359,6 @@ class SetupPolicy:
         "logits": self.logits.tolist(),
       },
     )
-
-  @classmethod
-  def load(cls, path):
-    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
 
   @classmethod
   def from_data(cls, data):
@@ -374,7 +371,7 @@ class SetupPolicy:
     return cls(data.get("logits"))
 
 
-class AtaraxosSetupPolicy:
+class AtaraxosSetupPolicy(_SetupSampler):
   """Place seat-local pieces causally using the engine's deployment masks."""
 
   def __init__(self, model, device="cpu"):
@@ -421,13 +418,6 @@ class AtaraxosSetupPolicy:
       layouts[reflected] = draws[reflected][:, mirror]
       return layouts, draws, masks
 
-  def sample(self, rng, count=None):
-    layouts, _, _ = self._draw(rng, 1 if count is None else count)
-    return layouts[0] if count is None else layouts
-
-  def sample_layouts(self, rng, count):
-    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
-
   @classmethod
   def load(cls, path, device="cpu"):
     from .networks import AtaraxosSetupNet
@@ -438,7 +428,7 @@ class AtaraxosSetupPolicy:
     return cls(model, device)
 
 
-class HumanLayoutPolicy:
+class HumanLayoutPolicy(_SetupSampler):
   """Uniform over distinct layouts in their original recorded orientations."""
 
   def __init__(self, layouts):
@@ -462,9 +452,6 @@ class HumanLayoutPolicy:
     layouts = self.layouts[rng.integers(len(self.layouts), size=size)]
     return layouts[0] if count is None else layouts
 
-  def sample_layouts(self, rng, count):
-    return self.sample(rng, count * SEATS).reshape(count, SEATS, LAYOUT_SIZE)
-
   @classmethod
   def from_data(cls, data):
     if (
@@ -474,10 +461,6 @@ class HumanLayoutPolicy:
     ):
       raise ValueError("incompatible human layout format or ruleset")
     return cls(data.get("layouts"))
-
-  @classmethod
-  def load(cls, path):
-    return cls.from_data(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 # 按文件协议加载布阵；基础策略和 JSON 阵型池不依赖 PyTorch。

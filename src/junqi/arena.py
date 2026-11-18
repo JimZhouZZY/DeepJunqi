@@ -9,8 +9,9 @@ from time import perf_counter
 import numpy as np
 
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
-from .agent import CheckpointPolicy, make_policy, quiet_reversal_mask, select_rows
+from .agent import CheckpointPolicy, make_policy, select_rows
 from .checkpoint import latest_snapshots, write_json
+from .heuristics import quiet_reversal_mask
 
 
 def play_game(

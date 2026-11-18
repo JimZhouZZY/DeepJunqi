@@ -43,6 +43,25 @@ struct Observation {
   bool operator==(const Observation &) const = default;
 };
 
+using KindDistribution = std::array<double, kKindCount>;
+using PublicProbabilities = std::array<KindDistribution, kCells>;
+
+// 公开局面资料不含动作评分、棋子价值或策略权重，可供不同决策器共用。
+struct PublicPosition {
+  std::array<Piece, kCells> pieces{};
+  std::array<int, kCells> tokens{};
+  PublicProbabilities probabilities{};
+  std::span<const std::int16_t> history;
+  std::vector<std::array<int, kCells>> own_positions;
+};
+
+PublicProbabilities
+position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cells,
+                       std::span<const std::uint16_t> support = {});
+PublicPosition public_position(std::span<const std::int16_t, kCells * kCellFeatures> cells,
+                               const PublicProbabilities &probabilities,
+                               std::span<const std::int16_t> history);
+
 Observation observe(const PlayerView &view, std::size_t history_limit = 40, bool canonical = false);
 Observation observe(const Game &game, Seat viewer, std::size_t history_limit = 40,
                     bool canonical = false);

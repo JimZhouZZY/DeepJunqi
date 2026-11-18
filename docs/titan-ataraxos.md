@@ -44,7 +44,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 "$PYTHON" -m torch.distributed.run --standalone \
 `--resume` 恢复同一配置和优化器状态，行棋应保留原来的四个进程。用更新后的冻结阵型或对手开下一轮时，布阵用 `--initial`，行棋用 `--warm-start`，写入新的目录。行棋检查点的 `latest.pt` 含优化器状态，可以恢复。评测和对弈均接受新旧行棋检查点和新旧布阵文件。
 
 ```sh
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluate \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
   --candidate "$RUN/move-pilot/checkpoint_0024.pt" --opponent "$BASE/move.pt" \
   --opponent railguard --device cuda --pairs 128 --batch-size 128 --seed 2026111397 \
   --diagnostics --output "$RUN/eval-move-final.json"
@@ -90,7 +90,7 @@ HUMAN="$RUN/human-layouts"
   --train-output "$HUMAN/train.json" --holdout-output "$HUMAN/holdout.json" \
   --report "$HUMAN/import-report.json" --seed 2026111398
 
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.evaluate \
+CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
   --candidate "$RUN/move-continuation/latest.pt" --opponent "$BASE/move.pt" \
   --shared-setup "$HUMAN/holdout.json" --device cuda --pairs 64 --batch-size 64 \
   --seed 2026111399 --diagnostics --output "$RUN/eval-human-recheck.json"

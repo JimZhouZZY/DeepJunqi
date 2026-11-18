@@ -22,8 +22,8 @@ from .agent import (
   masked_probabilities,
   setup_geometry,
 )
+from .arena import play_leg
 from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
-from .evaluate import play_leg
 from .networks import AtaraxosSetupNet
 
 

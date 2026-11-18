@@ -60,6 +60,10 @@ struct Piece {
   auto operator<=>(const Piece &) const = default;
 };
 
+// 裁判与公开战术推演共用移动规则；mover 只描述当前假设的行棋子。
+std::bitset<kCells> movement_destinations(std::span<const Piece, kCells> position, Cell source,
+                                          Piece mover, bool use_engineer = true);
+
 struct State {
   std::array<Piece, kCells> board{};
   std::array<bool, kSeats> alive{true, true, true, true};
@@ -75,6 +79,19 @@ struct State {
 };
 
 enum class Outcome : std::uint8_t { Quiet, AttackerWins, DefenderWins, BothRemoved };
+
+constexpr Outcome combat_outcome(Kind attacker, Kind defender) {
+  if (attacker == Kind::Bomb || defender == Kind::Bomb) {
+    return Outcome::BothRemoved;
+  }
+  if (defender == Kind::Flag || (defender == Kind::Mine && attacker == Kind::Engineer)) {
+    return Outcome::AttackerWins;
+  }
+  if (attacker == defender) {
+    return Outcome::BothRemoved;
+  }
+  return attacker > defender ? Outcome::AttackerWins : Outcome::DefenderWins;
+}
 
 // Events contain only information shared by all seats in ruleset four-dark-v1.
 struct Event {

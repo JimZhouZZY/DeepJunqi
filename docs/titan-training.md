@@ -43,7 +43,7 @@ B=runs/titan-strategic-reproduction
 评测每对使用相同阵型和先手，交换候选队伍席位。默认按策略概率采样，胜、和、负记 1、0.5、0 分，按配对计算区间。训练和评测只给模型当前席位的可见输入。
 
 ```sh
-"$PYTHON" -m junqi.evaluate --candidate "$B/latest.pt" \
+"$PYTHON" -m junqi.arena --candidate "$B/latest.pt" \
   --opponent random --opponent greedy --opponent tactical --opponent strategic \
   --opponent "$A/latest.pt" --pairs 128 --batch-size 128 --seed 420142 \
   --device cuda --output "$B/eval-final.json"

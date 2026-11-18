@@ -11,6 +11,7 @@ from threading import Thread
 import numpy as np
 
 from junqi import SEATS, Game, judge, transform_action
+from junqi.agent import make_policy
 from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
 
 
@@ -116,6 +117,23 @@ class ScenarioTests(unittest.TestCase):
 
 
 class WebTests(unittest.TestCase):
+  def test_strong_policy_supports_analysis_and_play_without_network_values(self):
+    app = Workbench([("strong", "强启发式", make_policy("strong")), ("random", "随机策略", None)])
+    state = app.create({"mode": "watch", "seat": 0, "north_south": "strong", "east_west": "strong"})
+    for ply in range(4):
+      analysis = app.update(state["id"], "analysis", {"ply": ply})
+      self.assertIsNone(analysis["value"])
+      decision = app.get(state["id"]).decision
+      best = {
+        transform_action(int(action), analysis["seat"])
+        for action, probability in zip(decision.actions, decision.probabilities)
+        if probability > 0
+      }
+      state = app.update(state["id"], "advance", {"ply": ply})
+      self.assertEqual(state["ply"], ply + 1)
+      event = state["history"][-1]
+      self.assertIn(event[1] * len(state["cells"]) + event[2], best)
+
   def setUp(self):
     self.policy = RankedPolicy()
     self.app = Workbench([("model-1", "测试策略", self.policy), ("random", "随机策略", None)])

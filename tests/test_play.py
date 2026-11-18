@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from junqi import judge
 from junqi.agent import SetupPolicy, make_policy
-from junqi.evaluate import main, play_game
+from junqi.arena import main, play_game
 
 
 class PlayTests(unittest.TestCase):

@@ -15,7 +15,7 @@ from threading import Lock
 import numpy as np
 
 from junqi import CELLS, RULESET, SEATS, Game, board, judge, transform_action
-from junqi.agent import CheckpointPolicy
+from junqi.agent import CheckpointPolicy, analyze_policy, make_policy, softmax
 from utils.replay import annotations
 
 _STATIC = {
@@ -51,13 +51,6 @@ def _observed_quiet(quiet, alpha):
   if alpha == 1:
     return float(quiet)
   return _QUIET_LIMIT * (1.0 - (1.0 - quiet / _QUIET_LIMIT) ** alpha)
-
-
-def _softmax(logits, temperature=1.0):
-  logits = np.asarray(logits, dtype=np.float64)
-  with np.errstate(over="ignore"):
-    weights = np.exp((logits - logits.max()) / temperature)
-  return weights / weights.sum()
 
 
 @dataclass(frozen=True)
@@ -214,23 +207,20 @@ class Session:
       return self.decision
     actions = self.game.legal_actions(canonical=True)
     value = expected_value = None
-    if policy is None:
-      logits = np.zeros(len(actions))
-    else:
-      view = self.game.observe(history_limit=policy.history_length, canonical=True)
-      if self.quiet_urgency_alpha != 1:
-        phase = view["global"].astype(np.float32)
-        phase[3] = _observed_quiet(int(phase[3]), self.quiet_urgency_alpha)
-        view["global"] = phase
-      _, logits, outcome = policy.predict(view, actions, np.array([0, len(actions)]))
-      logits = logits[0, : len(actions)]
+    view = self.game.observe(history_limit=getattr(policy, "history_length", 0), canonical=True)
+    if self.quiet_urgency_alpha != 1:
+      phase = view["global"].astype(np.float32)
+      phase[3] = _observed_quiet(int(phase[3]), self.quiet_urgency_alpha)
+      view["global"] = phase
+    logits, probabilities, outcome = analyze_policy(
+      policy, view, actions, np.array([0, len(actions)]), self.temperature
+    )
+    if outcome is not None:
       if outcome.ndim == 2:
-        value = _softmax(outcome[0])[::-1].tolist()
+        value = softmax(outcome[0])[::-1].tolist()
         expected_value = value[0] - value[2]
       else:
         expected_value = float(outcome[0])
-    # For a greedy policy, show the model distribution at T=1 alongside its top move.
-    probabilities = _softmax(logits, self.temperature or 1.0)
     order = np.argsort(-logits, kind="stable")
     self.decision = Decision(actions, probabilities, order, value, expected_value)
     return self.decision
@@ -555,7 +545,7 @@ def main():
     parser.error("threads must be positive and port must be between 0 and 65535")
 
   models = []
-  labels = {"随机策略"}
+  labels = {"随机策略", "强启发式"}
   try:
     if args.model or (args.layouts and args.layouts.suffix.lower() != ".json"):
       import torch
@@ -568,8 +558,9 @@ def main():
         parser.error("each --model needs a distinct label and checkpoint path (LABEL=PATH)")
       labels.add(label)
       models.append((f"model-{index}", label, CheckpointPolicy(Path(path), args.device)))
+    models.append(("strong", "强启发式", make_policy("strong")))
     models.append(("random", "随机策略", None))
-    if any(policy is not None and policy.requires_piece_support for _, _, policy in models):
+    if any(getattr(policy, "requires_piece_support", False) for _, _, policy in models):
       if "piece_support" not in Game().observe(history_limit=0):
         parser.error("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
     setup, label = None, "随机合法布阵"

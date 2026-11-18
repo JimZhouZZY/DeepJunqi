@@ -39,6 +39,13 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `board()` returns public topology as coordinates, terrain IDs, undirected road and rail edge lists, deployment cell IDs and the four cell permutations for clockwise quarter turns. Observations and moves use absolute coordinates by default. `canonical=True` on `observe`, `legal_actions`, `legal_mask`, and `step` puts the viewer at north and rotates seat IDs, including the winner parity and eliminated-seat bitmask. Use the same convention for all of those calls in a policy loop.
 
+策略可通过以下接口取得局面资料与规则查询结果，动作评分与选招由 Python 策略完成：
+
+- `position_info(cells, piece_support=None, history=None)`：接收当前行棋席位的 canonical 观测，返回独立的 `owners`、`kinds`、`tokens`、`probabilities` 和 `own_positions` 数组。概率结合候选身份与库存约束；历史位置仅从连续静默后缀重建。
+- `position_moves(owners, seat)`：返回形状为 `(2, CELLS, CELLS)` 的可达矩阵，分别假设普通可动棋子和工兵从每个起点出发，用于局面副本上的规则查询。实际合法动作仍按本席棋种和回合筛选。
+- `combat_outcomes()`：返回 `(KINDS, KINDS)` 的原生战果表，行列分别对应进攻方和防守方棋种，取值为 `Outcome`。
+- `rail_paths()`：返回原生棋盘的普通铁路射线，形状为 `(CELLS, 射线数上限, 射线长度上限)`，不足部分以 `CELLS` 填充。
+
 ## Actions
 
 `action_id(src, dst)` packs a move as `src * CELLS + dst`. `decode_action` returns `(src, dst)`. `transform_action` rotates an ID by an integer number of clockwise quarter turns. Encoding a move supplies an ID for a pair of cells. Query the current game to check legality.

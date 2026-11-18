@@ -15,8 +15,12 @@ from _junqi import (
   Game,
   action_id,
   board,
+  combat_outcomes,
   decode_action,
   deployment_mask,
+  position_info,
+  position_moves,
+  rail_paths,
   transform_action,
 )
 
@@ -66,6 +70,10 @@ __all__ = [
   "Outcome",
   "action_id",
   "board",
+  "position_info",
+  "position_moves",
+  "combat_outcomes",
+  "rail_paths",
   "decode_action",
   "deployment_mask",
   "transform_action",

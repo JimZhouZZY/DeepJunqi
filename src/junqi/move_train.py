@@ -18,6 +18,7 @@ from torch.nn.parallel import DistributedDataParallel
 from junqi import CELLS, NO_ACTION, SEATS, Batch, judge
 from junqi.agent import (
   make_move_network,
+  make_policy,
   pad_legal,
   sample_actions,
   subset_legal,
@@ -34,7 +35,7 @@ from junqi.checkpoint import (
   rng_state,
   save_progress,
 )
-from junqi.heuristics import HEURISTICS, choose_heuristic
+from junqi.heuristics import HEURISTICS
 
 
 @dataclass(frozen=True)
@@ -283,6 +284,9 @@ def collect(
   profile=None,
 ):
   """Freeze one policy for one batch of complete games, with no mid-episode resets."""
+  opponent = opponent if opponent is not None else make_policy(config.opponent, device=device)
+  if imitation and teacher is None:
+    teacher = make_policy(config.teacher, device=device)
   # 一轮固定采样策略，整批棋局结束后再更新网络。
   batch = Batch(config.envs, seed=int(rng.integers(2**63, dtype=np.int64)))
   if setup is not None:
@@ -340,11 +344,7 @@ def collect(
         opponent_ids, opponent_offsets = subset_legal(ids, offsets, opponent_rows)
         if profile is not None:
           profile.mark("legal_packing")
-        actions[opponent_rows] = (
-          opponent(opponent_obs, opponent_ids, opponent_offsets, rng)
-          if opponent is not None
-          else choose_heuristic(config.opponent, opponent_obs, opponent_ids, opponent_offsets, rng)
-        )
+        actions[opponent_rows] = opponent(opponent_obs, opponent_ids, opponent_offsets, rng)
         if profile is not None:
           profile.mark("teacher_or_opponent")
 
@@ -372,17 +372,12 @@ def collect(
         behavior = None
         outcome_probs = None
         if imitation:
-          if teacher is None:
-            selected = choose_heuristic(
-              config.teacher, learner_obs, learner_ids, learner_offsets, rng
-            )
-          else:
-            teacher_obs = (
-              subset_observation(obs, learner_rows)
-              if history_limit != config.history_limit
-              else learner_obs
-            )
-            selected = teacher(teacher_obs, learner_ids, learner_offsets, rng)
+          teacher_obs = (
+            subset_observation(obs, learner_rows)
+            if history_limit != config.history_limit
+            else learner_obs
+          )
+          selected = teacher(teacher_obs, learner_ids, learner_offsets, rng)
           indices = np.argmax(legal == selected[:, None], axis=1)
           logprobs = np.zeros(len(indices), dtype=np.float32)
           if profile is not None:
@@ -823,14 +818,10 @@ def run_workers(args, workers):
   )
   optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
   update, plies = 0, 0
-  opponent, setup, teacher = None, None, None
-  if config.opponent not in HEURISTICS or config.teacher not in HEURISTICS:
-    from junqi.agent import make_policy
-
-    if config.opponent not in HEURISTICS:
-      opponent = make_policy(config.opponent, device=device)
-    if config.teacher not in HEURISTICS:
-      teacher = make_policy(config.teacher, device=device)
+  # 教师和对手均使用统一接口，由策略自身声明历史长度。
+  opponent = make_policy(config.opponent, device=device)
+  teacher = make_policy(config.teacher, device=device) if config.imitation_updates else None
+  setup = None
   if config.setup_policy:
     from junqi.agent import load_setup_policy
 

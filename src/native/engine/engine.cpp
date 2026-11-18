@@ -80,19 +80,6 @@ bool can_complete(std::span<const Cell> cells,
          either >= remaining[kind_index(Kind::Mine)] + remaining[kind_index(Kind::Bomb)] + flag;
 }
 
-constexpr Outcome combat(Kind attacker, Kind defender) {
-  if (attacker == Kind::Bomb || defender == Kind::Bomb) {
-    return Outcome::BothRemoved;
-  }
-  if (defender == Kind::Flag || (defender == Kind::Mine && attacker == Kind::Engineer)) {
-    return Outcome::AttackerWins;
-  }
-  if (attacker == defender) {
-    return Outcome::BothRemoved;
-  }
-  return attacker > defender ? Outcome::AttackerWins : Outcome::DefenderWins;
-}
-
 constexpr std::uint16_t kind_bit(Kind kind) {
   return static_cast<std::uint16_t>(1U << kind_index(kind));
 }
@@ -110,8 +97,8 @@ constexpr auto combat_support(bool attacker_survives) {
     const auto removed = static_cast<Kind>(i);
     for (std::size_t j = 0; j < kKindCount; ++j) {
       const auto survivor = static_cast<Kind>(j);
-      if (attacker_survives ? combat(survivor, removed) == Outcome::AttackerWins
-                            : combat(removed, survivor) == Outcome::DefenderWins) {
+      if (attacker_survives ? combat_outcome(survivor, removed) == Outcome::AttackerWins
+                            : combat_outcome(removed, survivor) == Outcome::DefenderWins) {
         result[1U << i] |= kind_bit(survivor);
       }
     }
@@ -322,16 +309,16 @@ Game Game::from_position(const State &state) {
   return game;
 }
 
-std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
+std::bitset<kCells> movement_destinations(std::span<const Piece, kCells> position, Cell source,
+                                          Piece piece, bool use_engineer) {
   const auto &topology = Board::get();
-  const Piece piece = state_.board[source];
   std::bitset<kCells> result;
   if (!movable(piece.kind) || topology.terrain[source] == Terrain::Headquarters) {
     return result;
   }
 
   auto mark = [&](Cell cell) {
-    const Seat owner = state_.board[cell].seat;
+    const Seat owner = position[cell].seat;
     if (owner == kNoSeat) {
       result.set(cell);
       return true;
@@ -371,6 +358,10 @@ std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
     }
   }
   return result;
+}
+
+std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
+  return movement_destinations(state_.board, source, state_.board[source], use_engineer);
 }
 
 bool Game::has_move(Seat seat) const {
@@ -508,7 +499,8 @@ void Game::apply(Move move) {
   Event event;
   event.actor = attacker.seat;
   event.move = move;
-  event.outcome = defender.seat == kNoSeat ? Outcome::Quiet : combat(attacker.kind, defender.kind);
+  event.outcome =
+    defender.seat == kNoSeat ? Outcome::Quiet : combat_outcome(attacker.kind, defender.kind);
   history_.push_back(event);
   auto &recorded = history_.back();
 

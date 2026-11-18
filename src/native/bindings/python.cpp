@@ -326,6 +326,122 @@ PYBIND11_MODULE(_junqi, module) {
   module.attr("LAYOUT_SIZE") = kLayoutSize;
   module.attr("MAX_HISTORY") = kMaxHistory;
   module.attr("NO_ACTION") = kNoAction;
+  module.def("rail_paths", [] {
+    const auto &rays = Board::get().rays;
+    std::size_t width = 0, length = 0;
+    for (const auto &paths : rays) {
+      width = std::max(width, paths.size());
+      for (const auto &path : paths) {
+        length = std::max(length, path.size());
+      }
+    }
+    py::array_t<std::int16_t> result(
+      {py::ssize_t(kCells), static_cast<py::ssize_t>(width), static_cast<py::ssize_t>(length)});
+    std::fill_n(result.mutable_data(), result.size(), kCells);
+    for (std::size_t cell = 0; cell < kCells; ++cell) {
+      for (std::size_t ray = 0; ray < rays[cell].size(); ++ray) {
+        std::copy(rays[cell][ray].begin(), rays[cell][ray].end(), result.mutable_data(cell, ray));
+      }
+    }
+    return result;
+  });
+  module.def(
+    "position_info",
+    [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> cells,
+       py::object support, py::object events) {
+      if (cells.ndim() != 2 || cells.shape(0) != kCells || cells.shape(1) != kCellFeatures) {
+        throw py::value_error("cells must have shape (CELLS, 8)");
+      }
+      py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast> masks;
+      std::span<const std::uint16_t> candidates;
+      if (!support.is_none()) {
+        masks = decltype(masks)::ensure(support);
+        if (!masks || masks.ndim() != 1 || masks.shape(0) != kCells) {
+          throw py::value_error("piece support must have shape (CELLS,)");
+        }
+        candidates = {masks.data(), static_cast<std::size_t>(masks.size())};
+      }
+      py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> history;
+      std::span<const std::int16_t> previous;
+      if (!events.is_none()) {
+        history = decltype(history)::ensure(events);
+        if (!history || history.ndim() != 2 || history.shape(1) != kEventFeatures) {
+          throw py::value_error("history must have shape (N, 10)");
+        }
+        previous = {history.data(), static_cast<std::size_t>(history.size())};
+      }
+      PublicPosition position;
+      {
+        py::gil_scoped_release release;
+        const std::span<const std::int16_t, kCells * kCellFeatures> view(cells.data(),
+                                                                         kCells * kCellFeatures);
+        position = public_position(view, position_probabilities(view, candidates), previous);
+      }
+      py::array_t<double> probabilities({kCells, int(kKindCount)});
+      py::array_t<std::int16_t> owners(kCells), kinds(kCells);
+      for (Cell cell = 0; cell < kCells; ++cell) {
+        owners.mutable_at(cell) = visible_seat(position.pieces[cell].seat);
+        kinds.mutable_at(cell) =
+          position.pieces[cell].kind == Kind::Unknown ? -1 : int(position.pieces[cell].kind);
+        std::copy(position.probabilities[cell].begin(), position.probabilities[cell].end(),
+                  probabilities.mutable_data(cell));
+      }
+      py::array_t<int> repeats(
+        {static_cast<py::ssize_t>(position.own_positions.size()), py::ssize_t(kCells)});
+      for (std::size_t row = 0; row < position.own_positions.size(); ++row) {
+        std::copy(position.own_positions[row].begin(), position.own_positions[row].end(),
+                  repeats.mutable_data(row));
+      }
+      py::dict result;
+      result["owners"] = std::move(owners);
+      result["kinds"] = std::move(kinds);
+      result["tokens"] = copy_vector<int>(position.tokens);
+      result["probabilities"] = std::move(probabilities);
+      result["own_positions"] = std::move(repeats);
+      return result;
+    },
+    py::arg("cells"), py::arg("piece_support") = py::none(), py::arg("history") = py::none());
+  module.def(
+    "position_moves",
+    [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> owners, Seat seat) {
+      if (owners.ndim() != 1 || owners.shape(0) != kCells || seat >= kSeats) {
+        throw py::value_error("expected cell owners and a valid moving seat");
+      }
+      std::array<Piece, kCells> position;
+      for (Cell cell = 0; cell < kCells; ++cell) {
+        const int owner = owners.at(cell);
+        if (owner < -1 || owner >= kSeats) {
+          throw py::value_error("invalid piece owner");
+        }
+        position[cell] = {owner < 0 ? kNoSeat : static_cast<Seat>(owner), Kind::Unknown};
+      }
+      py::array_t<bool> result({2, kCells, kCells});
+      {
+        py::gil_scoped_release release;
+        for (int engineer = 0; engineer < 2; ++engineer) {
+          for (Cell source = 0; source < kCells; ++source) {
+            const auto targets = movement_destinations(
+              position, source, {seat, engineer ? Kind::Engineer : Kind::Platoon});
+            for (Cell target = 0; target < kCells; ++target) {
+              result.mutable_data()[engineer * kCells * kCells + source * kCells + target] =
+                targets[target];
+            }
+          }
+        }
+      }
+      return result;
+    },
+    py::arg("owners"), py::arg("seat"));
+  module.def("combat_outcomes", [] {
+    py::array_t<std::int16_t> result({int(kKindCount), int(kKindCount)});
+    for (std::size_t attacker = 0; attacker < kKindCount; ++attacker) {
+      for (std::size_t defender = 0; defender < kKindCount; ++defender) {
+        result.mutable_at(attacker, defender) =
+          int(combat_outcome(static_cast<Kind>(attacker), static_cast<Kind>(defender)));
+      }
+    }
+    return result;
+  });
   module.def(
     "action_id",
     [](py::handle src, py::handle dst) {

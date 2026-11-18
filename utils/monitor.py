@@ -12,8 +12,8 @@ from time import monotonic, sleep
 import torch
 
 from junqi.agent import load_setup_policy, make_policy
+from junqi.arena import evaluate
 from junqi.checkpoint import latest_snapshots, write_json
-from junqi.evaluate import evaluate
 
 _SHANGHAI = timezone(timedelta(hours=8))
 

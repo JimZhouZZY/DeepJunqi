@@ -7,11 +7,50 @@ import torch
 from torch.nn import functional as F
 
 from junqi import NO_ACTION, Batch
-from junqi.agent import pad_legal, sample_actions, tensor_observation
+from junqi.agent import analyze_policy, make_policy, pad_legal, sample_actions, tensor_observation
+from junqi.heuristics import HEURISTICS, HeuristicPolicy
 from junqi.networks import PolicyValueNet
 
 
 class PolicyTests(unittest.TestCase):
+  def test_builtin_analysis_and_choice_share_one_policy_interface(self):
+    batch = Batch(3, seed=19)
+    observation = batch.observe(history_limit=32, canonical=True)
+    original_ids, original_offsets = batch.legal_actions(canonical=True)
+    ids = np.concatenate((original_ids[: original_offsets[1]], original_ids[original_offsets[2] :]))
+    offsets = np.array([0, original_offsets[1], original_offsets[1], len(ids)], dtype=np.int64)
+    for name in HEURISTICS:
+      policy = make_policy(name)
+      self.assertIsInstance(policy, HeuristicPolicy)
+      scores, probabilities, value = analyze_policy(policy, observation, ids, offsets)
+      self.assertIsNone(value)
+      actions = policy(observation, ids, offsets, np.random.default_rng(23))
+      self.assertEqual(actions[1], NO_ACTION)
+      for row in (0, 2):
+        begin, end = offsets[row : row + 2]
+        self.assertAlmostEqual(probabilities[begin:end].sum(), 1.0)
+        selected = np.flatnonzero(ids[begin:end] == actions[row])[0] + begin
+        self.assertGreater(probabilities[selected], 0.0)
+      self.assertTrue(np.isfinite(scores).all())
+
+  def test_neural_analysis_unpacks_only_valid_actions(self):
+    ids = np.array([7, 9, 12], dtype=np.int32)
+    offsets = np.array([0, 2, 2, 3])
+
+    class Prediction:
+      def predict(self, observation, ids, offsets):
+        return (
+          pad_legal(ids, offsets),
+          np.array([[1.0, 2.0], [0.0, -np.inf], [3.0, -np.inf]]),
+          np.array([0.1, 0.2, 0.3]),
+        )
+
+    scores, probabilities, value = analyze_policy(Prediction(), {}, ids, offsets)
+    np.testing.assert_array_equal(scores, [1.0, 2.0, 3.0])
+    self.assertAlmostEqual(probabilities[:2].sum(), 1.0)
+    self.assertEqual(probabilities[-1], 1.0)
+    np.testing.assert_array_equal(value, [0.1, 0.2, 0.3])
+
   @classmethod
   def setUpClass(cls):
     torch.set_num_threads(1)
