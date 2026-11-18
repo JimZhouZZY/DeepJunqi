@@ -5,7 +5,7 @@
 将裁判棋谱导出为单个 HTML 文件，然后用浏览器打开。页面提供单步、连续播放、进度跳转、裁判视角和四个席位的可见视角。示例使用 Titan 冻结的行棋模型对阵均匀随机合法走法的实际对局，双方均为合法随机布阵。
 
 ```sh
-python -m utils.replay   examples/replays/ai-vs-random.json -o build/ai-vs-random.html
+python -m utils.replay utils/assets/replays/ai-vs-random.json -o build/ai-vs-random.html
 ```
 
 自己的棋谱可用同一命令导出。输入是 `junqi.judge.record(game)` 或 `record_at(batch, index)` 的 JSON 形式，将其中的 NumPy 数组用 `.tolist()` 转成列表即可。可选的 `metadata` 字段支持标题、队名、起始步和关键步注释。导出的 HTML 包含裁判掌握的完整棋谱，四暗视角用于复盘展示。
