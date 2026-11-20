@@ -214,7 +214,7 @@ python -m utils.elo --models runs/demo/a.pt runs/demo/b.pt runs/demo/c.pt --outp
 
 列表首个模型固定为 1500 分，其余分数根据整批胜、和、负统一拟合。默认每组对战 8 对、共 16 盘，`--pairs` 可调整对数。结果为本联赛中的相对 Elo。
 
-`--device cuda` 使用 GPU，支持时自动采用 BF16；`--parallel 2` 并行运行两组比赛，`--setup` 可指定共用阵型池。每组赛果立即保存，中断后用原命令加 `--resume` 续赛，最终输出 `ratings.json` 和 `ratings.md`。
+`--device cuda` 使用 GPU，支持时自动采用 BF16，默认以 4 个进程并行对战；CPU 默认使用 1 个进程。`--parallel` 可调整并发数，`--setup` 可指定共用阵型池。每组赛果立即保存，中断后用原命令加 `--resume` 续赛，最终输出 `ratings.json` 和 `ratings.md`。
 
 ## 相关文档
 

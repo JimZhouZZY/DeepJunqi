@@ -165,6 +165,9 @@ def run(args):
 
   from junqi import RULESET, networks
 
+  # 小批次 GPU 推理由独立进程并发推进，CPU 对局默认串行。
+  if args.parallel is None:
+    args.parallel = 4 if args.device == "cuda" else 1
   if min(args.pairs, args.parallel) < 1:
     raise ValueError("pairs and parallel must be positive")
   paths = [path.resolve() for path in args.models]
@@ -279,7 +282,7 @@ def main(argv=None):
   parser.add_argument("--pairs", type=int, default=8, help="每组换边对局的对数，一对为两盘")
   parser.add_argument("--setup", type=Path, help="所有对局共用的阵型池或布阵权重")
   parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-  parser.add_argument("--parallel", type=int, default=1, help="并行对战进程数，每个进程独立采样")
+  parser.add_argument("--parallel", type=int, help="并行对战进程数，默认 CUDA 为 4、CPU 为 1")
   parser.add_argument("--resume", action="store_true")
   parser.add_argument("--output", type=Path, required=True)
   args = parser.parse_args(argv)
