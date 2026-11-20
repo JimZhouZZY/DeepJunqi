@@ -228,4 +228,5 @@ python -m utils.elo --models runs/demo/a.pt runs/demo/b.pt runs/demo/c.pt --outp
 | [Titan 基础训练](docs/titan-training.md) | 环境、短跑和断点恢复 |
 | [四卡基础策略](docs/titan-four-gpu.md) | 图网络、自博弈、布阵与推理实验 |
 | [Ataraxos 训练](docs/titan-ataraxos.md) | Transformer、人类阵型、持续训练和评测交接 |
+| [Elo 评测记录](docs/elo.md) | 代表权重采样、联赛设置、评分曲线与对战结果 |
 | [CUDA 采样原型](docs/cuda-rollout.md) | 构建、CPU 裁判一致性验证与测速 |
