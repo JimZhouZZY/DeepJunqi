@@ -721,11 +721,12 @@ void Game::apply(Move move) {
       (event.outcome == Outcome::BothRemoved || event.outcome == Outcome::AttackerWins)) {
     reveal_flag(defender.seat);
   }
-  // 普通子力无法到达的合法终点才足以证明工兵身份；不读取对手的隐藏等级。
-  update_piece_support(event, reveal_engineer, defender.seat);
   if (defender.kind == Kind::Flag) {
+    // 先记录夺旗退场，避免把已经被夺的军旗重新推断到另一座大本营。
     eliminate(defender.seat, EliminationReason::FlagCaptured, event);
   }
+  // 普通子力无法到达的合法终点才足以证明工兵身份；不读取对手的隐藏等级。
+  update_piece_support(event, reveal_engineer, defender.seat);
 
   ++state_.ply;
   state_.quiet_plies = event.outcome == Outcome::Quiet ? state_.quiet_plies + 1 : 0;

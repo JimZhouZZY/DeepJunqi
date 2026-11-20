@@ -54,6 +54,7 @@ flowchart TB
     layouts["import_layouts.py<br/>JQL 解码、类别筛选、去重与镜像分组切分"]
     cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     monitor["monitor.py<br/>定期评测、报告与快照保留"]
+    elo["elo.py<br/>模型列表单循环与 Elo 拟合<br/>配对换边、逐场保存与断点续赛"]
     titan["titan/human_eval.sh<br/>固定对手面板、里程碑复验与互斥锁"]
     benchmark["benchmarks/benchmark.cpp<br/>CPU 推进、观测与分支测速<br/>benchmarks/benchmark_cuda_rollout.py<br/>CPU/GPU 与模型采样对照"]
     build["build_cuda.sh<br/>构建 CUDA 共享库"]
@@ -64,6 +65,7 @@ flowchart TB
     cuda --> rollout
     titan --> monitor
     monitor --> arena & agent & checkpoint
+    elo --> arena & agent & checkpoint
     benchmark --> batch & cuda & agent & move_train
     build --> rollout
   end
@@ -201,6 +203,18 @@ python -m junqi.arena --candidate runs/demo/train/latest.pt --opponent random --
 python -m junqi.arena --candidate strong --opponent railguard --pairs 8 --seed 42
 python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --imitation-updates 1 --opponent strong --envs 4 --updates 2 --device cpu
 ```
+
+## Elo
+
+输入模型权重列表，所有模型互相进行配对换边对战：
+
+```sh
+python -m utils.elo --models runs/demo/a.pt runs/demo/b.pt runs/demo/c.pt --output runs/demo/elo
+```
+
+列表首个模型固定为 1500 分，其余分数根据整批胜、和、负统一拟合。默认每组对战 8 对、共 16 盘，`--pairs` 可调整对数。结果为本联赛中的相对 Elo。
+
+`--device cuda` 使用 GPU，支持时自动采用 BF16；`--parallel 2` 并行运行两组比赛，`--setup` 可指定共用阵型池。每组赛果立即保存，中断后用原命令加 `--resume` 续赛，最终输出 `ratings.json` 和 `ratings.md`。
 
 ## 相关文档
 
