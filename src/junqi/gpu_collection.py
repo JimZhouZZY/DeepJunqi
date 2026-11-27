@@ -63,7 +63,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
   # Consume the same setup RNG calls as the CPU collector.
   rng.integers(2**63, dtype=np.int64)
   layouts = setup.sample_layouts(rng, config.envs)
-  rng.permutation(config.envs)
+  trainer.assign_opponents(config, rng)
   first = np.arange(config.envs) % SEATS
   batch = CudaBatch(
     layouts, first, history_limit=config.history_limit, device=device,
@@ -121,7 +121,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
 
   relative_winner = state[:, 5]
   winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
-  quiet_draw = (winner < 0) & (state[:, 3] == 70)
+  quiet_draw = (winner < 0) & (state[:, 3] == trainer.QUIET_LIMIT)
   quiet_fraction = (pieces.astype(np.float32) / trainer.INITIAL_PIECES) * quiet_draw
   rollout.finish(winner, quiet_fraction)
   rollout.frame_lengths = frame_lengths
