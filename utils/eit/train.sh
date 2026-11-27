@@ -13,17 +13,18 @@ flock -n 9
 
 export PYTHONPATH="$release/src:$release:$release/build"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
-export NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=1
+export NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=0
 
 launch=(
   "$python" -u -m torch.distributed.run --standalone --nproc-per-node=8 -m junqi.move_train
   --device cuda --threads 1 --output-dir "$output" --updates 0 --stop-file "$stop"
-  --latest-every 2 --checkpoint-every 8 --snapshot-weights-only
+  --latest-every 2 --checkpoint-every 4 --snapshot-weights-only
 )
 fresh=(
-  --architecture ataraxos --history-limit 64 --precision bf16
+  --architecture ataraxos --width 384 --transformer-depth 8 --transformer-heads 8
+  --history-limit 64 --precision bf16 --fused-adam
   --cuda-judge-library "$release/build-cuda/libjunqi_cuda_rollout.so"
-  --seed 2026112701 --envs 768 --minibatch 1024 --epochs 1
+  --seed 2026112701 --envs 1536 --minibatch 2048 --epochs 1
   --setup-policy "$run/inputs/train.json" --random-setup-fraction 0
   --greedy-fraction 0 --imitation-updates 0
   --quiet-draw-penalty .5 --quiet-draw-penalty-basis remaining-pieces

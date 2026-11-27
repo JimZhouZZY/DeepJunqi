@@ -27,7 +27,7 @@ python utils/benchmarks/benchmark_cuda_rollout.py --library build-cuda/libjunqi_
 
 ## EIT 长跑与 Titan 评测
 
-在 EIT 构建 `sm_80` 共享库，并将 CPU 扩展放在同一代码版本的 `build/` 下。八卡启动脚本读取运行目录下的 `inputs/train.json`，将 64 步纯自博弈写入 `trainer/obs64/`。同一目录保留初始权重、最近的完整训练状态，以及每八次更新保存的推理权重。之后重新运行脚本可从该目录的 `latest.pt` 恢复。
+在 EIT 构建 `sm_80` 共享库，并将 CPU 扩展放在同一代码版本的 `build/` 下。八卡启动脚本读取运行目录下的 `inputs/train.json`，将 64 步纯自博弈写入 `trainer/obs64/`。每卡每轮完成 1,536 局，PPO 小批次为每卡 2,048 条样本，使用融合 Adam 和 NCCL P2P。目录保留初始权重、最近的完整训练状态，以及每四次更新保存的推理权重。之后重新运行脚本可从该目录的 `latest.pt` 恢复。
 
 ```bash
 NVCC=/usr/local/cuda/bin/nvcc CUDA_ARCH=sm_80 bash utils/build_cuda.sh
