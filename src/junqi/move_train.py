@@ -37,7 +37,7 @@ from junqi.checkpoint import (
   save_progress,
 )
 from junqi.heuristics import HEURISTICS
-from junqi.networks import DEFAULT_ATARAXOS_HISTORY
+from junqi.networks import DEFAULT_ATARAXOS_HISTORY, _AtaraxosQuietDrawNet
 
 INITIAL_PIECES = SEATS * LAYOUT_SIZE
 QUIET_LIMIT = 70
@@ -999,7 +999,12 @@ def run_workers(args, workers):
   )
   rng = np.random.default_rng(seed)
   torch.manual_seed(seed)
-  model = make_move_network(**move_config(config)).to(device)
+  network = move_config(config)
+  if config.quiet_draw_penalty:
+    network.pop("architecture")
+    model = _AtaraxosQuietDrawNet(**network).to(device)
+  else:
+    model = make_move_network(**network).to(device)
   if saved is not None or warm is not None:
     model.load_state_dict((saved if saved is not None else warm)["model"])
   if config.quiet_draw_penalty:
