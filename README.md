@@ -158,7 +158,7 @@ python -m junqi.move_train --output-dir runs/demo/train --device cpu --envs 4 --
 python -m junqi.move_train --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
 ```
 
-使用 Ataraxos 行棋网络时选择 `--architecture ataraxos`，通过 `--device` 指定训练设备：
+使用 Ataraxos 行棋网络时选择 `--architecture ataraxos`，通过 `--device` 指定训练设备。默认读取最近 64 步，可用 `--history-limit 128` 使用最大窗口。
 
 ```sh
 python -m junqi.move_train --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8

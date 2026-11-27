@@ -16,9 +16,11 @@ class AtaraxosMoveTests(unittest.TestCase):
   def test_default_encoder_has_classic_scale(self):
     model = AtaraxosMoveNet()
     self.assertEqual(
-      (model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 128)
+      (model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 64)
     )
-    self.assertEqual(model.cell_projection.in_features, 307)
+    self.assertEqual(model.cell_projection.in_features, 179)
+    extended = AtaraxosMoveNet(width=16, depth=1, heads=2, history_length=128)
+    self.assertEqual(extended.cell_projection.in_features, 307)
     with self.assertRaisesRegex(ValueError, "invalid history length"):
       AtaraxosMoveNet(history_length=129)
     count = sum(parameter.numel() for parameter in model.parameters())

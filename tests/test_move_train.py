@@ -26,6 +26,13 @@ from junqi.move_train import (
 
 
 class TrainingTests(unittest.TestCase):
+  def test_ataraxos_fresh_history_default_and_explicit_limit(self):
+    command = ["move_train", "--output-dir", "unused", "--architecture", "ataraxos"]
+    for overrides, expected in (([], 64), (["--history-limit", "128"], 128)):
+      with patch.object(sys, "argv", command + overrides):
+        config = resolved_config(move_train.parse_args(), saved=None)
+      self.assertEqual(config.history_limit, expected)
+
   def test_team_targets_are_from_acting_seat_even_if_eliminated(self):
     # Seat 2 could already be eliminated by game 0's final move. Its earlier
     # decisions have the same target as seat 0's, since their team won.

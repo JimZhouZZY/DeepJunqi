@@ -9,6 +9,9 @@ from torch.nn import functional as F
 from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, SEATS, board
 
 
+DEFAULT_ATARAXOS_HISTORY = 64
+
+
 # 轻量图网络：格点消息传递、公开历史与队伍价值。
 def _adjacency():
   topology = board()
@@ -161,7 +164,7 @@ class AtaraxosMoveNet(nn.Module):
   Optional per-cell kind support is derived by the engine for this seat only.
   """
 
-  def __init__(self, *, width=384, history_length=128, depth=8, heads=8):
+  def __init__(self, *, width=384, history_length=DEFAULT_ATARAXOS_HISTORY, depth=8, heads=8):
     super().__init__()
     if width < 8 or heads < 1 or width % heads or depth < 1:
       raise ValueError("require depth and heads >= 1 and width >= 8 divisible by heads")

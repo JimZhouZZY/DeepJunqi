@@ -36,6 +36,7 @@ from junqi.checkpoint import (
   save_progress,
 )
 from junqi.heuristics import HEURISTICS
+from junqi.networks import DEFAULT_ATARAXOS_HISTORY
 
 
 @dataclass(frozen=True)
@@ -715,7 +716,7 @@ def resolved_config(args, saved, warm=None):
   if saved is None and source_architecture == "ataraxos":
     settings.update(
       width=384,
-      history_limit=MAX_HISTORY,
+      history_limit=DEFAULT_ATARAXOS_HISTORY,
       minibatch=64,
       epochs=1,
       lr=1e-4,
@@ -1046,7 +1047,7 @@ def parse_args():
   for field in fields(Config):
     default = getattr(defaults, field.name)
     default_help = (
-      f"{default} (graph) or {MAX_HISTORY} (Ataraxos)"
+      f"{default} (graph) or {DEFAULT_ATARAXOS_HISTORY} (Ataraxos, up to {MAX_HISTORY})"
       if field.name == "history_limit"
       else default
     )
