@@ -255,12 +255,23 @@ __device__ inline bool update_support(DeviceGame &game, const DeviceEvent &event
 // 真值只用于裁判决定是否轮到该席。候选收缩只依赖公开占位和各席已有候选。
 __device__ inline bool has_move_and_update_support(DeviceGame &game, const DeviceBoard &board,
                                                    int seat, bool &consistent) {
+  // 已公开移动的棋子若仍有合法首步，轮到该席不会对任何暗子产生新的约束。
+  // 每次都重新检查占位、移动标记、大本营和相邻格，不依赖缓存的棋子身份。
+  const int witness = game.movable_witness[seat];
+  if (witness < cells && game.moved[witness] &&
+      legal_detail::has_open_neighbor(game, board, seat, witness)) {
+    return true;
+  }
   int possible[seats]{no_cell, no_cell, no_cell, no_cell};
   unsigned unresolved = ((1u << seats) - 1) & ~(1u << seat);
   bool has_move = false;
   for (int source = 0; source < cells; ++source) {
     if (!legal_detail::has_open_neighbor(game, board, seat, source)) {
       continue;
+    }
+    if (game.moved[source]) {
+      game.movable_witness[seat] = source;
+      return true;
     }
     has_move |= legal_detail::movable_source(game, board, seat, source);
     for (int viewer = 0; viewer < seats; ++viewer) {
@@ -355,6 +366,7 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
     game.kind[target] = attacker;
     game.moved[target] = 1;
     game.known_engineer[target] = reveal_engineer;
+    game.movable_witness[attacker_seat] = target;
   } else if (result == both_removed) {
     clear_piece(game, target);
   }

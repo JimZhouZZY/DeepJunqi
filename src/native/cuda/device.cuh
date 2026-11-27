@@ -26,6 +26,7 @@ struct DeviceGame {
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];
   unsigned short support[seats][cells];
   unsigned char remaining[seats][seats][kind_count];
+  unsigned char movable_witness[seats];
   unsigned char alive[seats], revealed_flags[seats], turn, first, done;
   int winner, ply, quiet_plies;
   DeviceEvent events[history_capacity];

@@ -39,6 +39,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
     game.revealed_flags[seat] = no_cell;
+    game.movable_witness[seat] = no_cell;
     for (int viewer = 0; viewer < seats; ++viewer) {
       for (int kind = 0; kind < kind_count; ++kind) {
         game.remaining[viewer][seat][kind] = board.inventory[kind];
