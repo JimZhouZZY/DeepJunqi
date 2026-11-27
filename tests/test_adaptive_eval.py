@@ -45,13 +45,15 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
     expected = expected_opponents[update - 1]
     assert manifest["opponent"] == expected
     outcomes = [1] * scores[update - 1] + [0] * (args.pairs * 2 - scores[update - 1])
-    return [{
-      "outcomes": np.reshape(outcomes, (2, args.pairs)).tolist(),
-      "plies": [[50] * args.pairs] * 2,
-      "max_quiet": [[6] * args.pairs] * 2,
-      "diagnostics": dict(candidate_moves=500, candidate_quiet_reversals=25, quiet_limit_draws=0),
-      "wall_seconds": 1.0,
-    }]
+    return [
+      {
+        "outcomes": np.reshape(outcomes, (2, args.pairs)).tolist(),
+        "plies": [[50] * args.pairs] * 2,
+        "max_quiet": [[6] * args.pairs] * 2,
+        "diagnostics": dict(candidate_moves=500, candidate_quiet_reversals=25, quiet_limit_draws=0),
+        "wall_seconds": 1.0,
+      }
+    ]
 
   def interrupted(*args):
     raise RuntimeError("interrupted")
@@ -71,7 +73,7 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
     if update > 2:
       source = add_checkpoint(update)
       adaptive_eval._run(args)
-    row, = adaptive_eval._read(completed(update))
+    (row,) = adaptive_eval._read(completed(update))
     assert row["strong_win_streak"] == streak
   frozen = report_dir / "frozen" / source.name
   assert frozen.read_bytes() == source.read_bytes()
@@ -81,7 +83,7 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
   expected_opponents.append(str(frozen))
   add_checkpoint(7)
   adaptive_eval._run(args)
-  row, = adaptive_eval._read(completed(7))
+  (row,) = adaptive_eval._read(completed(7))
   assert row["games"] == 20 and row["opponent_update"] == 6
   assert row["wins"] == 16 and row["win_rate"] == 0.8
   assert row["score"] == 0.9 and row["paired_bootstrap_95"]

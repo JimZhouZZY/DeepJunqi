@@ -18,7 +18,6 @@ from junqi.arena import _Diagnostics, _result, _sample_layouts, play_leg
 from junqi.checkpoint import latest_snapshots, write_json
 from utils.elo import file_hash
 
-
 SHANGHAI = timezone(timedelta(hours=8))
 STABLE_SNAPSHOTS = 3
 STRONG = "strong"
@@ -186,8 +185,7 @@ def _summarize(shards, args, rng):
       samples[begin:end] = values[indices].mean(axis=1)
     intervals = np.quantile(samples, [0.025, 0.975], axis=0).T.tolist()
   totals = {
-    key: sum(shard["diagnostics"][key] for shard in shards)
-    for key in asdict(_Diagnostics())
+    key: sum(shard["diagnostics"][key] for shard in shards) for key in asdict(_Diagnostics())
   }
   totals.update(
     candidate_quiet_reversal_rate=(
@@ -323,7 +321,9 @@ def main(argv=None):
   parser.add_argument("--devices", nargs="+", default=["cpu"])
   args = parser.parse_args(argv)
   if min(args.pairs, args.batch_size, args.history_length, args.workers) < 1 or args.seed < 0:
-    parser.error("pairs, batch-size, history-length and workers must be positive. seed must be nonnegative")
+    parser.error(
+      "pairs, batch-size, history-length and workers must be positive. seed must be nonnegative"
+    )
   args.report_dir = args.report_dir.resolve()
   args.run_dir = args.run_dir.resolve()
   args.setup = args.setup.resolve()
