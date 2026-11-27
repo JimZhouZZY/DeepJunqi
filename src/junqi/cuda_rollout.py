@@ -9,6 +9,7 @@ import torch
 from junqi import CELLS, KINDS, LAYOUT_SIZE, SEATS
 
 HISTORY_CAPACITY = 128
+DEFAULT_LEGAL_WIDTH = 640
 _LEGACY_HISTORY_CAPACITY = 64
 _P = ctypes.c_void_p
 _I = ctypes.c_int
@@ -60,7 +61,7 @@ class CudaBatch:
     first=None,
     *,
     history_limit=32,
-    legal_width=512,
+    legal_width=DEFAULT_LEGAL_WIDTH,
     device="cuda",
     library="build-cuda/libjunqi_cuda_rollout.so",
   ):

@@ -27,7 +27,7 @@ flowchart TB
     rollout --> legal & board
   end
 
-  subgraph python["src/junqi：9 个核心文件"]
+  subgraph python["src/junqi：策略与训练"]
     api["__init__.py<br/>Game、Batch、规则常量与枚举"]
     judge["judge.py<br/>裁判真值、阵型、重放与分支接口"]
     networks["networks.py<br/>PolicyValueNet、AtaraxosMoveNet、AtaraxosSetupNet<br/>网络层、前向计算与布阵增量解码"]
@@ -35,6 +35,8 @@ flowchart TB
     heuristic["heuristics.py<br/>random、greedy、tactical、strategic、railguard<br/>strong：战果分支、回吃、保旗与路径评分<br/>统一历史需求、动作评分与推理规则"]
     checkpoint["checkpoint.py<br/>权重、Adam、随机状态与断点恢复<br/>快照协议、原子文件和 JSON 写入"]
     move_train["move_train.py<br/>行棋采样、回报、PPO、模仿、DDP 与计时"]
+    gpu_collection["gpu_collection.py<br/>CUDA 自博弈、轨迹收集"]
+    cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     setup_train["setup_train.py<br/>神经网络和表格布阵训练"]
     arena["arena.py<br/>单局与批量对弈、棋谱生成<br/>配对换边、置信区间与折返诊断"]
 
@@ -43,6 +45,8 @@ flowchart TB
     agent --> networks & heuristic & checkpoint
     heuristic --> api
     move_train --> agent & checkpoint
+    move_train --> gpu_collection
+    gpu_collection --> cuda --> rollout
     setup_train --> networks & agent & arena & checkpoint
     arena --> agent & judge & checkpoint
   end
@@ -52,18 +56,20 @@ flowchart TB
     replay["replay.py<br/>棋谱校验、逐帧重建与独立 HTML 导出"]
     assets["assets/replay_viewer.html / assets/replays/<br/>离线回放模板与示范棋谱<br/>assets/web_ui/index.html / style.css / app.js<br/>在线页面、样式和棋盘交互"]
     layouts["import_layouts.py<br/>JQL 解码、类别筛选、去重与镜像分组切分"]
-    cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     monitor["monitor.py<br/>定期评测、报告与快照保留"]
+    adaptive["adaptive_eval.py<br/>留出阵型配对评测与冻结对手"]
     elo["elo.py<br/>模型列表单循环与 Elo 拟合<br/>配对换边、逐场保存与断点续赛"]
-    titan["titan/human_eval.sh<br/>固定对手面板、里程碑复验与互斥锁"]
+    titan["titan/<br/>固定对手面板、里程碑与 EIT 配对评测"]
+    eit["eit/train.sh<br/>八卡纯自博弈与断点恢复"]
     benchmark["benchmarks/benchmark.cpp<br/>CPU 推进、观测与分支测速<br/>benchmarks/benchmark_cuda_rollout.py<br/>CPU/GPU 与模型采样对照"]
     build["build_cuda.sh<br/>构建 CUDA 共享库"]
 
     web --> agent & judge & replay & assets
     replay --> judge & assets
     layouts --> agent & checkpoint
-    cuda --> rollout
-    titan --> monitor
+    titan --> monitor & adaptive
+    adaptive --> arena & checkpoint
+    eit --> move_train
     monitor --> arena & agent & checkpoint
     elo --> arena & agent & checkpoint
     benchmark --> batch & cuda & agent & move_train
