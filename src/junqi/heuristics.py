@@ -520,12 +520,14 @@ class _StrongEvaluator:
 def _strong_scores(observations, ids, offsets):
   scores = np.empty(len(ids), dtype=np.float64)
   supports = observations.get("piece_support")
+  inventories = observations.get("remaining_inventory")
   for row, (begin, end) in enumerate(zip(offsets[:-1], offsets[1:])):
     if begin == end:
       continue
     history = observations["history"][row]
     info = position_info(
-      observations["cells"][row], None if supports is None else supports[row], history
+      observations["cells"][row], None if supports is None else supports[row], history,
+      None if inventories is None else inventories[row],
     )
     evaluator = _StrongEvaluator(info, history)
     scores[begin:end] = [evaluator.score(action) for action in ids[begin:end]]

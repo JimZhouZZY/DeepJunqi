@@ -10,8 +10,8 @@ import numpy as np
 import torch
 
 from junqi import NO_ACTION, RULESET, SEATS, judge, transform_action
+from utils.cuda_rollout import HISTORY_CAPACITY as HISTORY_RING
 
-HISTORY_RING = 64
 OBSERVATION_DTYPES = {
   "cells": torch.int16,
   "history": torch.int16,

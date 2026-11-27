@@ -1,19 +1,26 @@
 """Checks for the board-token move encoder and categorical team value."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 
-from junqi import KINDS, NO_ACTION, Batch
-from junqi.agent import pad_legal, sample_actions, tensor_observation
+from junqi import KINDS, NO_ACTION, Batch, Game
+from junqi.agent import CheckpointPolicy, pad_legal, sample_actions, tensor_observation
 from junqi.networks import AtaraxosMoveNet
 
 
 class AtaraxosMoveTests(unittest.TestCase):
   def test_default_encoder_has_classic_scale(self):
     model = AtaraxosMoveNet()
-    self.assertEqual((model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 32))
+    self.assertEqual(
+      (model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 128)
+    )
+    self.assertEqual(model.cell_projection.in_features, 307)
+    with self.assertRaisesRegex(ValueError, "invalid history length"):
+      AtaraxosMoveNet(history_length=129)
     count = sum(parameter.numel() for parameter in model.parameters())
     self.assertGreater(count, 14_000_000)
     self.assertLess(count, 15_000_000)
@@ -51,6 +58,38 @@ class AtaraxosMoveTests(unittest.TestCase):
     for parameter in model.parameters():
       self.assertIsNotNone(parameter.grad)
       self.assertTrue(parameter.grad.isfinite().all())
+
+  def test_frozen_32_step_model_can_use_shared_128_step_observation(self):
+    rng = np.random.default_rng(17)
+    game = Game(seed=42)
+    for _ in range(128):
+      game.step(int(rng.choice(game.legal_actions())))
+    short = game.observe(history_limit=32, canonical=True)
+    long = game.observe(history_limit=128, canonical=True)
+    ids = game.legal_actions(canonical=True)
+    offsets = np.array([0, len(ids)])
+    old = AtaraxosMoveNet(width=16, depth=1, heads=2, history_length=32)
+    saved = {
+      "model_config": {
+        "architecture": "ataraxos",
+        "width": 16,
+        "depth": 1,
+        "heads": 2,
+        "history_length": 32,
+      },
+      "history_limit": 32,
+      "model": old.state_dict(),
+    }
+    with TemporaryDirectory() as directory:
+      path = Path(directory) / "frozen.pt"
+      torch.save(saved, path)
+      frozen = CheckpointPolicy(path, "cpu")
+      self.assertEqual(frozen.history_length, 32)
+      for short_input, long_input in zip(
+        frozen.predict(short, ids, offsets),
+        frozen.predict(long, ids, offsets),
+      ):
+        np.testing.assert_array_equal(short_input, long_input)
 
 
 if __name__ == "__main__":

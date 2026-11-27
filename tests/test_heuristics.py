@@ -64,6 +64,25 @@ class StrongHeuristicTests(unittest.TestCase):
       self.assertTrue(np.all(totals <= np.array(INVENTORY) + 1e-6), totals)
       self.assertAlmostEqual(totals[Kind.FLAG], 1.0, places=6)
 
+  def test_known_casualty_bounds_probabilities_and_rotates_with_owner(self):
+    game = Game(seed=0)
+    game.step(action_id(0, 126))
+    game.step(action_id(30, 4))
+
+    view = judge.observe_for(game, 0, history_limit=0)
+    inventory = view["remaining_inventory"]
+    self.assertEqual(inventory[1, Kind.BRIGADE], 1)
+    probabilities = position_info(
+      view["cells"], view["piece_support"], remaining_inventory=inventory
+    )["probabilities"]
+    np.testing.assert_allclose(probabilities.sum(axis=1), view["cells"][:, 1] >= 0)
+    self.assertLessEqual(probabilities[view["cells"][:, 1] == 1, Kind.BRIGADE].sum(), 1.000001)
+
+    absolute = judge.observe_for(game, 1, history_limit=0)
+    canonical = judge.observe_for(game, 1, history_limit=0, canonical=True)
+    np.testing.assert_array_equal(canonical["remaining_inventory"],
+                                  np.roll(absolute["remaining_inventory"], -1, axis=0))
+
   def test_bomb_capture_of_a_known_flag_is_prioritized(self):
     view = observation([(51, 0, Kind.BOMB), (56, 1, Kind.FLAG)])
     values = scores(view, (51, 46), (51, 56))

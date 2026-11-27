@@ -1031,6 +1031,17 @@ void identity_inventory() {
   require_rejected([&] { constrain_inventory(support, cells); },
                    "inventory contradiction must be rejected");
 
+  // Two unresolved pieces can jointly occupy both one-copy ranks.
+  const auto leaders = std::uint16_t(bit(Kind::Marshal) | bit(Kind::Army));
+  support[30] = support[31] = leaders;
+  support[32] = leaders | bit(Kind::Company);
+  support[33] = leaders | bit(Kind::Engineer) | bit(Kind::Bomb);
+  support[34] = bit(Kind::Platoon);
+  constrain_inventory(support, cells);
+  require(support[30] == leaders && support[31] == leaders && support[32] == bit(Kind::Company) &&
+            support[33] == (bit(Kind::Engineer) | bit(Kind::Bomb)),
+          "a saturated pair must remove both ranks from candidates outside that pair");
+
   auto state = fixture();
   state.board[4] = {0, Kind::Platoon};
   for (Cell cell : {35, 40, 45}) {
@@ -1088,6 +1099,10 @@ void certain_identity_deductions() {
   for (Seat owner = 0; owner < kSeats; ++owner) {
     auto state = fixture();
     state.turn = owner;
+    const Cell available_engineer = sector_cell(owner, 0, 0);
+    state.board[available_engineer] = {owner, Kind::Engineer};
+    state.moved.set(available_engineer);
+    state.known_engineer.set(available_engineer);
     auto game = Game::from_position(state);
     const Cell flag = sector_cell(owner, 5, 1);
     for (Seat viewer = 0; viewer < kSeats; ++viewer) {
@@ -1159,6 +1174,52 @@ void certain_identity_deductions() {
       }
     }
   }
+}
+
+void public_capture_and_turn_deductions() {
+  const auto bit = [](Kind kind) { return std::uint16_t(1U << static_cast<unsigned>(kind)); };
+
+  // A bomb hitting the observer's own mine is known privately. Another bomb taking an
+  // unrevealed flag is public evidence even though both pieces disappear in the collision.
+  auto state = fixture();
+  state.turn = 1;
+  state.board[80] = {1, Kind::Bomb};
+  state.board[81] = {2, Kind::Mine};
+  state.board[21] = {1, Kind::Bomb};
+  state.board[28] = {0, Kind::Company};
+  auto game = Game::from_position(state);
+  for (const auto move : {Move{80, 81}, Move{89, 84}, Move{119, 114}, Move{29, 24}}) {
+    game.step(action_id(move));
+  }
+  require(game.piece_support(2)[26] != bit(Kind::Flag) &&
+            (game.piece_support(2)[26] & bit(Kind::Flag)),
+          "the attacked headquarters must be an unrevealed, ambiguous flag candidate");
+  require(game.remaining_inventory(2)[1][unsigned(Kind::Bomb)] == 1 &&
+            (game.piece_support(2)[59] & bit(Kind::Bomb)),
+          "the observer should know only the first bomb died before flag capture");
+  game.step(id(21, 26));
+  const auto &event = game.history().back();
+  require(event.outcome == Outcome::BothRemoved && event.eliminated == 1 &&
+            game.state().elimination_reasons[0] == EliminationReason::FlagCaptured,
+          "the second bomb must take the unrevealed flag");
+  require(game.remaining_inventory(2)[1][unsigned(Kind::Bomb)] == 0 &&
+            !(game.piece_support(2)[59] & bit(Kind::Bomb)) &&
+            game.remaining_inventory(3)[1][unsigned(Kind::Bomb)] == 1,
+          "flag capture must exhaust the observer's bombs without leaking the private mine");
+
+  state = fixture();
+  game = Game::from_position(state);
+  require(game.turn() == 0 && !(game.piece_support(1)[29] & bit(Kind::Mine)),
+          "the turn identifies the only geometrically possible mover as movable");
+
+  state.board[24] = {0, Kind::Mine};
+  const auto mover_at_29 = Game::from_position(state);
+  std::swap(state.board[24].kind, state.board[29].kind);
+  const auto mover_at_24 = Game::from_position(state);
+  require((mover_at_29.piece_support(1)[29] & bit(Kind::Mine)) &&
+            (mover_at_29.piece_support(1)[24] & bit(Kind::Mine)) &&
+            observe(mover_at_29, 1) == observe(mover_at_24, 1),
+          "public turn must leave multiple possible movers ambiguous regardless of private ranks");
 }
 
 void seeded_oracle_and_replay() {
@@ -1298,6 +1359,7 @@ int main() {
     hidden_information();
     identity_inventory();
     certain_identity_deductions();
+    public_capture_and_turn_deductions();
     seeded_oracle_and_replay();
     batch_isolation();
     std::cout << "All native Junqi validation checks passed.\n";

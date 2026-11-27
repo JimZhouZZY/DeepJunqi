@@ -32,6 +32,25 @@ __device__ inline bool allowed_destination(const DeviceGame &game, const DeviceB
   return owner == no_cell || (((owner ^ seat) & 1) && board.terrain[destination] != camp);
 }
 
+// 一条合法铁路走法必有合法首步。是否存在走法只取决于相邻格，不需要棋种真值。
+__device__ inline bool has_open_neighbor(const DeviceGame &game, const DeviceBoard &board, int seat,
+                                         int source) {
+  if (game.owner[source] != seat || board.terrain[source] == headquarters) {
+    return false;
+  }
+  for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
+    if (allowed_destination(game, board, seat, board.road[edge])) {
+      return true;
+    }
+  }
+  for (int edge = board.rail_offsets[source]; edge < board.rail_offsets[source + 1]; ++edge) {
+    if (allowed_destination(game, board, seat, board.rail[edge])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 } // namespace legal_detail
 
 // Source indexing is absolute; output destinations can optionally be rotated.
@@ -95,28 +114,4 @@ __device__ inline bool can_move_to(const DeviceGame &game, const DeviceBoard &bo
                                    int source, int destination, bool use_engineer = true) {
   return destination >= 0 && destination < cells && source != destination &&
          legal_targets(game, board, seat, source, use_engineer).contains(destination);
-}
-
-__device__ inline bool has_move(const DeviceGame &game, const DeviceBoard &board, int seat) {
-  if (seat < 0 || seat >= seats) {
-    return false;
-  }
-  for (int source = 0; source < cells; ++source) {
-    if (!legal_detail::movable_source(game, board, seat, source)) {
-      continue;
-    }
-    for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
-      if (legal_detail::allowed_destination(game, board, seat, board.road[edge])) {
-        return true;
-      }
-    }
-    // Each rail neighbor is the first cell of a ray. Every legal long
-    // movement starts with a legal one-edge movement.
-    for (int edge = board.rail_offsets[source]; edge < board.rail_offsets[source + 1]; ++edge) {
-      if (legal_detail::allowed_destination(game, board, seat, board.rail[edge])) {
-        return true;
-      }
-    }
-  }
-  return false;
 }

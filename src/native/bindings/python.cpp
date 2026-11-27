@@ -116,6 +116,15 @@ void check_history_limit(std::size_t limit) {
   }
 }
 
+void copy_remaining_inventory(const Game &game, Seat viewer, bool canonical,
+                              std::uint8_t *output) {
+  const auto &inventory = game.remaining_inventory(viewer);
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    const auto owner = canonical ? (seat + viewer) % kSeats : seat;
+    output = std::copy(inventory[owner].begin(), inventory[owner].end(), output);
+  }
+}
+
 py::dict encode_observation(const Game &game, Seat viewer, std::size_t limit, bool canonical) {
   const auto value = observe(game, viewer, limit, canonical);
   py::array_t<std::int16_t> cells(
@@ -126,11 +135,14 @@ py::dict encode_observation(const Game &game, Seat viewer, std::size_t limit, bo
   if (limit > 0) {
     std::copy(value.history.begin(), value.history.end(), history.mutable_data());
   }
+  py::array_t<std::uint8_t> inventory({py::ssize_t(kSeats), py::ssize_t(kKindCount)});
+  copy_remaining_inventory(game, viewer, canonical, inventory.mutable_data());
   py::dict result;
   result["cells"] = std::move(cells);
   result["history"] = std::move(history);
   result["global"] = copy_vector<std::int32_t>(value.global);
   result["piece_support"] = copy_vector<std::uint16_t>(value.piece_support);
+  result["remaining_inventory"] = std::move(inventory);
   return result;
 }
 
@@ -144,21 +156,25 @@ py::dict observe_batch(const Batch &batch, std::size_t limit, bool canonical) {
     {size, static_cast<py::ssize_t>(limit), static_cast<py::ssize_t>(kEventFeatures)});
   py::array_t<std::int32_t> global({size, static_cast<py::ssize_t>(kGlobalFeatures)});
   py::array_t<std::uint16_t> support({size, static_cast<py::ssize_t>(kCells)});
+  py::array_t<std::uint8_t> inventory({size, py::ssize_t(kSeats), py::ssize_t(kKindCount)});
   for (py::ssize_t index = 0; index < size; ++index) {
     const auto &game = batch.games()[index];
-    const auto value = observe(game, observer(game), limit, canonical);
+    const auto viewer = observer(game);
+    const auto value = observe(game, viewer, limit, canonical);
     std::copy(value.cells.begin(), value.cells.end(), cells.mutable_data(index));
     if (limit > 0) {
       std::copy(value.history.begin(), value.history.end(), history.mutable_data(index));
     }
     std::copy(value.global.begin(), value.global.end(), global.mutable_data(index));
     std::copy(value.piece_support.begin(), value.piece_support.end(), support.mutable_data(index));
+    copy_remaining_inventory(game, viewer, canonical, inventory.mutable_data(index));
   }
   py::dict result;
   result["cells"] = std::move(cells);
   result["history"] = std::move(history);
   result["global"] = std::move(global);
   result["piece_support"] = std::move(support);
+  result["remaining_inventory"] = std::move(inventory);
   return result;
 }
 
@@ -396,7 +412,7 @@ PYBIND11_MODULE(_junqi, module) {
   module.def(
     "position_info",
     [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> cells,
-       py::object support, py::object events) {
+       py::object support, py::object events, py::object remaining_inventory) {
       if (cells.ndim() != 2 || cells.shape(0) != kCells || cells.shape(1) != kCellFeatures) {
         throw py::value_error("cells must have shape (CELLS, 8)");
       }
@@ -418,12 +434,31 @@ PYBIND11_MODULE(_junqi, module) {
         }
         previous = {history.data(), static_cast<std::size_t>(history.size())};
       }
+      auto remaining = kFullInventory;
+      if (!remaining_inventory.is_none()) {
+        using InventoryArray = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+        const auto inventory = InventoryArray::ensure(remaining_inventory);
+        if (!inventory || inventory.ndim() != 2 || inventory.shape(0) != kSeats ||
+            inventory.shape(1) != kKindCount) {
+          throw py::value_error("remaining inventory must have shape (SEATS, KINDS)");
+        }
+        for (Seat seat = 0; seat < kSeats; ++seat) {
+          for (std::size_t kind = 0; kind < kKindCount; ++kind) {
+            const auto count = inventory.at(seat, kind);
+            if (count < 0 || count > kInventory[kind]) {
+              throw py::value_error("remaining inventory exceeds the initial counts");
+            }
+            remaining[seat][kind] = static_cast<std::uint8_t>(count);
+          }
+        }
+      }
       PublicPosition position;
       {
         py::gil_scoped_release release;
         const std::span<const std::int16_t, kCells * kCellFeatures> view(cells.data(),
                                                                          kCells * kCellFeatures);
-        position = public_position(view, position_probabilities(view, candidates), previous);
+        position = public_position(view, position_probabilities(view, candidates, remaining),
+                                   previous);
       }
       py::array_t<double> probabilities({kCells, int(kKindCount)});
       py::array_t<std::int16_t> owners(kCells), kinds(kCells);
@@ -448,7 +483,8 @@ PYBIND11_MODULE(_junqi, module) {
       result["own_positions"] = std::move(repeats);
       return result;
     },
-    py::arg("cells"), py::arg("piece_support") = py::none(), py::arg("history") = py::none());
+    py::arg("cells"), py::arg("piece_support") = py::none(), py::arg("history") = py::none(),
+    py::arg("remaining_inventory") = py::none());
   module.def(
     "position_moves",
     [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> owners, Seat seat) {

@@ -1,4 +1,5 @@
 #include "junqi/engine.hpp"
+#include "junqi/support_rules.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -92,6 +93,7 @@ constexpr std::size_t kSupportCount = 1U << kKindCount;
 constexpr auto kAllKinds = static_cast<std::uint16_t>(kSupportCount - 1);
 constexpr auto kMovableKinds =
   static_cast<std::uint16_t>(kAllKinds & ~(kind_bit(Kind::Mine) | kind_bit(Kind::Flag)));
+static_assert(kAllKinds == support_rules::all_kinds && kind_bit(Kind::Flag) == support_rules::flag_bit);
 
 // 按公开战果查询双方兼容身份；阵亡棋子也可由本席信息推断为确定棋种。
 constexpr auto combat_support(Outcome outcome, bool attacker) {
@@ -175,38 +177,12 @@ std::string_view reason_code(ActionError reason) {
   return names.at(static_cast<std::size_t>(reason));
 }
 
-// 仅从本席确定身份扣除库存；重复传播直至没有新增确定身份。
 void constrain_inventory(PieceSupport &support, std::span<const Cell> cells,
                          const std::array<std::uint8_t, kKindCount> &remaining) {
-  bool changed;
-  do {
-    std::array<unsigned, kKindCount> used{};
-    for (Cell cell : cells) {
-      if (std::has_single_bit(support[cell])) {
-        ++used[std::countr_zero(support[cell])];
-      }
-    }
-    std::uint16_t available = kAllKinds;
-    for (std::size_t kind = 0; kind < kKindCount; ++kind) {
-      if (used[kind] > remaining[kind]) {
-        throw std::invalid_argument("public identities exceed the seat inventory");
-      }
-      if (used[kind] == remaining[kind]) {
-        available &= ~std::uint16_t(1U << kind);
-      }
-    }
-    changed = false;
-    for (Cell cell : cells) {
-      const auto mask = std::has_single_bit(support[cell])
-                          ? support[cell]
-                          : std::uint16_t(support[cell] & available);
-      if (mask == 0) {
-        throw std::invalid_argument("identity candidates contradict the seat inventory");
-      }
-      changed |= mask != support[cell];
-      support[cell] = mask;
-    }
-  } while (changed);
+  if (!support_rules::constrain_inventory(support.data(), cells.data(), cells.size(),
+                                          remaining.data())) {
+    throw std::invalid_argument("identity candidates contradict the seat inventory");
+  }
 }
 
 ActionId action_id(Move move) {
@@ -441,14 +417,52 @@ std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
   return movement_destinations(state_.board, source, state_.board[source], use_engineer);
 }
 
-// 退场检测找到一步走法就返回，避免为轮转构造整份动作列表。
-bool Game::has_move(Seat seat) const {
+bool Game::has_move_and_update_support(Seat seat) {
+  const auto &board = Board::get();
+  const auto can_enter = [&](Cell target) {
+    const auto owner = state_.board[target].seat;
+    return owner == kNoSeat || (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
+  };
+  std::array<Cell, kSeats> candidates;
+  candidates.fill(kNoCell);
+  std::bitset<kSeats> multiple(1U << seat);
+  bool has_move = false;
   for (Cell src = 0; src < kCells; ++src) {
-    if (state_.board[src].seat == seat && destinations(src, true).any()) {
+    const auto piece = state_.board[src];
+    // 任一合法走法都有可达的第一条公路或铁路边。这里无需枚举后续路径。
+    if (piece.seat != seat || board.terrain[src] == Terrain::Headquarters ||
+        !(std::ranges::any_of(board.road[src], can_enter) ||
+          std::ranges::any_of(board.rail[src], can_enter))) {
+      continue;
+    }
+    has_move |= movable(piece.kind);
+    for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+      if (!multiple[viewer] && (support_[viewer][src] & kMovableKinds)) {
+        multiple[viewer] = candidates[viewer] != kNoCell;
+        candidates[viewer] = src;
+      }
+    }
+    if (has_move && multiple.all()) {
       return true;
     }
   }
-  return false;
+  if (!has_move) {
+    return false;
+  }
+
+  // 轮到该席本身证明存在走法。只在本观察席能定位唯一来源时收紧候选。
+  bool changed = false;
+  for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+    if (!multiple[viewer] && candidates[viewer] != kNoCell) {
+      auto &mask = support_[viewer][candidates[viewer]];
+      changed |= (mask & ~kMovableKinds) != 0;
+      mask &= kMovableKinds;
+    }
+  }
+  if (changed) {
+    propagate_support(seat);
+  }
+  return true;
 }
 
 void Game::legal_actions(std::vector<ActionId> &output) const {
@@ -569,7 +583,7 @@ bool Game::finish_if_eliminated() {
 void Game::advance(Seat candidate, Event &event) {
   while (!finish_if_eliminated()) {
     if (state_.alive[candidate]) {
-      if (has_move(candidate)) {
+      if (has_move_and_update_support(candidate)) {
         state_.turn = candidate;
         return;
       }
@@ -590,20 +604,10 @@ void Game::propagate_support(Seat owner) {
   }
   const auto occupied = std::span<const Cell>(cells).first(count);
   for (Seat viewer = 0; viewer < kSeats; ++viewer) {
-    auto &support = support_[viewer];
-    // 活跃席仍有军旗；只有一个候选时可确定旗位，其他棋种只有库存上界。
-    Cell flag = kNoCell;
-    unsigned candidates = 0;
-    for (Cell cell : occupied) {
-      if (support[cell] & kind_bit(Kind::Flag)) {
-        flag = cell;
-        ++candidates;
-      }
+    if (!support_rules::propagate_inventory(support_[viewer].data(), occupied.data(), occupied.size(),
+                                            remaining_[viewer][owner].data(), state_.alive[owner])) {
+      throw std::invalid_argument("identity candidates contradict the seat inventory");
     }
-    if (state_.alive[owner] && candidates == 1) {
-      support[flag] = kind_bit(Kind::Flag);
-    }
-    constrain_inventory(support, occupied, remaining_[viewer][owner]);
   }
 }
 
@@ -624,9 +628,12 @@ void Game::update_piece_support(const Event &event, bool engineer_move, Seat def
     auto &support = support_[viewer];
     auto attacker = static_cast<std::uint16_t>(support[src] & movement);
     auto defender = support[dst];
-    inventory_changed |= (std::has_single_bit(attacker) && !std::has_single_bit(support[src])) ||
-                         (support[src] & kind_bit(Kind::Flag));
+    inventory_changed |= attacker != support[src];
     if (event.outcome != Outcome::Quiet) {
+      // 此处尚未轮转，事件中的退场只可能来自本次夺旗。
+      const bool flag_captured = event.eliminated & (1U << defender_owner);
+      defender &= flag_captured ? kind_bit(Kind::Flag)
+                                : std::uint16_t(kAllKinds & ~kind_bit(Kind::Flag));
       attacker &= casualty_support(event.actor, event.outcome != Outcome::AttackerWins);
       defender &= casualty_support(defender_owner, event.outcome != Outcome::DefenderWins);
       const auto outcome = static_cast<unsigned>(event.outcome) - 1;
@@ -669,7 +676,7 @@ void Game::update_piece_support(const Event &event, bool engineer_move, Seat def
       }
     }
   }
-  // 出现确定身份、军旗候选减少或战损时传播；其余静默移动只搬运候选。
+  // 候选减少或发生战损时传播，其余静默移动只搬运候选。
   if (inventory_changed) {
     propagate_support(event.actor);
     if (defender_owner != kNoSeat) {

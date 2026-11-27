@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../include/junqi/support_rules.hpp"
 #include "device.cuh"
 #include "legal.cuh"
 
@@ -13,6 +14,7 @@ inline constexpr int flag = 11;
 inline constexpr int unknown = 12;
 inline constexpr int headquarters = 2;
 inline constexpr int quiet_limit = 70;
+static_assert(kind_count == unknown && kind_count == junqi::support_rules::kind_count);
 
 enum Result { quiet, attacker_wins, defender_wins, both_removed };
 
@@ -44,16 +46,47 @@ __device__ inline unsigned stronger_ranks(unsigned removed) {
   return ranks & ~((lowest_bit << 1) - 1u);
 }
 
-__device__ inline unsigned attack_survival(unsigned defender) {
-  if (defender & kind_bit(flag))
-    return ranks;
-  return stronger_ranks(defender) | ((defender & kind_bit(mine)) ? kind_bit(engineer) : 0);
+__device__ inline unsigned weaker_ranks(unsigned mask) {
+  unsigned below = (mask & ranks) >> 1;
+  below |= below >> 1;
+  below |= below >> 2;
+  below |= below >> 4;
+  return below;
 }
 
-__device__ inline unsigned defense_survival(unsigned attacker) {
-  // Movement has already excluded flags and mines from the attacker mask.
-  return stronger_ranks(attacker) |
-         ((attacker & (ranks & ~kind_bit(engineer))) ? kind_bit(mine) : 0);
+// CPU 使用同一战斗规则生成兼容表。CUDA 用位运算计算兼容棋种，避免逐个枚举。
+__device__ inline unsigned compatible_attacker(Result outcome, unsigned defender) {
+  switch (outcome) {
+  case attacker_wins:
+    return (defender & kind_bit(flag)) != 0
+             ? ranks
+             : stronger_ranks(defender) | ((defender & kind_bit(mine)) ? kind_bit(engineer) : 0);
+  case defender_wins:
+    return weaker_ranks(defender) | ((defender & kind_bit(mine)) ? ranks & ~kind_bit(engineer) : 0);
+  case both_removed:
+    return (defender & kind_bit(bomb)) != 0
+             ? movable
+             : (defender & ranks) | (defender != 0 ? kind_bit(bomb) : 0);
+  default:
+    return movable;
+  }
+}
+
+__device__ inline unsigned compatible_defender(Result outcome, unsigned attacker) {
+  switch (outcome) {
+  case attacker_wins:
+    return weaker_ranks(attacker) | ((attacker & ranks) ? kind_bit(flag) : 0) |
+           ((attacker & kind_bit(engineer)) ? kind_bit(mine) : 0);
+  case defender_wins:
+    return stronger_ranks(attacker) |
+           ((attacker & (ranks & ~kind_bit(engineer))) ? kind_bit(mine) : 0);
+  case both_removed:
+    return (attacker & kind_bit(bomb)) != 0
+             ? all_kinds
+             : (attacker & ranks) | (attacker != 0 ? kind_bit(bomb) : 0);
+  default:
+    return all_kinds;
+  }
 }
 
 __device__ inline void clear_piece(DeviceGame &game, int cell) {
@@ -97,39 +130,167 @@ __device__ inline void reveal_flag(DeviceGame &game, int seat, DeviceEvent &even
   }
 }
 
-__device__ inline void update_support(DeviceGame &game, const DeviceEvent &event,
-                                      bool engineer_move) {
-  const unsigned movement = engineer_move ? kind_bit(engineer) : movable;
-  unsigned casualty = all_kinds;
-  for (int seat = 0; seat < seats; ++seat) {
-    if (event.revealed_flags[seat] != no_cell)
-      casualty = kind_bit(marshal);
+// 将低频库存传播留在单独的设备函数中，减少普通落子内核的寄存器占用。
+__device__ __noinline__ bool propagate_support(DeviceGame &game, int owner, unsigned viewers) {
+  viewers &= ~(1u << owner);
+  if (viewers == 0 || !game.alive[owner]) {
+    return true;
+  }
+  unsigned char occupied[layout_size];
+  unsigned count = 0;
+  for (int cell = 0; cell < cells; ++cell) {
+    if (game.owner[cell] == owner) {
+      occupied[count++] = static_cast<unsigned char>(cell);
+    }
   }
   for (int viewer = 0; viewer < seats; ++viewer) {
+    if ((viewers & (1u << viewer)) &&
+        !junqi::support_rules::propagate_inventory(game.support[viewer], occupied, count,
+                                                   game.remaining[viewer][owner], true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+__device__ inline unsigned casualty_support(const DeviceEvent &event, int owner, bool removed) {
+  if (!removed) {
+    return all_kinds;
+  }
+  return event.revealed_flags[owner] == no_cell ? all_kinds & ~kind_bit(marshal)
+                                                : kind_bit(marshal);
+}
+
+__device__ inline bool record_casualty(unsigned char *remaining, std::uint16_t mask) {
+  if (junqi::support_rules::singleton(mask)) {
+    auto &count = remaining[junqi::support_rules::first_kind(mask)];
+    if (count == 0) {
+      return false;
+    }
+    --count;
+  }
+  return true;
+}
+
+// 收紧一个仍含至少三种的活子不会生成库存约束。已确定的战损同时减少
+// 确定活子数和总库存，二者之差不变。军旗候选数需要单独维护。
+__device__ inline bool inventory_changed(unsigned before, unsigned after, bool removed) {
+  using junqi::support_rules::singleton;
+  if (removed) {
+    return (before & kind_bit(flag)) || (!singleton(before) && singleton(after));
+  }
+  return before != after && (((before ^ after) & kind_bit(flag)) || singleton(after) ||
+                             singleton(after & (after - 1u)));
+}
+
+__device__ inline bool update_support(DeviceGame &game, const DeviceEvent &event,
+                                      bool engineer_move, int defender_owner, bool flag_captured) {
+  const unsigned movement = engineer_move ? kind_bit(engineer) : movable;
+  const auto outcome = static_cast<Result>(event.outcome);
+  unsigned attacker_updates = 0;
+  unsigned defender_updates = 0;
+  for (int viewer = 0; viewer < seats; ++viewer) {
     auto *support = game.support[viewer];
-    const unsigned attacker = support[event.src] & movement;
-    const unsigned defender = support[event.dst];
+    const unsigned old_attacker = support[event.src];
+    const unsigned old_defender = support[event.dst];
+    const unsigned viewer_bit = 1u << viewer;
+    unsigned attacker = old_attacker & movement;
+    unsigned defender = old_defender;
+    const bool attacker_removed = outcome == defender_wins || outcome == both_removed;
+    const bool defender_removed = outcome == attacker_wins || outcome == both_removed;
+    if (outcome != quiet) {
+      attacker &= casualty_support(event, event.actor, attacker_removed);
+      defender &= casualty_support(event, defender_owner, defender_removed);
+      defender &= flag_captured ? kind_bit(flag) : all_kinds & ~kind_bit(flag);
+      const unsigned next_attacker = attacker & compatible_attacker(outcome, defender);
+      defender &= compatible_defender(outcome, attacker);
+      attacker = next_attacker;
+      if (defender == 0 ||
+          (attacker_removed && !record_casualty(game.remaining[viewer][event.actor], attacker)) ||
+          (defender_removed &&
+           !record_casualty(game.remaining[viewer][defender_owner], defender))) {
+        return false;
+      }
+      if (inventory_changed(old_defender, defender, defender_removed)) {
+        defender_updates |= viewer_bit;
+      }
+    }
+    if (attacker == 0) {
+      return false;
+    }
+    if (inventory_changed(old_attacker, attacker, attacker_removed)) {
+      attacker_updates |= viewer_bit;
+    }
     support[event.src] = 0;
-    switch (event.outcome) {
+    switch (outcome) {
     case quiet:
+    case attacker_wins:
       support[event.dst] = attacker;
       break;
-    case attacker_wins:
-      support[event.dst] = attacker & attack_survival(defender & casualty);
-      break;
     case defender_wins:
-      support[event.dst] = defender & defense_survival(attacker & casualty);
+      support[event.dst] = defender;
       break;
     case both_removed:
       support[event.dst] = 0;
       break;
     }
-    for (int seat = 0; seat < seats; ++seat) {
-      const int revealed = event.revealed_flags[seat];
-      if (revealed != no_cell)
-        support[revealed] = kind_bit(flag);
+    if (outcome != quiet) {
+      for (int seat = 0; seat < seats; ++seat) {
+        const int revealed = event.revealed_flags[seat];
+        if (revealed != no_cell && support[revealed] != kind_bit(flag)) {
+          support[revealed] = kind_bit(flag);
+          if (seat == event.actor) {
+            attacker_updates |= viewer_bit;
+          } else {
+            defender_updates |= viewer_bit;
+          }
+        }
+      }
     }
   }
+  return (attacker_updates == 0 || propagate_support(game, event.actor, attacker_updates)) &&
+         (defender_updates == 0 || propagate_support(game, defender_owner, defender_updates));
+}
+
+// 真值只用于裁判决定是否轮到该席。候选收缩只依赖公开占位和各席已有候选。
+__device__ inline bool has_move_and_update_support(DeviceGame &game, const DeviceBoard &board,
+                                                   int seat, bool &consistent) {
+  int possible[seats]{no_cell, no_cell, no_cell, no_cell};
+  unsigned unresolved = ((1u << seats) - 1) & ~(1u << seat);
+  bool has_move = false;
+  for (int source = 0; source < cells; ++source) {
+    if (!legal_detail::has_open_neighbor(game, board, seat, source)) {
+      continue;
+    }
+    has_move |= legal_detail::movable_source(game, board, seat, source);
+    for (int viewer = 0; viewer < seats; ++viewer) {
+      const auto mask = game.support[viewer][source];
+      if ((unresolved & (1u << viewer)) && (mask & movable)) {
+        if (possible[viewer] != no_cell || (mask & ~movable) == 0) {
+          unresolved &= ~(1u << viewer);
+        } else {
+          possible[viewer] = source;
+        }
+      }
+    }
+    if (has_move && unresolved == 0) {
+      return true;
+    }
+  }
+  if (!has_move) {
+    return false;
+  }
+  for (int viewer = 0; viewer < seats; ++viewer) {
+    if (unresolved & (1u << viewer)) {
+      if (possible[viewer] == no_cell) {
+        consistent = false;
+        return true;
+      }
+      game.support[viewer][possible[viewer]] &= movable;
+    }
+  }
+  consistent = propagate_support(game, seat, unresolved);
+  return true;
 }
 
 } // namespace step_detail
@@ -151,22 +312,24 @@ __device__ inline unsigned short placement_support(const DeviceBoard &board, int
   return support;
 }
 
-__device__ inline void advance_turn(DeviceGame &game, const DeviceBoard &board, int candidate,
+__device__ inline bool advance_turn(DeviceGame &game, const DeviceBoard &board, int candidate,
                                     DeviceEvent &event) {
   while (!step_detail::finish_if_eliminated(game)) {
     if (game.alive[candidate]) {
-      if (has_move(game, board, candidate)) {
+      bool consistent = true;
+      if (step_detail::has_move_and_update_support(game, board, candidate, consistent)) {
         game.turn = candidate;
-        return;
+        return consistent;
       }
       step_detail::eliminate(game, candidate, event);
     }
     candidate = (candidate + 1) % seats;
   }
+  return true;
 }
 
 // The caller validates legality before applying the action.
-__device__ inline void apply_move(DeviceGame &game, const DeviceBoard &board, int source,
+__device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, int source,
                                   int target) {
   using namespace step_detail;
   const int attacker = game.kind[source];
@@ -202,9 +365,13 @@ __device__ inline void apply_move(DeviceGame &game, const DeviceBoard &board, in
   if (defender == marshal && (result == both_removed || result == attacker_wins)) {
     reveal_flag(game, defender_seat, event);
   }
-  update_support(game, event, reveal_engineer);
-  if (defender == flag)
+  if (defender == flag) {
     eliminate(game, defender_seat, event);
+  }
+  const bool flag_captured = defender_seat != no_cell && (event.eliminated & (1u << defender_seat));
+  if (!update_support(game, event, reveal_engineer, defender_seat, flag_captured)) {
+    return false;
+  }
 
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
@@ -212,9 +379,10 @@ __device__ inline void apply_move(DeviceGame &game, const DeviceBoard &board, in
     if (game.quiet_plies == quiet_limit) {
       game.done = 1;
       game.turn = no_cell;
-    } else {
-      advance_turn(game, board, (attacker_seat + 1) % seats, event);
+    } else if (!advance_turn(game, board, (attacker_seat + 1) % seats, event)) {
+      return false;
     }
   }
   event.winner = game.winner;
+  return true;
 }

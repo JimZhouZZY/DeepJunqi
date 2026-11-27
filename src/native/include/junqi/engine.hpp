@@ -42,7 +42,7 @@ using PieceSupport = std::array<std::uint16_t, kCells>;
 using SeatInventory = std::array<std::array<std::uint8_t, kKindCount>, kSeats>;
 inline constexpr SeatInventory kFullInventory{kInventory, kInventory, kInventory, kInventory};
 
-// 同席确定身份占满库存后，迭代收紧其余棋子的候选；不求解联合身份分配。
+// 单一棋种或棋种对占满同席库存后，迭代收紧其余候选。
 void constrain_inventory(PieceSupport &support, std::span<const Cell> cells,
                          const std::array<std::uint8_t, kKindCount> &remaining = kInventory);
 using ActionId = std::int32_t;
@@ -151,6 +151,9 @@ public:
   [[nodiscard]] const Layouts &layouts() const { return layouts_; }
   [[nodiscard]] const std::vector<Event> &history() const { return history_; }
   [[nodiscard]] const PieceSupport &piece_support(Seat viewer) const { return support_.at(viewer); }
+  [[nodiscard]] const SeatInventory &remaining_inventory(Seat viewer) const {
+    return remaining_.at(viewer);
+  }
 
   [[nodiscard]] std::vector<ActionId> legal_actions() const;
   void legal_actions(std::vector<ActionId> &output) const;
@@ -163,7 +166,7 @@ private:
   friend class Batch;
 
   std::bitset<kCells> destinations(Cell source, bool use_engineer) const;
-  bool has_move(Seat seat) const;
+  bool has_move_and_update_support(Seat seat);
   void update_piece_support(const Event &event, bool engineer_move, Seat defender);
   void propagate_support(Seat owner);
   void apply(Move move);

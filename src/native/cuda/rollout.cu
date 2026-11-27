@@ -8,6 +8,7 @@
 namespace {
 
 constexpr int threads = 128;
+static_assert(history_capacity <= threads);
 
 __device__ int relative_seat(int seat, int viewer) {
   return seat < seats ? (seat + seats - viewer) % seats : -1;
@@ -38,9 +39,14 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
     game.revealed_flags[seat] = no_cell;
-    for (int slot = 0; slot < 25; ++slot) {
+    for (int viewer = 0; viewer < seats; ++viewer) {
+      for (int kind = 0; kind < kind_count; ++kind) {
+        game.remaining[viewer][seat][kind] = board.inventory[kind];
+      }
+    }
+    for (int slot = 0; slot < layout_size; ++slot) {
       const int cell = board.deployment[seat][slot];
-      const int kind = layouts[(index * seats + seat) * 25 + slot];
+      const int kind = layouts[(index * seats + seat) * layout_size + slot];
       game.owner[cell] = seat;
       game.kind[cell] = kind;
       const auto visible = placement_support(board, cell);
@@ -194,7 +200,9 @@ __global__ void step_positions(DeviceGame *games, const DeviceBoard *topology, c
     atomicOr(errors, 2);
     return;
   }
-  apply_move(game, board, src, dst);
+  if (!apply_move(game, board, src, dst)) {
+    atomicOr(errors, 4);
+  }
 }
 
 } // namespace
@@ -204,6 +212,9 @@ extern "C" std::size_t junqi_cuda_state_size() {
 }
 extern "C" std::size_t junqi_cuda_board_size() {
   return sizeof(DeviceBoard);
+}
+extern "C" int junqi_cuda_history_capacity() {
+  return history_capacity;
 }
 
 extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topology,
@@ -217,6 +228,9 @@ extern "C" int junqi_cuda_read(const DeviceGame *games, const DeviceBoard *topol
                                int limit, int width, int viewer, short *features, short *history,
                                int *global, int *support, int *legal, int *counts, int *errors,
                                cudaStream_t stream) {
+  if (limit < 0 || limit > history_capacity) {
+    return cudaErrorInvalidValue;
+  }
   read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
                                                 history, global, support, legal, counts, errors);
   return cudaGetLastError();

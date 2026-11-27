@@ -15,7 +15,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from junqi import CELLS, NO_ACTION, SEATS, Batch, judge
+from junqi import CELLS, MAX_HISTORY, NO_ACTION, SEATS, Batch, judge
 from junqi.agent import (
   make_move_network,
   make_policy,
@@ -649,8 +649,8 @@ def optimize(
 def validate_config(config, args):
   if config.envs < 1 or config.width < 8 or config.history_limit < 0:
     raise ValueError("envs, width and history-limit must be at least 1, 8 and 0 respectively")
-  if config.history_limit > 256:
-    raise ValueError("history-limit is capped at 256 for the short-run trainer")
+  if config.history_limit > MAX_HISTORY:
+    raise ValueError(f"history-limit is capped at {MAX_HISTORY}")
   if config.architecture not in ("graph", "ataraxos"):
     raise ValueError("architecture must be graph or ataraxos")
   if config.architecture == "ataraxos" and (
@@ -715,7 +715,7 @@ def resolved_config(args, saved, warm=None):
   if saved is None and source_architecture == "ataraxos":
     settings.update(
       width=384,
-      history_limit=32,
+      history_limit=MAX_HISTORY,
       minibatch=64,
       epochs=1,
       lr=1e-4,
@@ -1045,10 +1045,15 @@ def parse_args():
   defaults = Config()
   for field in fields(Config):
     default = getattr(defaults, field.name)
+    default_help = (
+      f"{default} (graph) or {MAX_HISTORY} (Ataraxos)"
+      if field.name == "history_limit"
+      else default
+    )
     parser.add_argument(
       f"--{field.name.replace('_', '-')}",
       type=type(default),
-      help=f"fresh-run default {default}; inherited on resume",
+      help=f"fresh-run default {default_help}. Inherited on resume.",
     )
   return parser.parse_args()
 

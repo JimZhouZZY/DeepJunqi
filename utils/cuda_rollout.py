@@ -1,4 +1,4 @@
-"""设备驻留的 CUDA 采样原型，CPU 裁判仍用于正式训练。"""
+"""设备驻留的 CUDA 裁判，供批量采样和规则一致性检查。"""
 
 import ctypes
 from pathlib import Path
@@ -8,7 +8,8 @@ import torch
 
 from junqi import CELLS, KINDS, LAYOUT_SIZE, SEATS
 
-HISTORY_CAPACITY = 64
+HISTORY_CAPACITY = 128
+_LEGACY_HISTORY_CAPACITY = 64
 _P = ctypes.c_void_p
 _I = ctypes.c_int
 
@@ -28,6 +29,15 @@ def _load_library(path):
     function.restype = result
     function.argtypes = args
   return lib
+
+
+def _history_capacity(library):
+  query = getattr(library, "junqi_cuda_history_capacity", None)
+  if query is None:
+    return _LEGACY_HISTORY_CAPACITY
+  query.restype = _I
+  query.argtypes = []
+  return query()
 
 
 def _check_status(status, operation):
@@ -83,6 +93,9 @@ class CudaBatch:
     self.history_limit = history_limit
     self.legal_width = legal_width
     self.lib = _load_library(library)
+    capacity = _history_capacity(self.lib)
+    if history_limit > capacity:
+      raise ValueError(f"CUDA library history capacity is {capacity}. Rebuild the shared library.")
 
     board = np.zeros(self.lib.junqi_cuda_board_size(), dtype=np.uint8)
     _check_status(self.lib.junqi_cuda_topology(board.ctypes.data), "topology export")
@@ -177,3 +190,5 @@ class CudaBatch:
       raise RuntimeError("CUDA rollout legal buffer overflowed. Increase legal_width.")
     if errors & 2:
       raise RuntimeError("CUDA rollout received an illegal action.")
+    if errors & 4:
+      raise RuntimeError("CUDA rollout piece-identity candidates contradict the public evidence.")
