@@ -69,6 +69,72 @@ class TrainingTests(unittest.TestCase):
       value, [[0.02, 0.08, 0.9], [1, 0, 0], [0, 0, 1], [0, 0, 1]], atol=1e-6
     )
 
+  def test_quiet_draw_returns_penalize_both_teams_without_changing_draw_label(self):
+    from types import SimpleNamespace
+
+    rollout = SimpleNamespace(
+      targets=np.zeros(4, dtype=np.float32),
+      trajectories=np.array([0, 1, 4, 0]),
+      frame_lengths=[1, 2, 1],
+      outcome_probs=np.tile(np.array([0.2, 0.6, 0.2], dtype=np.float32), (4, 1)),
+      quiet_draw_prediction=np.array([0.1, 0.3, 0.0, 0.2], dtype=np.float32),
+      quiet_draw_fraction=np.array([0.8, 0.8, 0.0, 0.8], dtype=np.float32),
+    )
+    advantage, value, quiet = ataraxos_returns(rollout, 0.5)
+    np.testing.assert_allclose(advantage, [-0.2, -0.25, 0, -0.3], atol=1e-6)
+    np.testing.assert_allclose(
+      value, [[0.04, 0.92, 0.04], [0, 1, 0], [0, 1, 0], [0, 1, 0]], atol=1e-6
+    )
+    np.testing.assert_allclose(quiet, [0.68, 0.8, 0, 0.8], atol=1e-6)
+
+  def test_quiet_draw_training_checkpoint_can_resume_and_load_as_policy(self):
+    from argparse import Namespace
+
+    from junqi.agent import make_policy
+
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      output = Path(tmp)
+      args = Namespace(
+        output_dir=output,
+        resume=None,
+        updates=1,
+        max_seconds=None,
+        checkpoint_every=1,
+        snapshot_weights_only=True,
+        device="cpu",
+        threads=1,
+        envs=2,
+        architecture="ataraxos",
+        width=8,
+        history_limit=4,
+        transformer_depth=1,
+        transformer_heads=2,
+        greedy_fraction=0.0,
+        quiet_draw_penalty=0.5,
+        quiet_draw_penalty_basis="remaining-pieces",
+        minibatch=128,
+        seed=23,
+      )
+      run(args)
+      latest = output / "latest.pt"
+      snapshot = output / "checkpoint_0001.pt"
+      saved = checkpoint.read_checkpoint(latest)
+      weights = checkpoint.read_checkpoint(snapshot)
+      self.assertIn("quiet_draw_value", saved)
+      self.assertNotIn("quiet_draw_value", weights)
+      self.assertFalse(any(key.startswith("quiet_draw_value.") for key in saved["model"]))
+      self.assertEqual(make_policy(snapshot).history_length, 4)
+      args.resume = latest
+      run(args)
+      self.assertEqual(checkpoint.read_checkpoint(latest)["update"], 2)
+      rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+      for row in rows:
+        self.assertEqual(row["games"], 2)
+        self.assertEqual(row["samples"], row["plies"])
+        self.assertAlmostEqual(
+          row["quiet_draw_penalty_sum"], row["quiet_draw_remaining_pieces"] / 200
+        )
+
   @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
   def test_distributed_resume_reproduces_two_rank_updates(self):
     def train(output, updates, *extra):

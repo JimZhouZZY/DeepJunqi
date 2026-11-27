@@ -90,7 +90,9 @@ def save_progress(
     if snapshot is not None and not snapshot.exists():
       if snapshot_weights_only:
         inference = {
-          key: value for key, value in state.items() if key not in ("optimizer", "rank_rng")
+          key: value
+          for key, value in state.items()
+          if key not in ("optimizer", "rank_rng", "quiet_draw_value")
         }
         atomic_save(inference, snapshot)
       else:
@@ -151,7 +153,9 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
   if workers.rank != 0:
     return None
   # 字段与既有 Titan 完整断点相同，保存原模型而非 DDP 包装器。
-  return {
+  weights = model.state_dict()
+  quiet_head = getattr(model, "quiet_draw_value", None)
+  state = {
     "version": CHECKPOINT_VERSION,
     "ruleset": RULESET,
     "update": update,
@@ -159,11 +163,18 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
     "config": asdict(config),
     "model_config": move_config(config),
     "history_limit": config.history_limit,
-    "model": model.state_dict(),
+    "model": (
+      {key: value for key, value in weights.items() if not key.startswith("quiet_draw_value.")}
+      if quiet_head is not None
+      else weights
+    ),
     "optimizer": optimizer.state_dict(),
     "world_size": workers.size,
     "rank_rng": states,
   }
+  if quiet_head is not None:
+    state["quiet_draw_value"] = quiet_head.state_dict()
+  return state
 
 
 def read_setup_checkpoint(path):

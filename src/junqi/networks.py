@@ -8,7 +8,6 @@ from torch.nn import functional as F
 
 from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, SEATS, board
 
-
 DEFAULT_ATARAXOS_HISTORY = 64
 
 
@@ -253,7 +252,7 @@ class AtaraxosMoveNet(nn.Module):
     return self.norm(tokens)
 
   # 三分类价值头的顺序固定为负、和、胜。
-  def forward_distribution(self, observation, legal_ids):
+  def forward_distribution(self, observation, legal_ids, *, return_value_features=False):
     """Return legal action logits and raw outcome logits in loss/draw/win order."""
     tokens = self._encode(observation)
     cells = tokens[:, 1:]
@@ -265,9 +264,21 @@ class AtaraxosMoveNet(nn.Module):
     # A finished environment contributes the same finite dummy as PolicyValueNet.
     first_column = torch.arange(legal_ids.shape[1], device=legal_ids.device) == 0
     logits = logits.masked_fill(~valid.any(dim=1, keepdim=True) & first_column, 0.0)
-    return logits, self.outcome(tokens[:, 0])
+    features = tokens[:, 0]
+    outcome = self.outcome(features)
+    return (logits, outcome, features) if return_value_features else (logits, outcome)
 
-  def forward(self, observation, legal_ids, *, return_outcome_logits=False):
+  def forward(
+    self, observation, legal_ids, *, return_outcome_logits=False, return_quiet_draw_value=False
+  ):
+    if return_quiet_draw_value:
+      logits, outcome, features = self.forward_distribution(
+        observation, legal_ids, return_value_features=True
+      )
+      cap = observation["quiet_draw_cap"].to(features.dtype)
+      # 辅助头学习预估扣分，保持胜和负头及共享编码器的梯度契约。
+      quiet = self.quiet_draw_value(torch.cat((features.detach(), cap[:, None]), dim=1))
+      return logits, outcome, quiet.squeeze(-1)
     logits, outcome = self.forward_distribution(observation, legal_ids)
     if return_outcome_logits:
       return logits, outcome
