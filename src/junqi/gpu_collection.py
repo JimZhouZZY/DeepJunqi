@@ -66,7 +66,10 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
   trainer.assign_opponents(config, rng)
   first = np.arange(config.envs) % SEATS
   batch = CudaBatch(
-    layouts, first, history_limit=config.history_limit, device=device,
+    layouts,
+    first,
+    history_limit=config.history_limit,
+    device=device,
     library=config.cuda_judge_library,
   )
   rollout = trainer.Rollout()
@@ -105,7 +108,9 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
       collision = cells[rows, selected % CELLS, 1] >= 0
       collisions.index_add_(0, active_gpu, collision.to(torch.int32))
       batch.step(moves)
-      frames.append(_Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes))
+      frames.append(
+        _Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes)
+      )
       frame_lengths.append(len(active))
       pending_rows += len(active)
       if pending_rows >= _TRANSFER_ROWS:
