@@ -1,0 +1,341 @@
+"""评测依次发布的行棋权重，达到胜率门槛后固定同版本网络作为对手。"""
+
+import argparse
+import json
+import os
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from multiprocessing import get_context
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from junqi import LAYOUT_SIZE, RULESET, SEATS
+from junqi.agent import load_setup_policy, make_policy
+from junqi.arena import _Diagnostics, _result, _sample_layouts, play_leg
+from junqi.checkpoint import latest_snapshots, write_json
+from utils.elo import file_hash
+
+
+SHANGHAI = timezone(timedelta(hours=8))
+STABLE_SNAPSHOTS = 3
+STRONG = "strong"
+
+
+def _now():
+  return datetime.now(SHANGHAI).isoformat(timespec="seconds")
+
+
+def _read(path):
+  return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _snapshot_update(path):
+  return int(path.stem.removeprefix("checkpoint_"))
+
+
+def _consecutive_wins(reports):
+  consecutive = 0
+  for row in reversed(reports):
+    # 胜负之外的和棋不计入胜场，恰好 90% 也不能晋级。
+    if row["opponent"] != STRONG or row["wins"] * 10 <= row["games"] * 9:
+      break
+    consecutive += 1
+  return consecutive
+
+
+def _freeze_opponent(reports, snapshots, directory):
+  # 用完整报告推导切换点，进程崩溃后重做此步骤也会得到同一个对手。
+  for row in reports:
+    if row["strong_win_streak"] == STABLE_SNAPSHOTS:
+      name = row["candidate"]
+      frozen = directory / "frozen" / Path(name).name
+      if not frozen.exists():
+        frozen.parent.mkdir(exist_ok=True)
+        source = snapshots / Path(name).name
+        if file_hash(source) != row["candidate_sha256"]:
+          raise ValueError(f"promotion source changed since evaluation: {source}")
+        os.link(source, frozen)
+      if file_hash(frozen) != row["candidate_sha256"]:
+        raise ValueError(f"frozen opponent does not match its evaluation: {frozen}")
+      return str(frozen), row["candidate_update"], row["candidate_sha256"]
+  return STRONG, None, None
+
+
+class _WindowedHeuristic:
+  """只向启发式策略提供它声明需要的公开历史。"""
+
+  def __init__(self, policy):
+    self.policy = policy
+    self.history_length = policy.history_length
+
+  def __call__(self, observation, ids, offsets, rng):
+    features = observation["global"].copy()
+    features[:, 10] = np.minimum(features[:, 10], self.history_length)
+    view = dict(observation)
+    view["history"] = observation["history"][:, -self.history_length :]
+    view["global"] = features
+    return self.policy(view, ids, offsets, rng)
+
+
+def _init_worker(devices, candidate, opponent, history_length):
+  import torch
+
+  global _candidate, _opponent
+  torch.set_num_threads(1)
+  torch.set_num_interop_threads(1)
+  device = devices.get()
+  if device.startswith("cuda"):
+    torch.cuda.set_device(device)
+  _candidate = make_policy(candidate, device)
+  if _candidate.history_length != history_length:
+    raise ValueError(f"expected history length {history_length}: {candidate}")
+  _opponent = make_policy(opponent, device)
+  if opponent == STRONG:
+    _opponent = _WindowedHeuristic(_opponent)
+
+
+def _play_shard(index, layouts, seed):
+  # 种子只依赖分片编号，使并行度、完成顺序和重试均不影响对局。
+  leg_seeds = np.random.SeedSequence([seed, index]).spawn(2)
+  diagnostics = _Diagnostics()
+  outcomes, lengths, max_quiet = [], [], []
+  start = perf_counter()
+  for side, leg_seed in enumerate(leg_seeds):
+    quiet = np.zeros(len(layouts), dtype=np.int32)
+    scores, plies = play_leg(
+      _candidate,
+      _opponent,
+      layouts,
+      side,
+      np.random.default_rng(leg_seed),
+      diagnostics=diagnostics,
+      max_quiet=quiet,
+    )
+    outcomes.append(scores.tolist())
+    lengths.append(plies.tolist())
+    max_quiet.append(quiet.tolist())
+  return {
+    "index": index,
+    "outcomes": outcomes,
+    "plies": lengths,
+    "max_quiet": max_quiet,
+    "diagnostics": asdict(diagnostics),
+    "wall_seconds": perf_counter() - start,
+  }
+
+
+def _play_shards(args, checkpoint, manifest, directory, layouts):
+  directory.mkdir(parents=True, exist_ok=True)
+  shards = {}
+  jobs = []
+  for index, begin in enumerate(range(0, len(layouts), args.batch_size)):
+    path = directory / f"{index:05d}.json"
+    rows = layouts[begin : begin + args.batch_size]
+    if path.is_file():
+      shard = _read(path)
+      if shard["index"] != index or np.shape(shard["outcomes"]) != (2, len(rows)):
+        raise ValueError(f"invalid completed shard: {path}")
+      shards[index] = shard
+    else:
+      jobs.append((index, rows))
+  if not jobs:
+    return list(shards.values())
+  total = len(shards) + len(jobs)
+  context = get_context("spawn")
+  devices = context.Queue()
+  workers = min(args.workers, len(jobs))
+  for index in range(workers):
+    devices.put(args.devices[index % len(args.devices)])
+  with ProcessPoolExecutor(
+    max_workers=workers,
+    mp_context=context,
+    initializer=_init_worker,
+    initargs=(devices, str(checkpoint), manifest["opponent"], args.history_length),
+  ) as pool:
+    futures = {pool.submit(_play_shard, index, rows, args.seed): index for index, rows in jobs}
+    try:
+      for future in as_completed(futures):
+        index = futures[future]
+        shard = future.result()
+        write_json(directory / f"{index:05d}.json", shard)
+        shards[index] = shard
+        print(f"{_now()} {checkpoint.name} completed {len(shards)}/{total} shards", flush=True)
+    except BaseException:
+      for future in futures:
+        future.cancel()
+      raise
+  return [shards[index] for index in sorted(shards)]
+
+
+def _summarize(shards, args, rng):
+  outcomes = np.concatenate([row["outcomes"] for row in shards], axis=1).T
+  plies = np.concatenate([row["plies"] for row in shards], axis=1).T
+  max_quiet = np.concatenate([row["max_quiet"] for row in shards], axis=1).T
+  if outcomes.shape != (args.pairs, 2):
+    raise ValueError("expected two completed legs for every pair")
+  values = np.column_stack(((outcomes.mean(axis=1) + 1) / 2, (outcomes > 0).mean(axis=1)))
+  intervals = [None, None]
+  if args.pairs > 1:
+    samples = np.empty((4_000, 2))
+    for begin in range(0, len(samples), 128):
+      end = min(begin + 128, len(samples))
+      indices = rng.integers(args.pairs, size=(end - begin, args.pairs))
+      samples[begin:end] = values[indices].mean(axis=1)
+    intervals = np.quantile(samples, [0.025, 0.975], axis=0).T.tolist()
+  totals = {
+    key: sum(shard["diagnostics"][key] for shard in shards)
+    for key in asdict(_Diagnostics())
+  }
+  totals.update(
+    candidate_quiet_reversal_rate=(
+      totals["candidate_quiet_reversals"] / max(1, totals["candidate_moves"])
+    ),
+    quiet_limit_draw_rate=totals["quiet_limit_draws"] / outcomes.size,
+    median_max_quiet_plies=float(np.median(max_quiet)),
+  )
+  rows = np.arange(args.pairs)
+  starts = (rows % args.batch_size) % 2
+  result = _result(outcomes)
+  return dict(
+    result,
+    win_rate=result["wins"] / result["games"],
+    paired_bootstrap_95=intervals[0],
+    paired_win_rate_bootstrap_95=intervals[1],
+    candidate_starts=_result(outcomes[rows, starts]),
+    candidate_moves_second=_result(outcomes[rows, 1 - starts]),
+    plies=int(plies.sum()),
+    mean_plies_per_game=float(plies.mean()),
+    diagnostic_shard_seconds=sum(shard["wall_seconds"] for shard in shards),
+    diagnostics=totals,
+  )
+
+
+def _validate_protocol(args):
+  protocol = {
+    "version": 1,
+    "ruleset": RULESET,
+    "pairs": args.pairs,
+    "seed": args.seed,
+    "batch_size": args.batch_size,
+    "history_length": args.history_length,
+    "checkpoint_sampling": "categorical",
+    "inference_backends": sorted({device.split(":")[0] for device in args.devices}),
+    "deployment": "paired_shared_setups",
+    "shared_setup": str(args.setup),
+    "shared_setup_sha256": file_hash(args.setup),
+    "promotion": {
+      "strict_win_rate_threshold": 0.9,
+      "consecutive_snapshots": STABLE_SNAPSHOTS,
+    },
+  }
+  path = args.report_dir / "protocol.json"
+  if not path.exists():
+    write_json(path, protocol)
+  elif _read(path) != protocol:
+    raise ValueError(f"the requested evaluation protocol differs from {path}")
+  return protocol
+
+
+def _run(args):
+  protocol = _validate_protocol(args)
+  reports = sorted(
+    (_read(path)[0] for path in args.report_dir.glob("checkpoint_*.json")),
+    key=lambda row: row["candidate_update"],
+  )
+  opponent, opponent_update, opponent_hash = _freeze_opponent(
+    reports, args.run_dir, args.report_dir
+  )
+  pending = args.report_dir / "pending.json"
+  if pending.is_file():
+    manifest = _read(pending)
+    path = args.report_dir / Path(manifest["candidate"]).with_suffix(".json").name
+    if path.is_file():
+      pending.unlink()
+  if pending.is_file():
+    checkpoint = args.run_dir / manifest["candidate"]
+    if file_hash(checkpoint) != manifest["candidate_sha256"]:
+      raise ValueError(f"pending checkpoint changed: {checkpoint}")
+    if opponent != manifest["opponent"] or opponent_hash != manifest["opponent_sha256"]:
+      raise ValueError("pending evaluation does not match the frozen opponent")
+  else:
+    snapshots = latest_snapshots(args.run_dir, 1)
+    if not snapshots:
+      print(f"{_now()} no numbered checkpoint yet", flush=True)
+      return
+    checkpoint = snapshots[0]
+    update = _snapshot_update(checkpoint)
+    if reports and update <= reports[-1]["candidate_update"]:
+      print(f"{_now()} no new numbered checkpoint", flush=True)
+      return
+    digest = file_hash(checkpoint)
+    if digest == opponent_hash:
+      print(f"{_now()} skipping candidate identical to the frozen opponent", flush=True)
+      return
+    manifest = {
+      "candidate": checkpoint.name,
+      "candidate_update": update,
+      "candidate_sha256": digest,
+      "opponent": opponent,
+      "opponent_update": opponent_update,
+      "opponent_sha256": opponent_hash,
+      "evaluation_started_at": _now(),
+    }
+    write_json(pending, manifest)
+  print(f"{_now()} evaluating {checkpoint.name} against {opponent}", flush=True)
+  seed_children = np.random.SeedSequence(args.seed).spawn(5)
+  setup_rng = np.random.default_rng(seed_children[4])
+  interval_rng = np.random.default_rng(seed_children[3])
+  setup = load_setup_policy(args.setup)
+  layouts = _sample_layouts(setup, args.pairs * SEATS, setup_rng)
+  if file_hash(args.setup) != protocol["shared_setup_sha256"]:
+    raise ValueError(f"the shared setup changed while being read: {args.setup}")
+  layouts = layouts.reshape(args.pairs, SEATS, LAYOUT_SIZE)
+  shard_dir = args.report_dir / ".shards" / checkpoint.stem
+  shards = _play_shards(args, checkpoint, manifest, shard_dir, layouts)
+  report = dict(protocol, **manifest, **_summarize(shards, args, interval_rng))
+  report["strong_win_streak"] = _consecutive_wins([*reports, report])
+  completed = datetime.now(SHANGHAI)
+  report["evaluation_completed_at"] = completed.isoformat(timespec="seconds")
+  report["wall_seconds"] = (
+    completed - datetime.fromisoformat(manifest["evaluation_started_at"])
+  ).total_seconds()
+  write_json(args.report_dir / f"{checkpoint.stem}.json", [report])
+  _freeze_opponent([*reports, report], args.run_dir, args.report_dir)
+  pending.unlink()
+  print(json.dumps(report, allow_nan=False), flush=True)
+
+
+def main(argv=None):
+  import fcntl
+
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--run-dir", type=Path, required=True)
+  parser.add_argument("--report-dir", type=Path, required=True)
+  parser.add_argument("--setup", type=Path, required=True)
+  parser.add_argument("--pairs", type=int, default=256)
+  parser.add_argument("--batch-size", type=int, default=4)
+  parser.add_argument("--seed", type=int, default=2026111399)
+  parser.add_argument("--history-length", type=int, default=64)
+  parser.add_argument("--workers", type=int, default=1)
+  parser.add_argument("--devices", nargs="+", default=["cpu"])
+  args = parser.parse_args(argv)
+  if min(args.pairs, args.batch_size, args.history_length, args.workers) < 1 or args.seed < 0:
+    parser.error("pairs, batch-size, history-length and workers must be positive. seed must be nonnegative")
+  args.report_dir = args.report_dir.resolve()
+  args.run_dir = args.run_dir.resolve()
+  args.setup = args.setup.resolve()
+  args.report_dir.mkdir(parents=True, exist_ok=True)
+  with (args.report_dir / ".lock").open("a") as lock:
+    try:
+      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      print(f"{_now()} evaluation already running", flush=True)
+      return
+    _run(args)
+
+
+if __name__ == "__main__":
+  main()
