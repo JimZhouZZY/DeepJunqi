@@ -31,23 +31,34 @@ bool same_team(Seat a, Seat b) {
   return (a % 2) == (b % 2);
 }
 
-bool has_open_neighbor(const Board &board, std::span<const Piece, kCells> position, Cell source,
-                       Seat seat) {
-  if (board.terrain[source] == Terrain::Headquarters) {
-    return false;
-  }
-  const auto can_enter = [&](Cell target) {
-    const Seat owner = position[target].seat;
-    return owner == kNoSeat || (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
-  };
-  // 公路和铁路的任意合法路径都从一个可直接进入的相邻格开始。
-  return std::ranges::any_of(board.road[source], can_enter) ||
-         std::ranges::any_of(board.rail[source], can_enter);
+bool can_enter(const Board &board, std::span<const Piece, kCells> position, Seat seat,
+               Cell target) {
+  const auto owner = position[target].seat;
+  return owner == kNoSeat || (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
 }
 
-bool can_move_from(const Board &board, std::span<const Piece, kCells> position, Cell source) {
+Cell first_open_neighbor(const Board &board, std::span<const Piece, kCells> position, Cell source,
+                         Seat seat) {
+  if (board.terrain[source] == Terrain::Headquarters) {
+    return kNoCell;
+  }
+  // 公路和铁路的任意合法路径都从一个可直接进入的相邻格开始。
+  for (Cell target : board.road[source]) {
+    if (can_enter(board, position, seat, target)) {
+      return target;
+    }
+  }
+  for (Cell target : board.rail[source]) {
+    if (can_enter(board, position, seat, target)) {
+      return target;
+    }
+  }
+  return kNoCell;
+}
+
+Cell first_step_from(const Board &board, std::span<const Piece, kCells> position, Cell source) {
   const auto [seat, kind] = position[source];
-  return movable(kind) && has_open_neighbor(board, position, source, seat);
+  return movable(kind) ? first_open_neighbor(board, position, source, seat) : kNoCell;
 }
 
 bool allowed_at(Cell cell, Kind kind) {
@@ -439,12 +450,21 @@ std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
 }
 
 void Game::update_turn_support(Seat seat) {
+  const Cell witness = move_witnesses_[seat].src;
+  // 该合法首步的棋子已被所有观察席确定为可动时，轮转不再收紧候选。
+  if (witness != kNoCell && std::ranges::all_of(support_, [&](const auto &support) {
+        const auto mask = support[witness];
+        return mask != 0 && (mask & ~kMovableKinds) == 0;
+      })) {
+    return;
+  }
   const auto &board = Board::get();
   std::array<Cell, kSeats> candidates;
   candidates.fill(kNoCell);
   std::bitset<kSeats> multiple(1U << seat);
   for (Cell src = 0; src < kCells; ++src) {
-    if (state_.board[src].seat != seat || !has_open_neighbor(board, state_.board, src, seat)) {
+    if (state_.board[src].seat != seat ||
+        first_open_neighbor(board, state_.board, src, seat) == kNoCell) {
       continue;
     }
     for (Seat viewer = 0; viewer < kSeats; ++viewer) {
@@ -586,11 +606,15 @@ bool Game::finish_if_eliminated() {
   return true;
 }
 
-bool Game::has_move(Seat seat) const {
+bool Game::remember_legal_move(Seat seat) {
   const auto &board = Board::get();
   for (Cell src = 0; src < kCells; ++src) {
-    if (state_.board[src].seat == seat && can_move_from(board, state_.board, src)) {
-      return true;
+    if (state_.board[src].seat == seat) {
+      const Cell dst = first_step_from(board, state_.board, src);
+      if (dst != kNoCell) {
+        move_witnesses_[seat] = {src, dst};
+        return true;
+      }
     }
   }
   return false;
@@ -598,13 +622,38 @@ bool Game::has_move(Seat seat) const {
 
 void Game::eliminate_immobile_seats(Event &event) {
   const auto &board = Board::get();
+  const auto [source, target] = event.move;
   std::bitset<kSeats> immobile;
   for (Seat seat = 0; seat < kSeats; ++seat) {
-    immobile[seat] = state_.alive[seat];
+    if (!state_.alive[seat]) {
+      continue;
+    }
+    auto &witness = move_witnesses_[seat];
+    if (witness.src != kNoCell) {
+      // 腾空别的格点不能使已知的合法首步失效。只检查被走子触及的证明。
+      if (witness.src != source && witness.src != target &&
+          (witness.dst != target || can_enter(board, state_.board, seat, target))) {
+        continue;
+      }
+      const Cell current = witness.src == source ? target : witness.src;
+      if (state_.board[current].seat == seat) {
+        const Cell next = first_step_from(board, state_.board, current);
+        if (next != kNoCell) {
+          witness = {current, next};
+          continue;
+        }
+      }
+      witness = {};
+    }
+    immobile.set(seat);
   }
   for (Cell src = 0; src < kCells && immobile.any(); ++src) {
     const Seat seat = state_.board[src].seat;
-    if (seat != kNoSeat && immobile[seat] && can_move_from(board, state_.board, src)) {
+    if (seat == kNoSeat || !immobile[seat]) {
+      continue;
+    }
+    if (const Cell dst = first_step_from(board, state_.board, src); dst != kNoCell) {
+      move_witnesses_[seat] = {src, dst};
       immobile.reset(seat);
     }
   }
@@ -619,7 +668,7 @@ void Game::eliminate_immobile_seats(Event &event) {
 void Game::advance(Seat candidate, Event &event) {
   for (;;) {
     if (state_.alive[candidate]) {
-      if (immediate_no_move_elimination_ || has_move(candidate)) {
+      if (immediate_no_move_elimination_ || remember_legal_move(candidate)) {
         state_.turn = candidate;
         update_turn_support(candidate);
         return;

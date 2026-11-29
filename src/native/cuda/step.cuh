@@ -284,11 +284,10 @@ __device__ inline bool update_support(DeviceGame &game, const DeviceEvent &event
 
 // 裁判已判定该席仍有走法。只用公开占位和既有候选推断唯一可动棋子。
 __device__ inline bool update_turn_support(DeviceGame &game, const DeviceBoard &board, int seat) {
-  // 已公开移动的棋子若仍有合法首步，轮到该席不会对任何暗子产生新的约束。
-  // 每次都重新检查占位、移动标记、大本营和相邻格，不依赖缓存的棋子身份。
+  // 淘汰检查已确认缓存棋子有合法首步；其他席位清子只会让出格点。
+  // 只有已公开移动过的棋子才能证明轮到该席不会带来新的候选约束。
   const int witness = game.movable_witness[seat];
-  if (witness < cells && game.moved[witness] &&
-      legal_detail::has_open_neighbor(game, board, seat, witness)) {
+  if (witness < cells && game.moved[witness]) {
     return true;
   }
   int possible[seats]{no_cell, no_cell, no_cell, no_cell};

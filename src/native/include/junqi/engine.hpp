@@ -177,7 +177,7 @@ private:
   void eliminate_immobile_seats(Event &event);
   void settle_turn(Seat candidate, Event &event);
   void advance(Seat candidate, Event &event);
-  bool has_move(Seat seat) const;
+  bool remember_legal_move(Seat seat);
   void finish(TerminalReason reason, int winner = -1);
   bool finish_if_eliminated();
 
@@ -192,6 +192,7 @@ private:
   Layouts layouts_{};
   Seat first_{};
   bool immediate_no_move_elimination_{true};
+  std::array<Move, kSeats> move_witnesses_{};
   std::vector<Event> history_;
 };
 

@@ -18,6 +18,19 @@ def json_record(game):
 
 
 class ReplayTests(unittest.TestCase):
+  def test_legacy_fixture_keeps_its_original_elimination_frame(self):
+    path = Path(__file__).with_name("fixtures") / "flag-capture-inventory.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    legacy = build_replay(record)
+    immediate = build_replay({**record, "immediate_no_move_elimination": True})
+    # 第 427 步后东席已经无步；旧棋谱须保留其轮到之前仍在盘面的历史。
+    before_turn = legacy["frames"][427]
+    after_move = immediate["frames"][427]
+    self.assertTrue(before_turn["alive"][1])
+    self.assertEqual(before_turn["elimination_reasons"][1], "NONE")
+    self.assertFalse(after_move["alive"][1])
+    self.assertEqual(after_move["elimination_reasons"][1], "NO_LEGAL_MOVE")
+
   def test_record_and_replay_preserve_elimination_timing(self):
     layouts = judge.record(Game(27))["layouts"]
     for immediate in (False, True):
