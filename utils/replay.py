@@ -81,6 +81,9 @@ def build_replay(record):
   ruleset = record.get("ruleset", RULESET)
   if ruleset != RULESET:
     raise ValueError(f"unsupported ruleset: {ruleset!r}")
+  immediate = record.get("immediate_no_move_elimination", False)
+  if type(immediate) is not bool:
+    raise ValueError("immediate_no_move_elimination must be a boolean")
   actions = record["actions"]
   if not isinstance(actions, list):
     raise ValueError("actions must be a list of absolute action IDs")
@@ -96,7 +99,9 @@ def build_replay(record):
   if type(start) is not int or not 0 <= start <= len(actions):
     raise ValueError("metadata.initial_ply is outside the replay")
 
-  game = judge.game_from_layouts(record["layouts"], record["first"])
+  game = judge.game_from_layouts(
+    record["layouts"], record["first"], immediate_no_move_elimination=immediate
+  )
   frames = [_frame(game)]
   for ply, action in enumerate(actions, 1):
     if type(action) is not int:
@@ -113,6 +118,7 @@ def build_replay(record):
     "subtitle": _text(metadata, "subtitle", "四暗 · 对家组队"),
     "teams": teams,
     "ruleset": ruleset,
+    "immediate_no_move_elimination": immediate,
     "initial_ply": start,
     "highlights": annotations(metadata, len(actions)),
     "board": {key: topology[key].tolist() for key in _BOARD_FIELDS},

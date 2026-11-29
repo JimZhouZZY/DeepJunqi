@@ -137,7 +137,7 @@ struct Event {
 
 class Game {
 public:
-  explicit Game(const Layouts &layouts, Seat first = 0);
+  explicit Game(const Layouts &layouts, Seat first = 0, bool immediate_no_move_elimination = true);
   static Game random(std::uint64_t seed, Seat first = 0);
   // Judge fixture for an arbitrary position. It has no prior event history.
   static Game from_position(const State &state);
@@ -147,6 +147,9 @@ public:
   [[nodiscard]] int winner() const { return state_.winner; }
   [[nodiscard]] unsigned ply() const { return state_.ply; }
   [[nodiscard]] Seat first() const { return first_; }
+  [[nodiscard]] bool immediate_no_move_elimination() const {
+    return immediate_no_move_elimination_;
+  }
   [[nodiscard]] const State &state() const { return state_; }
   [[nodiscard]] const Layouts &layouts() const { return layouts_; }
   [[nodiscard]] const std::vector<Event> &history() const { return history_; }
@@ -166,12 +169,15 @@ private:
   friend class Batch;
 
   std::bitset<kCells> destinations(Cell source, bool use_engineer) const;
-  bool has_move_and_update_support(Seat seat);
+  void update_turn_support(Seat seat);
   void update_piece_support(const Event &event, bool engineer_move, Seat defender);
   void propagate_support(Seat owner);
   void apply(Move move);
   void eliminate(Seat seat, EliminationReason reason, Event &event);
+  void eliminate_immobile_seats(Event &event);
+  void settle_turn(Seat candidate, Event &event);
   void advance(Seat candidate, Event &event);
+  bool has_move(Seat seat) const;
   void finish(TerminalReason reason, int winner = -1);
   bool finish_if_eliminated();
 
@@ -185,6 +191,7 @@ private:
   }();
   Layouts layouts_{};
   Seat first_{};
+  bool immediate_no_move_elimination_{true};
   std::vector<Event> history_;
 };
 

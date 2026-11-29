@@ -18,6 +18,13 @@ namespace {
 
 constexpr char kRuleset[] = "four-dark-v1";
 
+bool exact_boolean(py::handle value) {
+  if (!PyBool_Check(value.ptr())) {
+    throw py::type_error("immediate_no_move_elimination must be a boolean");
+  }
+  return value.ptr() == Py_True;
+}
+
 template <typename T> T exact_integer(py::handle value) {
   if (PyBool_Check(value.ptr()) || !PyIndex_Check(value.ptr())) {
     throw py::type_error("expected an integer");
@@ -370,6 +377,7 @@ py::dict record(const Game &game) {
   }
   py::dict result;
   result["ruleset"] = kRuleset;
+  result["immediate_no_move_elimination"] = game.immediate_no_move_elimination();
   result["layouts"] = encode_layouts(game.layouts());
   result["first"] = game.first();
   result["actions"] = copy_vector<ActionId>(actions);
@@ -655,8 +663,10 @@ PYBIND11_MODULE(_junqi, module) {
     py::arg("seed"));
   module.def(
     "_game_from_layouts",
-    [](py::sequence layouts, Seat first) { return Game(parse_layouts(layouts), first); },
-    py::arg("layouts"), py::arg("first") = 0);
+    [](py::sequence layouts, Seat first, py::handle immediate_no_move_elimination) {
+      return Game(parse_layouts(layouts), first, exact_boolean(immediate_no_move_elimination));
+    },
+    py::arg("layouts"), py::arg("first") = 0, py::arg("immediate_no_move_elimination") = true);
   module.def(
     "_reset_layouts",
     [](Batch &batch, py::sequence layouts) {
@@ -686,15 +696,17 @@ PYBIND11_MODULE(_junqi, module) {
     py::arg("batch"), py::arg("index"));
   module.def(
     "_replay",
-    [](py::sequence layouts, Seat first, py::iterable actions, std::string_view ruleset) {
+    [](py::sequence layouts, Seat first, py::iterable actions, std::string_view ruleset,
+       py::handle immediate_no_move_elimination) {
       if (ruleset != kRuleset) {
         throw std::invalid_argument("unsupported replay ruleset");
       }
-      Game game(parse_layouts(layouts), first);
+      Game game(parse_layouts(layouts), first, exact_boolean(immediate_no_move_elimination));
       for (auto action : actions) {
         game.step(exact_integer<ActionId>(action));
       }
       return game;
     },
-    py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset);
+    py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset,
+    py::arg("immediate_no_move_elimination") = false);
 }

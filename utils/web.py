@@ -68,11 +68,15 @@ class Scenario:
   layouts: list
   first: int
   actions: list
+  immediate_no_move_elimination: bool = False
 
   @classmethod
   def from_record(cls, record):
     if not isinstance(record, dict) or record.get("ruleset", RULESET) != RULESET:
       raise ValueError(f"scenario must use the {RULESET} ruleset")
+    immediate = record.get("immediate_no_move_elimination", False)
+    if type(immediate) is not bool:
+      raise ValueError("immediate_no_move_elimination must be a boolean")
     metadata = record.get("metadata")
     actions = record.get("actions")
     first = record.get("first")
@@ -96,7 +100,7 @@ class Scenario:
       details[key] = value
     details["highlights"] = annotations(metadata, len(actions))
 
-    scenario = cls(details, record["layouts"], first, actions)
+    scenario = cls(details, record["layouts"], first, actions, immediate)
     expected = metadata.get("expected_actions", [])
     for name, moves in (("actions", actions), ("expected_actions", expected)):
       if not isinstance(moves, list) or any(
@@ -120,7 +124,12 @@ class Scenario:
     return scenario
 
   def game_at(self, ply):
-    return judge.replay(layouts=self.layouts, first=self.first, actions=self.actions[:ply])
+    return judge.replay(
+      layouts=self.layouts,
+      first=self.first,
+      actions=self.actions[:ply],
+      immediate_no_move_elimination=self.immediate_no_move_elimination,
+    )
 
 
 def load_scenarios(paths):

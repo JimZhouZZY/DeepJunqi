@@ -100,9 +100,9 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 | --- | --- |
 | `done` / `winner` | 是否终局及获胜队伍，与现有属性一致。 |
 | `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。 |
-| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：轮到该席但无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
+| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：该席在局面结算时无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
 
-一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段；棋谱输入格式保持不变。
+一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段。
 
 `Game.check_action(action, canonical=False)` 返回 `legal`、`code`、`action`、`src`、`dst`，查询不推进棋局。`src` 和 `dst` 与传入动作使用相同坐标；动作编号超出编码范围时两者均为 `-1`。`Batch.check_actions(actions, canonical=False)` 返回逐环境诊断列表，每项另含 `environment` 索引。
 
@@ -138,5 +138,5 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 
 - `judge.snapshot(game)` and `judge.snapshot_at(batch, index)` export true position data for debugging and auxiliary training targets. The two `board` columns are seat and piece kind. Bit strings for moved pieces and known engineers use cell 0 at the rightmost position.
 - `judge.observe_for(game, seat, history_limit=40, canonical=False)` exports the observation for an explicit seat.
-- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, and absolute move IDs. `judge.replay(**record)` reconstructs the game. These records contain private setups.
+- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the boolean `immediate_no_move_elimination`. `judge.replay(**record)` reconstructs the game. Older records without this field use the original turn-based elimination timing. These records contain private setups.
 - `judge.fork(batch, indices)` makes independent branches of selected current positions with their histories. Repeated indices give separate copies. The branches contain the referee's true positions.

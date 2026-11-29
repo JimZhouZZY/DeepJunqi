@@ -18,6 +18,36 @@ def json_record(game):
 
 
 class ReplayTests(unittest.TestCase):
+  def test_record_and_replay_preserve_elimination_timing(self):
+    layouts = judge.record(Game(27))["layouts"]
+    for immediate in (False, True):
+      with self.subTest(immediate=immediate):
+        game = judge.game_from_layouts(layouts, first=2, immediate_no_move_elimination=immediate)
+        game.step(int(game.legal_actions()[0]))
+        record = json_record(game)
+        self.assertIs(record["immediate_no_move_elimination"], immediate)
+        restored = judge.replay(**record)
+        self.assertIs(judge.record(restored)["immediate_no_move_elimination"], immediate)
+        np.testing.assert_array_equal(restored.observe()["cells"], game.observe()["cells"])
+        self.assertIs(build_replay(record)["immediate_no_move_elimination"], immediate)
+
+    legacy = json_record(judge.game_from_layouts(layouts, immediate_no_move_elimination=False))
+    del legacy["immediate_no_move_elimination"]
+    self.assertIs(judge.record(judge.replay(**legacy))["immediate_no_move_elimination"], False)
+    self.assertIs(build_replay(legacy)["immediate_no_move_elimination"], False)
+    self.assertIs(
+      judge.record(judge.game_from_layouts(layouts))["immediate_no_move_elimination"], True
+    )
+    for invalid in (None, 0, 1, "false"):
+      with self.subTest(invalid=invalid):
+        bad_record = {**legacy, "immediate_no_move_elimination": invalid}
+        with self.assertRaisesRegex(TypeError, "must be a boolean"):
+          judge.replay(**bad_record)
+        with self.assertRaisesRegex(TypeError, "must be a boolean"):
+          judge.game_from_layouts(layouts, immediate_no_move_elimination=invalid)
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+          build_replay(bad_record)
+
   def test_frames_match_referee_and_all_seat_views(self):
     game = Game(27, first=3)
     live = [judge.snapshot(game)]
@@ -29,6 +59,7 @@ class ReplayTests(unittest.TestCase):
       live.append(judge.snapshot(game))
       views.append(self.views(game))
     record = json_record(game)
+    self.assertIs(record["immediate_no_move_elimination"], True)
     data = build_replay(record)
     self.assertEqual(len(data["frames"]), len(record["actions"]) + 1)
     self.assertIsNone(data["frames"][0]["event"])

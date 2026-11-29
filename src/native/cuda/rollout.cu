@@ -57,7 +57,10 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
     }
   }
   DeviceEvent opening{};
-  advance_turn(game, board, game.first, opening);
+  step_detail::eliminate_no_legal_moves(game, board, opening);
+  if (!step_detail::finish_if_eliminated(game)) {
+    advance_turn(game, board, game.first);
+  }
 }
 
 __device__ void observe_cell(const DeviceGame &game, const DeviceBoard &board, int viewer, int cell,

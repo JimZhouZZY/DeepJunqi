@@ -196,7 +196,7 @@ bool ordinary_continuation(const Board &board, Cell prev, Cell current, Cell nex
   return false;
 }
 
-std::vector<ActionId> reference_actions(const State &state) {
+std::vector<ActionId> reference_actions(const State &state, bool stop_after_first = false) {
   if (state.done) {
     return {};
   }
@@ -253,6 +253,9 @@ std::vector<ActionId> reference_actions(const State &state) {
     for (Cell dst = 0; dst < kCells; ++dst) {
       if (reachable[dst]) {
         result.push_back(id(src, dst));
+        if (stop_after_first) {
+          return result;
+        }
       }
     }
   }
@@ -356,6 +359,20 @@ Event reference_step(State &state, ActionId action) {
     return true;
   };
   if (!terminal()) {
+    // 同一次走子造成的退场，要在清除任何无走法席位之前统一判断。
+    auto before_eliminations = state;
+    std::array<bool, kSeats> immobile{};
+    for (Seat seat = 0; seat < kSeats; ++seat) {
+      before_eliminations.turn = seat;
+      immobile[seat] = state.alive[seat] && reference_actions(before_eliminations, true).empty();
+    }
+    for (Seat seat = 0; seat < kSeats; ++seat) {
+      if (immobile[seat]) {
+        eliminate(seat, EliminationReason::NoLegalMove);
+      }
+    }
+  }
+  if (!state.done && !terminal()) {
     if (state.quiet_plies == 70) {
       state.done = true;
       state.turn = kNoSeat;
@@ -363,16 +380,10 @@ Event reference_step(State &state, ActionId action) {
       state.terminal_reason = TerminalReason::NoCollisionLimit;
     } else {
       Seat next = static_cast<Seat>((attacker.seat + 1) % kSeats);
-      while (!terminal()) {
-        if (state.alive[next]) {
-          state.turn = next;
-          if (!reference_actions(state).empty()) {
-            break;
-          }
-          eliminate(next, EliminationReason::NoLegalMove);
-        }
+      while (!state.alive[next]) {
         next = static_cast<Seat>((next + 1) % kSeats);
       }
+      state.turn = next;
     }
   }
   event.done = state.done;
@@ -649,7 +660,11 @@ void termination_examples() {
     "defeated seat must be removed from board");
 
   state = fixture();
+  state.alive[2] = false;
   state.alive[3] = false;
+  state.board[29] = Piece{};
+  state.board[86] = Piece{};
+  state.board[89] = Piece{};
   state.board[116] = Piece{};
   state.board[119] = Piece{};
   state.board[51] = {0, Kind::Bomb};
@@ -657,10 +672,11 @@ void termination_examples() {
   game.step(id(51, 56));
   require(game.done() && game.winner() == 0 && game.turn() == kNoSeat,
           "destroying the last opposing flag must win for team 0");
-  require(game.state().terminal_reason == TerminalReason::TeamEliminated &&
+  require(game.state().terminal_reason == TerminalReason::TeamEliminated && game.state().alive[0] &&
+            game.state().elimination_reasons[0] == EliminationReason::None &&
             game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
             game.state().elimination_reasons[3] == EliminationReason::Unknown,
-          "terminal cause must preserve the final exit and unknown fixture history");
+          "a last-flag capture must win even if the attacking team has no mover left");
   require(game.legal_actions().empty(), "terminal game has legal actions");
   require(game.check_action(id(29, 24)) == ActionError::GameFinished,
           "terminal game must explain rejected moves");
@@ -668,21 +684,23 @@ void termination_examples() {
   state = fixture();
   state.board[59] = {1, Kind::Mine};
   game = Game::from_position(state);
+  require(game.turn() == 0 && !game.state().alive[1] &&
+            game.state().elimination_reasons[1] == EliminationReason::NoLegalMove &&
+            game.ply() == 0 && game.history().empty(),
+          "opening must eliminate an immobile seat even before its turn");
   game.step(id(29, 24));
-  require(game.turn() == 2 && !game.state().alive[1], "next seat without a move must be skipped");
-  require((game.history().back().eliminated & (1 << 1)) != 0,
-          "no-move elimination must be recorded");
-  require(game.state().elimination_reasons[1] == EliminationReason::NoLegalMove,
-          "immobilized seat must record its actual exit cause");
+  require(game.turn() == 2 && game.history().back().eliminated == 0,
+          "the first move must skip a seat already eliminated in the opening");
 
   // 无合法走法也可能淘汰敌队最后一席，不一定由吃旗触发终局。
   state.board[119] = {3, Kind::Mine};
   game = Game::from_position(state);
-  game.step(id(29, 24));
-  game.step(id(89, 84));
-  require(game.done() && game.state().terminal_reason == TerminalReason::TeamEliminated &&
-            game.state().elimination_reasons[3] == EliminationReason::NoLegalMove,
-          "last immobilized opponent must end the match with its exit cause");
+  require(game.done() && game.winner() == 0 && game.turn() == kNoSeat &&
+            game.state().terminal_reason == TerminalReason::TeamEliminated &&
+            game.state().elimination_reasons[1] == EliminationReason::NoLegalMove &&
+            game.state().elimination_reasons[3] == EliminationReason::NoLegalMove &&
+            game.ply() == 0 && game.history().empty(),
+          "an immobilized team must lose before any opening move");
 
   state = fixture();
   state.quiet_plies = 69;
@@ -692,13 +710,21 @@ void termination_examples() {
   require(game.state().terminal_reason == TerminalReason::NoCollisionLimit,
           "quiet draw must have a distinct terminal reason");
 
-  // 第 70 步先判静默和棋，尚未轮到的无棋席位此时不应提前淘汰。
-  state.board[59] = {1, Kind::Mine};
+  // 北席最后一枚活动棋子进入对家大本营，同时堵住南席最后一子的唯一出口。
+  state.board[83] = state.board[29];
+  state.board[29] = {};
+  state.board[84] = {2, Kind::Mine};
   game = Game::from_position(state);
-  game.step(id(29, 24));
-  require(game.state().alive[1] && game.state().elimination_reasons[1] == EliminationReason::None &&
-            game.state().terminal_reason == TerminalReason::NoCollisionLimit,
-          "new metadata must preserve quiet-draw precedence over turn advance");
+  require(game.state().alive[0] && game.state().alive[2],
+          "both allied seats must be able to move before headquarters entry");
+  game.step(id(83, 88));
+  require(game.done() && game.winner() == 1 && game.ply() == 1 && game.state().quiet_plies == 70 &&
+            game.state().turn == kNoSeat &&
+            game.state().terminal_reason == TerminalReason::TeamEliminated &&
+            game.state().elimination_reasons[0] == EliminationReason::NoLegalMove &&
+            game.state().elimination_reasons[2] == EliminationReason::NoLegalMove &&
+            game.history().back().eliminated == ((1U << 0) | (1U << 2)),
+          "both allied seats must exit on the same position before a quiet draw");
 
   state = fixture();
   state.board[29] = {0, Kind::Mine};
@@ -751,32 +777,49 @@ void compound_rule_boundaries() {
   require(game.check_action(id(7, 6)) == ActionError::CampProtected,
           "a newly occupied camp must immediately protect its occupant");
 
-  // 一次走子可触发多个席位连锁退场，但不能额外累计走子或静默步数。
-  for (Seat seat : {1, 2, 3}) {
-    state = fixture();
-    for (Seat immobile = 1; immobile <= seat; ++immobile) {
-      state.board[sector_cell(immobile, 5, 4)] = {immobile, Kind::Mine};
-    }
-    game = Game::from_position(state);
-    auto expected = game.state();
-    const auto event = reference_step(expected, id(29, 24));
-    game.step(id(29, 24));
-    require(game.state() == expected && game.history().back() == event,
-            "cascade elimination differs from the reference");
-    require(game.ply() == 1 && game.state().quiet_plies == 1,
-            "automatic exits must not count as moves");
-    require(game.done() == (seat == 3), "cascade should finish only when one team is gone");
+  // 北席和西席的最后一枚活动棋子同归于尽，两席须在东席接手前退场。
+  state = fixture();
+  state.board[124] = state.board[29];
+  state.board[125] = state.board[119];
+  state.board[29] = {};
+  state.board[119] = {};
+  game = Game::from_position(state);
+  auto expected = game.state();
+  const auto event = reference_step(expected, id(124, 125));
+  game.step(id(124, 125));
+  require(game.state() == expected && game.history().back() == event && !game.done() &&
+            game.turn() == 1 && game.ply() == 1 && game.history().size() == 1 &&
+            game.state().quiet_plies == 0 && event.eliminated == ((1U << 0) | (1U << 3)) &&
+            game.state().elimination_reasons[0] == EliminationReason::NoLegalMove &&
+            game.state().elimination_reasons[3] == EliminationReason::NoLegalMove,
+          "last mobile losses must eliminate the mover and out-of-turn defender in one event");
+  for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+    const auto &support = game.piece_support(viewer);
+    require(support[26] == 0 && support[116] == 0,
+            "immediately eliminated seats must lose all identity candidates");
   }
+
+  // 对家已退场时，两队最后一枚活动棋子同归于尽，两队同时退场。
+  state.alive[1] = state.alive[2] = false;
+  for (Cell cell : {56, 59, 86, 89}) {
+    state.board[cell] = {};
+  }
+  game = Game::from_position(state);
+  game.step(id(124, 125));
+  require(game.done() && game.winner() == -1 && game.turn() == kNoSeat &&
+            game.state().terminal_reason == TerminalReason::TeamEliminated &&
+            game.history().back().eliminated == ((1U << 0) | (1U << 3)),
+          "simultaneous loss of both teams must finish the game as a team-elimination draw");
 
   // 司令双亡后，该席可能同一步无棋可走：历史保留亮旗，盘面清除已退场军旗。
   state = fixture();
-  state.board[51] = {0, Kind::Bomb};
-  state.board[56] = {1, Kind::Marshal};
-  state.board[58] = {1, Kind::Flag};
+  state.board[50] = {0, Kind::Bomb};
+  state.board[55] = {1, Kind::Marshal};
+  state.moved.set(55);
   state.board[59] = {};
   game = Game::from_position(state);
-  game.step(id(51, 56));
-  require(game.history().back().revealed_flags[1] == 58 &&
+  game.step(id(50, 55));
+  require(game.history().back().revealed_flags[1] == 56 &&
             game.history().back().eliminated == (1U << 1) &&
             game.state().revealed_flags[1] == kNoCell &&
             game.state().elimination_reasons[1] == EliminationReason::NoLegalMove,

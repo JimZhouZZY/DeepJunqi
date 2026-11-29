@@ -120,6 +120,36 @@ __device__ inline bool finish_if_eliminated(DeviceGame &game) {
   return true;
 }
 
+__device__ inline bool has_move_from(const DeviceGame &game, const DeviceBoard &board, int seat,
+                                     int source) {
+  return legal_detail::movable_source(game, board, seat, source) &&
+         legal_detail::has_open_neighbor(game, board, seat, source);
+}
+
+__device__ inline void eliminate_no_legal_moves(DeviceGame &game, const DeviceBoard &board,
+                                                DeviceEvent &event) {
+  unsigned pending = 0;
+  for (int seat = 0; seat < seats; ++seat) {
+    const int witness = game.movable_witness[seat];
+    if (game.alive[seat] && (witness >= cells || !has_move_from(game, board, seat, witness))) {
+      pending |= 1u << seat;
+    }
+  }
+  for (int source = 0; source < cells && pending != 0; ++source) {
+    const int seat = game.owner[source];
+    if (seat < seats && (pending & (1u << seat)) && has_move_from(game, board, seat, source)) {
+      game.movable_witness[seat] = source;
+      pending &= ~(1u << seat);
+    }
+  }
+  // 所有席位用同一盘面判定。清子后让出的格点不改变本次退场结果。
+  for (int seat = 0; pending != 0 && seat < seats; ++seat) {
+    if (pending & (1u << seat)) {
+      eliminate(game, seat, event);
+    }
+  }
+}
+
 __device__ inline void reveal_flag(DeviceGame &game, int seat, DeviceEvent &event) {
   for (int cell = 0; cell < cells; ++cell) {
     if (game.owner[cell] == seat && game.kind[cell] == flag) {
@@ -252,9 +282,8 @@ __device__ inline bool update_support(DeviceGame &game, const DeviceEvent &event
          (defender_updates == 0 || propagate_support(game, defender_owner, defender_updates));
 }
 
-// 真值只用于裁判决定是否轮到该席。候选收缩只依赖公开占位和各席已有候选。
-__device__ inline bool has_move_and_update_support(DeviceGame &game, const DeviceBoard &board,
-                                                   int seat, bool &consistent) {
+// 裁判已判定该席仍有走法。只用公开占位和既有候选推断唯一可动棋子。
+__device__ inline bool update_turn_support(DeviceGame &game, const DeviceBoard &board, int seat) {
   // 已公开移动的棋子若仍有合法首步，轮到该席不会对任何暗子产生新的约束。
   // 每次都重新检查占位、移动标记、大本营和相邻格，不依赖缓存的棋子身份。
   const int witness = game.movable_witness[seat];
@@ -264,7 +293,6 @@ __device__ inline bool has_move_and_update_support(DeviceGame &game, const Devic
   }
   int possible[seats]{no_cell, no_cell, no_cell, no_cell};
   unsigned unresolved = ((1u << seats) - 1) & ~(1u << seat);
-  bool has_move = false;
   for (int source = 0; source < cells; ++source) {
     if (!legal_detail::has_open_neighbor(game, board, seat, source)) {
       continue;
@@ -273,7 +301,6 @@ __device__ inline bool has_move_and_update_support(DeviceGame &game, const Devic
       game.movable_witness[seat] = source;
       return true;
     }
-    has_move |= legal_detail::movable_source(game, board, seat, source);
     for (int viewer = 0; viewer < seats; ++viewer) {
       const auto mask = game.support[viewer][source];
       if ((unresolved & (1u << viewer)) && (mask & movable)) {
@@ -284,24 +311,19 @@ __device__ inline bool has_move_and_update_support(DeviceGame &game, const Devic
         }
       }
     }
-    if (has_move && unresolved == 0) {
+    if (unresolved == 0) {
       return true;
     }
-  }
-  if (!has_move) {
-    return false;
   }
   for (int viewer = 0; viewer < seats; ++viewer) {
     if (unresolved & (1u << viewer)) {
       if (possible[viewer] == no_cell) {
-        consistent = false;
-        return true;
+        return false;
       }
       game.support[viewer][possible[viewer]] &= movable;
     }
   }
-  consistent = propagate_support(game, seat, unresolved);
-  return true;
+  return propagate_support(game, seat, unresolved);
 }
 
 } // namespace step_detail
@@ -323,20 +345,12 @@ __device__ inline unsigned short placement_support(const DeviceBoard &board, int
   return support;
 }
 
-__device__ inline bool advance_turn(DeviceGame &game, const DeviceBoard &board, int candidate,
-                                    DeviceEvent &event) {
-  while (!step_detail::finish_if_eliminated(game)) {
-    if (game.alive[candidate]) {
-      bool consistent = true;
-      if (step_detail::has_move_and_update_support(game, board, candidate, consistent)) {
-        game.turn = candidate;
-        return consistent;
-      }
-      step_detail::eliminate(game, candidate, event);
-    }
+__device__ inline bool advance_turn(DeviceGame &game, const DeviceBoard &board, int candidate) {
+  while (!game.alive[candidate]) {
     candidate = (candidate + 1) % seats;
   }
-  return true;
+  game.turn = candidate;
+  return step_detail::update_turn_support(game, board, candidate);
 }
 
 // The caller validates legality before applying the action.
@@ -388,11 +402,14 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
   if (!finish_if_eliminated(game)) {
-    if (game.quiet_plies == quiet_limit) {
-      game.done = 1;
-      game.turn = no_cell;
-    } else if (!advance_turn(game, board, (attacker_seat + 1) % seats, event)) {
-      return false;
+    eliminate_no_legal_moves(game, board, event);
+    if (!finish_if_eliminated(game)) {
+      if (game.quiet_plies == quiet_limit) {
+        game.done = 1;
+        game.turn = no_cell;
+      } else if (!advance_turn(game, board, (attacker_seat + 1) % seats)) {
+        return false;
+      }
     }
   }
   event.winner = game.winner;

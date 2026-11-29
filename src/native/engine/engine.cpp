@@ -31,6 +31,25 @@ bool same_team(Seat a, Seat b) {
   return (a % 2) == (b % 2);
 }
 
+bool has_open_neighbor(const Board &board, std::span<const Piece, kCells> position, Cell source,
+                       Seat seat) {
+  if (board.terrain[source] == Terrain::Headquarters) {
+    return false;
+  }
+  const auto can_enter = [&](Cell target) {
+    const Seat owner = position[target].seat;
+    return owner == kNoSeat || (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
+  };
+  // 公路和铁路的任意合法路径都从一个可直接进入的相邻格开始。
+  return std::ranges::any_of(board.road[source], can_enter) ||
+         std::ranges::any_of(board.rail[source], can_enter);
+}
+
+bool can_move_from(const Board &board, std::span<const Piece, kCells> position, Cell source) {
+  const auto [seat, kind] = position[source];
+  return movable(kind) && has_open_neighbor(board, position, source, seat);
+}
+
 bool allowed_at(Cell cell, Kind kind) {
   const unsigned row = (cell % 30) / 5;
   switch (kind) {
@@ -267,7 +286,9 @@ Layouts random_layouts(std::uint64_t seed) {
 }
 
 // 每席只拥有自己的真实等级；其他席位从合法部署候选开始推断。
-Game::Game(const Layouts &layouts, Seat first) : layouts_(layouts), first_(first) {
+Game::Game(const Layouts &layouts, Seat first, bool immediate_no_move_elimination)
+    : layouts_(layouts), first_(first),
+      immediate_no_move_elimination_(immediate_no_move_elimination) {
   if (!valid_seat(first)) {
     throw std::invalid_argument("invalid first seat");
   }
@@ -289,7 +310,7 @@ Game::Game(const Layouts &layouts, Seat first) : layouts_(layouts), first_(first
     propagate_support(seat);
   }
   Event opening;
-  advance(first, opening);
+  settle_turn(first, opening);
 }
 
 Game Game::random(std::uint64_t seed, Seat first) {
@@ -356,7 +377,7 @@ Game Game::from_position(const State &state) {
     game.propagate_support(seat);
   }
   Event opening;
-  game.advance(state.turn, opening);
+  game.settle_turn(state.turn, opening);
   return game;
 }
 
@@ -417,37 +438,24 @@ std::bitset<kCells> Game::destinations(Cell source, bool use_engineer) const {
   return movement_destinations(state_.board, source, state_.board[source], use_engineer);
 }
 
-bool Game::has_move_and_update_support(Seat seat) {
+void Game::update_turn_support(Seat seat) {
   const auto &board = Board::get();
-  const auto can_enter = [&](Cell target) {
-    const auto owner = state_.board[target].seat;
-    return owner == kNoSeat || (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
-  };
   std::array<Cell, kSeats> candidates;
   candidates.fill(kNoCell);
   std::bitset<kSeats> multiple(1U << seat);
-  bool has_move = false;
   for (Cell src = 0; src < kCells; ++src) {
-    const auto piece = state_.board[src];
-    // 任一合法走法都有可达的第一条公路或铁路边。这里无需枚举后续路径。
-    if (piece.seat != seat || board.terrain[src] == Terrain::Headquarters ||
-        !(std::ranges::any_of(board.road[src], can_enter) ||
-          std::ranges::any_of(board.rail[src], can_enter))) {
+    if (state_.board[src].seat != seat || !has_open_neighbor(board, state_.board, src, seat)) {
       continue;
     }
-    has_move |= movable(piece.kind);
     for (Seat viewer = 0; viewer < kSeats; ++viewer) {
       if (!multiple[viewer] && (support_[viewer][src] & kMovableKinds)) {
         multiple[viewer] = candidates[viewer] != kNoCell;
         candidates[viewer] = src;
       }
     }
-    if (has_move && multiple.all()) {
-      return true;
+    if (multiple.all()) {
+      return;
     }
-  }
-  if (!has_move) {
-    return false;
   }
 
   // 轮到该席本身证明存在走法。只在本观察席能定位唯一来源时收紧候选。
@@ -462,7 +470,6 @@ bool Game::has_move_and_update_support(Seat seat) {
   if (changed) {
     propagate_support(seat);
   }
-  return true;
 }
 
 void Game::legal_actions(std::vector<ActionId> &output) const {
@@ -579,17 +586,68 @@ bool Game::finish_if_eliminated() {
   return true;
 }
 
-// 跳过已退场席位，淘汰轮到但无棋可走的席位，并在每次淘汰后检查队伍胜负。
+bool Game::has_move(Seat seat) const {
+  const auto &board = Board::get();
+  for (Cell src = 0; src < kCells; ++src) {
+    if (state_.board[src].seat == seat && can_move_from(board, state_.board, src)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Game::eliminate_immobile_seats(Event &event) {
+  const auto &board = Board::get();
+  std::bitset<kSeats> immobile;
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    immobile[seat] = state_.alive[seat];
+  }
+  for (Cell src = 0; src < kCells && immobile.any(); ++src) {
+    const Seat seat = state_.board[src].seat;
+    if (seat != kNoSeat && immobile[seat] && can_move_from(board, state_.board, src)) {
+      immobile.reset(seat);
+    }
+  }
+  // 统一用清除前的盘面判定，再同时退场，避免清子顺序影响结果。
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    if (immobile[seat]) {
+      eliminate(seat, EliminationReason::NoLegalMove, event);
+    }
+  }
+}
+
 void Game::advance(Seat candidate, Event &event) {
-  while (!finish_if_eliminated()) {
+  for (;;) {
     if (state_.alive[candidate]) {
-      if (has_move_and_update_support(candidate)) {
+      if (immediate_no_move_elimination_ || has_move(candidate)) {
         state_.turn = candidate;
+        update_turn_support(candidate);
         return;
       }
+      // 旧棋谱按记录当时的轮转规则重放。
       eliminate(candidate, EliminationReason::NoLegalMove, event);
+      if (finish_if_eliminated()) {
+        return;
+      }
     }
     candidate = static_cast<Seat>((candidate + 1) % kSeats);
+  }
+}
+
+void Game::settle_turn(Seat candidate, Event &event) {
+  if (finish_if_eliminated()) {
+    return;
+  }
+  if (immediate_no_move_elimination_) {
+    eliminate_immobile_seats(event);
+    if (finish_if_eliminated()) {
+      return;
+    }
+  }
+  if (state_.quiet_plies == kQuietLimit) {
+    finish(TerminalReason::NoCollisionLimit);
+  } else {
+    advance(candidate, event);
   }
 }
 
@@ -737,13 +795,7 @@ void Game::apply(Move move) {
 
   ++state_.ply;
   state_.quiet_plies = event.outcome == Outcome::Quiet ? state_.quiet_plies + 1 : 0;
-  if (!finish_if_eliminated()) {
-    if (state_.quiet_plies == kQuietLimit) {
-      finish(TerminalReason::NoCollisionLimit);
-    } else {
-      advance(static_cast<Seat>((attacker.seat + 1) % kSeats), event);
-    }
-  }
+  settle_turn(static_cast<Seat>((attacker.seat + 1) % kSeats), event);
   event.done = done();
   event.winner = winner();
 }

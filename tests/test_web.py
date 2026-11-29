@@ -51,6 +51,23 @@ class ScenarioTests(unittest.TestCase):
       [("model-1", "测试策略", self.policy)], scenarios=[Scenario.from_record(self.record)]
     )
 
+  def test_scenario_preserves_recorded_elimination_timing(self):
+    for immediate in (False, True):
+      with self.subTest(immediate=immediate):
+        record = {**self.record, "immediate_no_move_elimination": immediate}
+        scenario = Scenario.from_record(record)
+        self.assertIs(scenario.immediate_no_move_elimination, immediate)
+        for ply in range(len(record["actions"]) + 1):
+          game = scenario.game_at(ply)
+          self.assertIs(judge.record(game)["immediate_no_move_elimination"], immediate)
+    legacy = {
+      key: value for key, value in self.record.items() if key != "immediate_no_move_elimination"
+    }
+    self.assertIs(Scenario.from_record(legacy).immediate_no_move_elimination, False)
+    for invalid in (None, 0, 1, "false"):
+      with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "must be a boolean"):
+        Scenario.from_record({**self.record, "immediate_no_move_elimination": invalid})
+
   def test_frames_and_analysis_use_replayed_information_state(self):
     self.assertEqual(self.app.config["scenarios"][0]["id"], "opening")
     catalog = self.app.scenario_frames("opening")
@@ -63,6 +80,7 @@ class ScenarioTests(unittest.TestCase):
         layouts=self.record["layouts"],
         first=self.first,
         actions=self.record["actions"][:index],
+        immediate_no_move_elimination=self.record["immediate_no_move_elimination"],
       )
       self.assertEqual(frame["legal"], [])
       self.assertEqual(frame["terminal_reason"], game.status()["terminal_reason"])
