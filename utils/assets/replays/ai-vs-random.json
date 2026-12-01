@@ -58,7 +58,7 @@
     ],
     "initial_ply": 224,
     "provenance": {
-      "checkpoint": "titan:~/code/junqi/runs/titan-fork-20261113/checkpoint_0012.pt",
+      "checkpoint": "titan-fork-20261113/checkpoint_0012.pt",
       "layout_seed": 704812,
       "action_seed": 87011,
       "pool_size": 64,

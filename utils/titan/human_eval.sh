@@ -3,9 +3,9 @@
 set -euo pipefail
 
 run="$(cd "$(dirname "$0")" && pwd)"
-python="$HOME/venvs/atdc-gpu-20261105/bin/python"
+python="${JUNQI_PYTHON:-python3}"
 export PYTHONPATH="$run/runtime/src:$run/runtime:$run/runtime/build"
-export CUDA_VISIBLE_DEVICES=3 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUNBUFFERED=1
 
 # 常规评测使用固定面板与种子，方便连续检查训练进展。
 routine_seed=2026111399
@@ -41,7 +41,7 @@ fi
 
 # 与定时评测共用锁，避免同时占用同一张评测卡。
 exec 9>"$run/eval.lock"
-if ! /usr/bin/flock -n 9; then
+if ! flock -n 9; then
   printf 'Another Junqi evaluation is holding %s.\n' "$run/eval.lock" >&2
   if [[ "$pairs" == 64 ]]; then
     exit 0

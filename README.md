@@ -4,7 +4,11 @@ DeepJunqi 是面向四暗四国军棋的自博弈 AI。四席对家组队，各�
 
 训练参考 [Ataraxos](https://www.nature.com/articles/s41586-026-11036-y) 的布阵与行棋建模思路，将两类策略分开学习，并以队伍的终局胜负作为训练反馈。项目提供启发式教师模仿学习、PPO 自博弈训练和换边评估。
 
+仓库同时提供 `two-dark-v1` 双人暗棋裁判、CUDA 批量环境和布阵与行棋联合自博弈，见 [双人暗棋](docs/two-dark.md)。
+
 项目以 C++ 实现裁判和批量环境，以 Python 组织网络、策略与训练，并提供网页对弈和棋谱复盘。源码、工具、测试和文档按职责组织，便于独立开发与验证。
+
+真人对战时可双击 `tools/open_human_adapter.cmd` 打开本地人工适配器。它不操作第三方 App，只记录你手动输入的走法和战斗结果，并用本地 EMA 权重给出合法动作建议。详细流程见 [真人对战适配器](docs/human-adapter.md)。
 
 ## 项目架构
 
@@ -27,16 +31,17 @@ flowchart TB
     rollout --> legal & board
   end
 
-  subgraph python["src/junqi：9 个核心文件"]
+  subgraph python["src/junqi：核心模块"]
     api["__init__.py<br/>Game、Batch、规则常量与枚举"]
     judge["judge.py<br/>裁判真值、阵型、重放与分支接口"]
-    networks["networks.py<br/>PolicyValueNet、AtaraxosMoveNet、AtaraxosSetupNet<br/>网络层、前向计算与布阵增量解码"]
+    networks["networks.py<br/>行棋和布阵网络、布阵增量解码"]
     agent["agent.py<br/>策略工厂、输入适配、权重推理与分析<br/>布阵采样与人类阵型池"]
     heuristic["heuristics.py<br/>random、greedy、tactical、strategic、railguard<br/>strong：战果分支、回吃、保旗与路径评分<br/>统一历史需求、动作评分与推理规则"]
     checkpoint["checkpoint.py<br/>权重、Adam、随机状态与断点恢复<br/>快照协议、原子文件和 JSON 写入"]
     move_train["move_train.py<br/>行棋采样、回报、PPO、模仿、DDP 与计时"]
     setup_train["setup_train.py<br/>神经网络和表格布阵训练"]
     arena["arena.py<br/>单局与批量对弈、棋谱生成<br/>配对换边、置信区间与折返诊断"]
+    two_dark["two_dark*.py<br/>双人观测、布阵采样、行棋训练与教师"]
 
     api & judge --> bindings
     networks --> api
@@ -44,6 +49,7 @@ flowchart TB
     heuristic --> api
     move_train --> agent & checkpoint
     setup_train --> networks & agent & arena & checkpoint
+    two_dark --> networks
     arena --> agent & judge & checkpoint
   end
 
@@ -214,4 +220,6 @@ python -m junqi.move_train --output-dir runs/strong-teacher --teacher strong --i
 | [Titan 基础训练](docs/titan-training.md) | 环境、短跑和断点恢复 |
 | [四卡基础策略](docs/titan-four-gpu.md) | 图网络、自博弈、布阵与推理实验 |
 | [Ataraxos 训练](docs/titan-ataraxos.md) | Transformer、人类阵型、持续训练和评测交接 |
+| [双人暗棋](docs/two-dark.md) | `two-dark-v1` 规则、隐藏观测、GPU state、Ataraxos 行棋网络与终局 |
+| [双人分支交接](docs/two-dark-release-audit.md) | 构建、验证、评测与文件来源 |
 | [CUDA 采样原型](docs/cuda-rollout.md) | 构建、CPU 裁判一致性验证与测速 |

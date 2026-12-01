@@ -18,8 +18,7 @@
 沿用 [Titan 环境](titan-training.md#环境)。重新编译 C++ 引擎后，检查 Python 观测包含 `piece_support`。本轮使用 TITAN Xp 的 FP32。
 
 ```sh
-cd ~/code/junqi
-PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
+PYTHON="$(command -v python3)"
 export PYTHONPATH="$PWD/src:$PWD:$PWD/build:$PWD/.junqi-tools"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 export NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1
@@ -98,7 +97,7 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 
 ## 四卡持续训练与交接
 
-2026-11-13 起，Titan 的 `junqi-human-train.service` 以用户服务运行。训练没有固定结束时间，进程异常退出后由服务从最新完整断点恢复。Titan 已为训练账号启用 lingering，服务可在 SSH 断开或正常重启后独立运行。运行目录为 `~/code/junqi/runs/titan-human-long-20261113/`。其中 `runtime/` 固定本次 Python 代码和引擎，`inputs/` 固定模型、阵型和校验值。启动和评测脚本以及服务配置保存在运行目录。
+长跑的训练进程从最近一次完整断点恢复。运行目录中的 `runtime/` 固定本次 Python 代码和引擎，`inputs/` 固定模型、阵型和校验值。
 
 初始权重取 `move-pilot/checkpoint_0024.pt`。它在人类留出阵型上对 `railguard` 的无交战折返率低于续跑末尾检查点。每卡 24 局，PPO 小批量 128，单轮更新。每局四席独立抽取训练集原始方向阵型。前 6,360 次更新中，50% 对局使用旧模型作为冻结对手，其余为当前策略自博弈。学习率 `3e-5` 在 600 次更新内降至 `1e-5`。合法走法先验的 KL 系数 `0.025` 在 900 次更新内降至 `0.005`，采样策略 KL 系数为 `0.1`，熵系数为 `0.004`。
 
@@ -106,32 +105,28 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 
 - `trainer/latest.pt` 每 8 次更新原子保存，包括模型、优化器和四个进程的随机状态。异常退出后，日志中超出断点的更新会在恢复时回滚。
 - `trainer/checkpoint_*.pt` 每 32 次更新保存纯权重快照，可评测或热启动。每次成功评测后，评测器保留最近 12 份以及近 7 个上海自然日每天最新的一份，回收更旧的纯权重文件。评测结果及 `latest.pt` 不参与轮换。需要长期保留的快照可单独复制到运行目录的其他位置。
-- `junqi-human-eval.timer` 每逢整点和半点触发评测服务。第 11072 次更新的快照是当前主对手，1504 延续历史对照。两者固定在 `inputs/reference-11072.pt` 和 `inputs/reference-1504.pt`，独立于训练快照轮换。每个对手跑 64 对（128 局），种子为 `2026111399`。每对从人类留出阵型池抽取四席原始方向的阵型，固定阵型与先手，只交换双方模型。报告记录胜和负、得分的配对 95% 区间、静默判和与候选模型的无交战折返。
+- 这次实验每半小时评测一次。第 11072 次更新的快照是当前主对手，1504 延续历史对照。两者固定在 `inputs/reference-11072.pt` 和 `inputs/reference-1504.pt`，独立于训练快照轮换。每个对手跑 64 对（128 局），种子为 `2026111399`。每对从人类留出阵型池抽取四席原始方向的阵型，固定阵型与先手，只交换双方模型。报告记录胜和负、得分的配对 95% 区间、静默判和与候选模型的无交战折返。
 - 日常评测在第 4 张卡上与训练并行，完整报告原子写入 `trainer/eval/panel-11072-1504/`。旧面板的结果保存在 `trainer/eval/panel-1504-continuation/`、`trainer/eval/panel-1504/` 和 `trainer/eval/` 根目录，可按共同对手对照。现行 `eval.sh` 的版本见 [Titan 评测脚本](../utils/titan/human_eval.sh)。
 
 ```sh
-ssh titan
-RUN="$HOME/code/junqi/runs/titan-human-long-20261113"
-systemctl --user status junqi-human-train.service junqi-human-eval.timer --no-pager
-systemctl --user list-timers junqi-human-eval.timer --no-pager
+RUN="runs/titan-human-long"
 tail -n 3 "$RUN/trainer/metrics.jsonl"
 ls -lt "$RUN/trainer/eval/panel-11072-1504/"
-journalctl --user -u junqi-human-train.service -u junqi-human-eval.service -n 30 --no-pager
 ```
 
 选定里程碑快照后，手动调用同一个脚本，分别对 11072、1504、短跑末尾和首轮 PPO 各跑 256 对（512 局）。下例的 `SNAPSHOT` 是选定的纯权重文件路径。脚本默认生成新种子，也可在命令末尾传入显式种子。报告写入 `trainer/eval/milestone-11072-1504/seed-<种子>/`。里程碑复验与常规评测共用互斥锁，占用期间常规评测跳过该轮，定时器在下一轮继续。两者使用同一留出阵型池，种子更换会重新抽取开局和行棋。对短跑末尾重点复查静默和棋。
 
 ```sh
-cd "$HOME/code/junqi/runs/titan-human-long-20261113"
+cd "$RUN"
 bash eval.sh milestone "$SNAPSHOT"
 ```
 
-需要人工维护时，在 `trainer/` 创建 `stop` 文件会让训练完成当轮并保存后退出。清除该文件再启动 `junqi-human-train.service` 即可从 `latest.pt` 接着跑。
+需要人工维护时，在 `trainer/` 创建 `stop` 文件会让训练完成当轮并保存后退出。清除该文件后可从 `latest.pt` 恢复训练。
 
 ### 2026-11-16 四卡性能维护
 
 在第 13838 次更新的完整断点上对照测速。合并采样张量回传、复用整批观测并缓存模型的阶段归一化常量后，原配置的四卡试验连续 8 次更新的模型、Adam 和各卡随机状态与原版逐项一致。随后测试每卡 24、48、96 和 128 局，以及优化批量、Adam 和 NCCL 传输方式。每卡 96 局、优化批量 256 的试验在预热后完成约 2,426 步/秒和 594 条有效训练样本/秒，原版为 2,067 步/秒和 490 条/秒。测速期间评测独立停用。
 
-生产训练用 `runtime-perf-q1OKHE/` 从第 13838 次更新继续，每次更新采样 384 局。`latest.pt` 每 2 次更新保存，编号快照每 8 次更新保存，以维持原先的大致保存间隔。`trainer/performance-transition.json` 记录断点、配置及回滚文件。完整对照记录位于同级运行目录 `junqi-perf-20261116-q1OKHE/`。半小时评测沿用之前的固定对手、留出阵型和种子。
+生产训练用 优化后的运行代码从第 13838 次更新继续，每次更新采样 384 局。`latest.pt` 每 2 次更新保存，编号快照每 8 次更新保存，以维持原先的大致保存间隔。`trainer/performance-transition.json` 记录断点、配置及回滚文件。半小时评测沿用之前的固定对手、留出阵型和种子。
 
 信念与搜索可以在稳定的行棋、布阵检查点上接入。四暗军棋的未公开棋子包括对家和两位对手，也包括身份不明的阵亡棋子。信念解码可预测其原始阵型，按各席库存和部署规则约束，并用公开轨迹回放验证。搜索的模拟席位各自读取采样世界中自己的棋种和公开事件。首个对照在同一冻结行棋上比较直接出手、规则约束采样加搜索、学习信念加搜索，同时测每步延迟。[Ataraxos 信念与搜索](https://arxiv.org/html/2511.07312v2#S3.SS5)
