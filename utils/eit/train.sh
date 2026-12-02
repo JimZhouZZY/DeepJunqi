@@ -22,6 +22,7 @@ launch=(
 )
 fresh=(
   --architecture ataraxos --width 384 --transformer-depth 8 --transformer-heads 8
+  --direction -1
   --history-limit 64 --precision bf16 --fused-adam
   --cuda-judge-library "$release/build-cuda/libjunqi_cuda_rollout.so"
   --seed 2026112701 --envs 1536 --minibatch 2048 --epochs 1

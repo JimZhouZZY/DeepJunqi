@@ -143,6 +143,13 @@ def four_dark_policy_inputs(game, history_length):
   return view, mirrored_actions[order], actions[order]
 
 
+def reflect_four_dark_openings(layouts, first):
+  """Reflect each opening about its first seat and preserve that seat and team parity."""
+  seats = (2 * np.asarray(first)[:, None] - np.arange(SEATS)) % SEATS
+  _, _, slots = setup_geometry()
+  return np.asarray(layouts)[np.arange(len(seats))[:, None, None], seats[:, :, None], slots]
+
+
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet

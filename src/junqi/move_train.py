@@ -23,6 +23,7 @@ from .agent import (
   make_policy,
   masked_action_logits,
   pad_legal,
+  reflect_four_dark_openings,
   sample_actions,
   subset_legal,
   subset_observation,
@@ -85,6 +86,7 @@ class Config:
   quiet_draw_penalty: float = 0.0
   quiet_draw_collision_limit: int = 10
   quiet_draw_penalty_basis: str = "collisions"
+  direction: int = -1
 
 
 class TimeBudgetReached(Exception):
@@ -321,6 +323,12 @@ def assign_opponents(config, rng):
   return opponents, teams, pool_slots
 
 
+def _training_layouts(layouts, first, direction):
+  if direction == 1:
+    return layouts
+  return reflect_four_dark_openings(layouts, first)
+
+
 def training_forward(model, observation, legal, config, **kwargs):
   if config.precision == "fp32":
     return model(observation, legal, **kwargs)
@@ -394,7 +402,7 @@ def collect_gpu(model, config, rng, device, deadline, setup):
   assign_opponents(config, rng)
   first = np.arange(config.envs) % SEATS
   batch = CudaBatch(
-    layouts,
+    _training_layouts(layouts, first, config.direction),
     first,
     history_limit=config.history_limit,
     device=device,
@@ -499,14 +507,17 @@ def collect(
     teacher = make_policy(config.teacher, device=device)
   # 一轮固定采样策略，整批棋局结束后再更新网络。
   batch = Batch(config.envs, seed=int(rng.integers(2**63, dtype=np.int64)))
+  first = np.arange(config.envs) % SEATS
   if setup is not None:
     layouts = setup.sample_layouts(rng, config.envs)
     if config.random_setup_fraction:
       random_games = round(config.envs * config.random_setup_fraction)
       for index in rng.choice(config.envs, random_games, replace=False):
         layouts[index] = judge.random_layouts(int(rng.integers(2**63, dtype=np.int64)))
-    judge.reset_layouts(batch, layouts)
-  first = np.arange(config.envs) % SEATS
+  elif config.direction == -1:
+    layouts = np.stack([judge.record_at(batch, index)["layouts"] for index in range(config.envs)])
+  if setup is not None or config.direction == -1:
+    judge.reset_layouts(batch, _training_layouts(layouts, first, config.direction))
   # -1 means both teams use the learner. Otherwise only the other team learns.
   opponents, opponent_team, pool_slots = assign_opponents(config, rng)
   policies = opponent_pool or (opponent,)
@@ -961,6 +972,8 @@ def optimize(
 
 def validate_config(config, args):
   device = torch.device(getattr(args, "device", "cpu"))
+  if type(config.direction) is not int or config.direction not in (-1, 1):
+    raise ValueError("direction must be -1 (counterclockwise) or 1 (clockwise)")
   if config.precision not in ("fp32", "bf16"):
     raise ValueError("precision must be fp32 or bf16")
   if config.precision == "bf16" and (
@@ -1084,6 +1097,8 @@ def resolved_config(args, saved, warm=None):
       use_capture_counts=True,
     )
   if saved is not None:
+    # 旧的完整断点没有方向字段，其棋局使用原阵型按顺时针推进。
+    settings["direction"] = 1
     settings.update(saved["config"])
     if settings["use_capture_counts"] != saved["model_config"].get("use_capture_counts", False):
       raise ValueError("resume has inconsistent capture-count configuration")
@@ -1107,6 +1122,7 @@ def resolved_config(args, saved, warm=None):
       "envs",
       "minibatch",
       "cuda_judge_library",
+      "direction",
     )
     if saved is not None and override != settings[field.name] and not retuned:
       raise ValueError(f"resume would change {field.name}")
@@ -1422,7 +1438,7 @@ def parse_args(argv=None):
   parser.add_argument(
     "--retune-batches",
     action="store_true",
-    help="allow changing rollout batch, PPO minibatch and judge on resume",
+    help="allow changing rollout batch, PPO minibatch, judge and turn order on resume",
   )
   parser.add_argument("--threads", type=int, default=2)
   parser.add_argument(
@@ -1476,6 +1492,15 @@ def parse_args(argv=None):
         action=argparse.BooleanOptionalAction,
         default=None,
         help="use per-piece capture counts (default on for new Ataraxos training)",
+      )
+      continue
+    if field.name == "direction":
+      parser.add_argument(
+        "--direction",
+        type=int,
+        choices=(-1, 1),
+        help="turn order for original layouts: -1 counterclockwise (new-run default), "
+        "1 clockwise; inherited on resume",
       )
       continue
     default = getattr(defaults, field.name)

@@ -22,6 +22,8 @@ CPU 裁判对照会跑完随机对局，逐步检查合法动作、行棋时钟�
 
 CPU 裁判采样可用 `--profile-rollout-updates 1 --profile-rollout-skip 1` 将启动或恢复后的第二轮分段耗时写入 `metrics.jsonl` 的 `rollout_profile` 字段。CUDA 裁判采样通过 `--cuda-judge-library` 启用。它将选招和裁判推进留在同一个 CUDA stream，分批将完整轨迹传给 PPO。在支持原生 BF16 的 GPU 上可指定 `--precision bf16`。网络前向使用 BF16 自动混合精度，PPO 损失与 Adam 保持 FP32。
 
+新的四暗训练默认在原始阵型下按逆时针行棋。CPU 和 CUDA 采样器在开局时对整盘作等价镜像，再由顺时针批量裁判推进。新训练可以用 `--direction 1` 选择顺时针。完整断点恢复沿用其中的方向，缺少方向字段的旧断点按顺时针续训。计划在续训时切换到逆时针，可显式传入 `--retune-batches --direction -1`。
+
 引擎与带模型的采样测速使用同一份布阵和动作序列。带模型时脚本校验 CPU 与 CUDA 采样动作逐项一致。测速覆盖指定步数的采样窗口，分母只计实际落子。
 
 ```bash
