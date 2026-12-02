@@ -41,6 +41,8 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `board()` returns public topology as coordinates, terrain IDs, undirected road and rail edge lists, deployment cell IDs and the four cell permutations for clockwise quarter turns. Observations and moves use absolute coordinates by default. `canonical=True` on `observe`, `legal_actions`, `legal_mask`, and `step` puts the viewer at north and rotates seat IDs, including the winner parity and eliminated-seat bitmask. Use the same convention for all of those calls in a policy loop.
 
+`junqi.agent.four_dark_policy_inputs(game, history_length)` returns the acting seat's model observation, the sorted model action IDs, and their corresponding `step(..., canonical=True)` IDs. For a counterclockwise game, it reflects the canonical board left-to-right so a clockwise-trained policy receives the same turn order convention.
+
 策略可通过以下接口取得局面资料与规则查询结果，动作评分与选招由 Python 策略完成：
 
 - `position_info(cells, piece_support=None, history=None, remaining_inventory=None)` 接收当前行棋席位的 canonical 观测。返回 `owners`、`kinds`、`tokens`、`probabilities` 和 `own_positions`。传入 `remaining_inventory` 时，边际概率使用该观察席已知战损扣减后的库存。旧观测可省略该参数。历史位置从连续静默后缀重建。
