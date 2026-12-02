@@ -1,6 +1,4 @@
 #include "combat_resolver.hpp"
-#include "move_generator.hpp"
-#include <iostream>
 
 namespace junqi::twodark {
 
@@ -37,7 +35,6 @@ CombatResult CombatResolver::resolve_combat(int from, int to, bool known_enginee
     // 扛旗成功，立即设置游戏结束
     state_.set_game_over(true);
     state_.set_winner(attacker_owner);
-    state_.set_current_player(NONE);
     return result;
   }
 
@@ -46,26 +43,11 @@ CombatResult CombatResolver::resolve_combat(int from, int to, bool known_enginee
   if (check_all_pieces_destroyed(attacker_owner)) {
     state_.set_game_over(true);
     state_.set_winner(opposite_player(attacker_owner));
-    state_.set_current_player(NONE);
     result = GAME_OVER_LOSS;
   } else if (check_all_pieces_destroyed(opposite_player(attacker_owner))) {
     state_.set_game_over(true);
     state_.set_winner(attacker_owner);
-    state_.set_current_player(NONE);
     result = GAME_OVER_WIN;
-  }
-  if (state_.is_game_over())
-    return result;
-
-  // 切换回合
-  state_.switch_turn();
-  state_.increment_turn_count();
-
-  // 检查当前玩家是否有可移动的棋子
-  PlayerId current_player = state_.get_current_player();
-  if (!has_movable_pieces(current_player)) {
-    state_.set_game_over(true);
-    state_.set_winner(opposite_player(current_player));
   }
 
   return result;
@@ -122,36 +104,6 @@ bool CombatResolver::check_all_pieces_destroyed(PlayerId player) {
   }
 
   return true;
-}
-
-bool CombatResolver::has_movable_pieces(PlayerId player) {
-  MoveGenerator move_gen(state_.get_board());
-
-  // 遍历该阵营的所有棋子
-  for (int from = 0; from < BOARD_SIZE; ++from) {
-    const Piece &piece = state_.get_piece(from);
-
-    // 跳过空位和敌方棋子
-    if (piece.is_empty() || !piece.is_owned_by(player)) {
-      continue;
-    }
-
-    // 跳过不可移动的棋子（地雷、军旗）
-    if (!is_movable_piece(piece.type)) {
-      continue;
-    }
-
-    // 跳过大本营内的棋子
-    if (state_.get_board().is_hq(from)) {
-      continue;
-    }
-
-    if (!move_gen.get_possible_moves(state_, from).empty()) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 } // namespace junqi::twodark

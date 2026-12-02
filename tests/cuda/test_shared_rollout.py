@@ -153,3 +153,20 @@ def test_partial_reset_rejects_invalid_openings_before_upload(cuda_game):
   state, _, _ = batch.read()
   assert (state["global"][:, 2] == 0).all()
   batch.check()
+
+
+def test_rollout_rejects_access_from_another_cuda_stream(cuda_game):
+  ruleset, new_batch = cuda_game
+  batch = new_batch([1, 2], [0, 1])
+  _, ids, _ = batch.read()
+  actions = ids[:, 0].contiguous()
+  layouts = np.stack([judge.random_layouts(i, ruleset=ruleset) for i in (3, 4)])
+  with torch.cuda.stream(torch.cuda.Stream()):
+    for action in (batch.read, lambda: batch.step(actions), batch.check):
+      with pytest.raises(RuntimeError, match="CUDA stream that created"):
+        action()
+    if ruleset == "two-dark-v1":
+      with pytest.raises(RuntimeError, match="CUDA stream that created"):
+        batch.reset_at([0, 1], layouts, [0, 1])
+  batch.step(actions)
+  batch.check()

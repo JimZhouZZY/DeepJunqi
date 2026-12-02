@@ -457,14 +457,23 @@ def play_batch(left, right, layouts, first, history_limit, device, max_plies, de
   return final["global"]
 
 
+def _terminal_winners(state, max_plies):
+  unfinished = int((state[:, 4] == 0).sum().item())
+  if unfinished:
+    raise RuntimeError(
+      "two-dark evaluation requires a terminal result for every game. "
+      f"{unfinished} of {len(state)} games remained unfinished after {max_plies} plies."
+    )
+  return state[:, 5].long()
+
+
 def play_pair(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
   state = play_batch(
     left, right, layouts, first, history_limit, device, max_plies, deterministic, seed
   )
   size = len(layouts)
-  done = state[:, 4] != 0
-  winner = state[:, 5].long()
-  decisive = done & (winner >= 0)
+  winner = _terminal_winners(state, max_plies)
+  decisive = winner >= 0
   left_wins = decisive & (winner == 0)
   right_wins = decisive & (winner == 1)
   plies = state[:, 2].float()
@@ -526,9 +535,7 @@ def evaluate_two_models(candidate, opponent, *, layouts, batch_size, seed, devic
           False,
           seed + 2 * start + side,
         )
-        if not state[:, 4].all().item():
-          raise RuntimeError("two-dark Elo requires a terminal result for every game")
-        winner = state[:, 5].cpu().numpy()
+        winner = _terminal_winners(state, judge.two_dark.MAX_PLY).cpu().numpy()
         outcomes[start : start + len(chunk), side] = np.where(
           winner < 0, 0, np.where(winner == side, 1, -1)
         )
@@ -547,7 +554,7 @@ def evaluate_two(argv):
   parser.add_argument("--layout-library")
   parser.add_argument("--games", type=int, default=512)
   parser.add_argument("--seed", type=int, default=20261125)
-  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--max-plies", type=int, default=judge.two_dark.MAX_PLY)
   parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--stochastic", action="store_true")
   parser.add_argument("--no-random", action="store_true", help="omit random-opponent cases")
@@ -559,6 +566,10 @@ def evaluate_two(argv):
   )
   parser.add_argument("--output")
   args = parser.parse_args(argv)
+  if args.games < 1:
+    parser.error("--games must be positive")
+  if args.max_plies < 1:
+    parser.error("--max-plies must be positive")
 
   device = torch.device(args.device)
   if device.type != "cuda":
@@ -575,7 +586,6 @@ def evaluate_two(argv):
     )
   layouts = prepare_layouts(args.layout_library, args.games, args.seed)
   first = (np.arange(args.games, dtype=np.uint8) + np.uint8(args.seed % 2)) % 2
-  history_limit = int(checkpoint["config"]["history_limit"])
   deterministic = not args.stochastic
 
   results = {
@@ -592,6 +602,7 @@ def evaluate_two(argv):
   }
 
   def run_case(name, left, right, current_side, seed_offset):
+    history_limit = max(policy.history_length for policy in (left, right) if policy is not None)
     result = play_pair(
       left,
       right,
@@ -648,9 +659,8 @@ def _play_teacher(
     left, right, layouts_data, first, history_limit, device, max_plies, not stochastic, seed
   )
   size = len(layouts_data)
-  done = state[:, 4] != 0
-  winner = state[:, 5].long()
-  decisive = done & (winner >= 0)
+  winner = _terminal_winners(state, max_plies)
+  decisive = winner >= 0
   left_wins = decisive & (winner == 0)
   right_wins = decisive & (winner == 1)
   draws = ~decisive
@@ -674,12 +684,16 @@ def _teacher_main(argv):
   parser.add_argument("--layout-library", required=True)
   parser.add_argument("--games", type=int, default=512)
   parser.add_argument("--seed", type=int, default=20271100)
-  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--max-plies", type=int, default=judge.two_dark.MAX_PLY)
   parser.add_argument("--device", default="cuda:0")
   parser.add_argument("--use-ema", action="store_true")
   parser.add_argument("--stochastic", action="store_true")
   parser.add_argument("--output", required=True)
   args = parser.parse_args(argv)
+  if args.games < 1:
+    parser.error("--games must be positive")
+  if args.max_plies < 1:
+    parser.error("--max-plies must be positive")
   device = torch.device(args.device)
   torch.cuda.set_device(device)
   model, checkpoint, model_key = load_move_model(

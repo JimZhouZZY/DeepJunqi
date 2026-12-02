@@ -70,16 +70,9 @@ __device__ inline void clear_piece(DeviceGame &game, int cell) {
 }
 
 __device__ inline void eliminate(DeviceGame &game, int seat, DeviceEvent &event) {
+  // 终局保留碰子结算后的棋盘，供最后一手的观测和复盘使用。
   game.alive[seat] = 0;
-  game.revealed_flags[seat] = no_cell;
   event.eliminated |= 1u << seat;
-  for (int cell = 0; cell < cells; ++cell) {
-    if (game.owner[cell] != seat)
-      continue;
-    clear_piece(game, cell);
-    for (int viewer = 0; viewer < seats; ++viewer)
-      game.support[viewer][cell] = 0;
-  }
 }
 
 __device__ inline bool finish_if_eliminated(DeviceGame &game) {
@@ -223,7 +216,7 @@ __device__ inline void propagate_support(DeviceGame &game, int owner) {
 }
 
 __device__ inline void update_support(DeviceGame &game, const DeviceEvent &event,
-                                      bool engineer_move, int defender_owner) {
+                                      bool engineer_move, int defender_owner, bool flag_captured) {
   const unsigned movement = engineer_move ? kind_bit(engineer) : movable;
   bool inventory_changed = event.outcome != quiet;
   for (int viewer = 0; viewer < seats; ++viewer) {
@@ -240,7 +233,9 @@ __device__ inline void update_support(DeviceGame &game, const DeviceEvent &event
         attacker &= event.revealed_flags[event.actor] != no_cell ? kind_bit(marshal)
                                                                  : (all_kinds & ~kind_bit(marshal));
       }
-      if (event.outcome != defender_wins) {
+      if (flag_captured) {
+        defender &= kind_bit(flag);
+      } else if (event.outcome != defender_wins) {
         defender &= event.revealed_flags[defender_owner] != no_cell
                       ? kind_bit(marshal)
                       : (all_kinds & ~kind_bit(marshal));
@@ -347,21 +342,18 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   if (defender == marshal && (result == both_removed || result == attacker_wins)) {
     reveal_flag(game, defender_seat, event);
   }
-  update_support(game, event, reveal_engineer, defender_seat);
-  if (defender == flag)
+  const bool flag_captured = defender == flag;
+  if (flag_captured) {
+    game.revealed_flags[defender_seat] = no_cell;
     eliminate(game, defender_seat, event);
+  }
+  update_support(game, event, reveal_engineer, defender_seat, flag_captured);
 
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
-  if (!finish_if_eliminated(game)) {
-    if (game.quiet_plies >= quiet_limit || game.ply >= max_ply) {
-      game.done = 1;
-      game.turn = no_cell;
-    } else {
-      advance_turn(game, board, (attacker_seat + 1) % seats, event);
-    }
-  }
-  if (!game.done && repetition_count(game, state_key(game)) >= 3) {
+  advance_turn(game, board, (attacker_seat + 1) % seats, event);
+  if (!game.done && (game.ply >= max_ply || game.quiet_plies >= quiet_limit ||
+                     repetition_count(game, state_key(game)) >= 3)) {
     game.done = 1;
     game.turn = no_cell;
     game.winner = -1;

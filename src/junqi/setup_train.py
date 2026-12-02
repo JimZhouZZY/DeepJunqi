@@ -444,6 +444,8 @@ def sample_setup_pool(
   rng: np.random.Generator,
   device: torch.device,
   temperature: float = 1.0,
+  *,
+  generator: torch.Generator | None = None,
 ) -> SetupSamples:
   """按原生布阵掩码逐格采样，保留当时的动作概率、胜负与熵预测供 PPO 更新。"""
   if count < 1:
@@ -465,7 +467,9 @@ def sample_setup_pool(
       logits = model.next_logits(previous, slot, caches).float() / max(float(temperature), 1e-6)
       safe = logits.masked_fill(~legal, -torch.inf)
       distribution = torch.distributions.Categorical(logits=safe)
-      piece = distribution.sample()
+      piece = torch.multinomial(
+        distribution.probs, 1, replacement=True, generator=generator
+      ).squeeze(-1)
       selected.append(distribution.log_prob(piece))
       log_behavior = safe.log_softmax(-1)
       behavior.append(log_behavior)
@@ -616,7 +620,10 @@ __all__ = [
 
 
 def sample_layouts(model, count, rng, device, temperature):
-  samples = sample_setup_pool(model, count, rng, device, temperature)
+  # 独立布阵的采样由调用方的种子决定，导出阵型时也不依赖全局随机流。
+  generator = torch.Generator(device=device)
+  generator.manual_seed(int(rng.integers(np.iinfo(np.int64).max)))
+  samples = sample_setup_pool(model, count, rng, device, temperature, generator=generator)
   selected = samples.selected_log_probs
   if torch.is_grad_enabled():
     # 布阵单训按整局回报更新策略，沿采样时的合法前缀重算可求导的对数概率。
@@ -633,7 +640,6 @@ def load_move(path, device):
 
 
 def play_selfplay(move_model, layouts, first, history_limit, device, max_plies, seed):
-  # 布阵训练沿用当前随机流；独立换边评测则显式设置对局种子。
   with torch.inference_mode():
     state = play_batch(
       move_model,
@@ -644,7 +650,7 @@ def play_selfplay(move_model, layouts, first, history_limit, device, max_plies, 
       device,
       max_plies,
       False,
-      None,
+      seed,
     )
   done = state[:, 4] != 0
   winner = state[:, 5]
@@ -677,9 +683,12 @@ def train_two_setup(argv):
   parser.add_argument("--seed", type=int, default=20261123)
   parser.add_argument("--bank-size", type=int, default=8192)
   args = parser.parse_args(argv)
+  if args.seed < 0 or args.updates < 0 or min(args.games, args.bank_size) < 1:
+    parser.error("require nonnegative seed and updates, and positive games and bank-size")
   device = torch.device(args.device)
   torch.cuda.set_device(device)
   move_model, history_limit = load_move(args.move_checkpoint, device)
+  torch.manual_seed(args.seed)
   setup_model = AtaraxosSetupNet(width=512, depth=4, heads=8).to(device)
   optimizer = torch.optim.Adam(setup_model.parameters(), lr=args.lr)
   rng = np.random.default_rng(args.seed)

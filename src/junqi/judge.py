@@ -181,9 +181,7 @@ def rollout_library_path(ruleset=RULESET):
     return "build-cuda/libjunqi_cuda_rollout.so"
   if configured := os.environ.get("JUNQI_TWO_CUDA_LIBRARY"):
     return configured
-  name = "libjunqi_two_cuda_rollout.so"
-  fixed = Path("build-cuda-two-fixed") / name
-  return fixed if fixed.exists() else Path("build-cuda-two") / name
+  return Path("build-cuda-two") / "libjunqi_two_cuda_rollout.so"
 
 
 def _batch_openings(layouts, first, dimensions):
@@ -300,7 +298,7 @@ class CudaBatch:
   def _stream_pointer(self):
     import torch
 
-    if self.ruleset == RULESET and torch.cuda.current_stream(self.device) != self.stream:
+    if torch.cuda.current_stream(self.device) != self.stream:
       raise RuntimeError("use the CUDA stream that created this batch")
     return self.stream.cuda_stream
 
@@ -361,10 +359,7 @@ class CudaBatch:
       )
 
   def check(self):
-    if self.ruleset == two_dark.RULESET:
-      self.stream.synchronize()
-    else:
-      self._stream_pointer()
+    self._stream_pointer()
     errors = self.errors.item()
     if errors & 1:
       raise RuntimeError("CUDA rollout legal buffer overflowed. Increase legal_width.")
@@ -381,6 +376,7 @@ class CudaBatch:
 
     if self.ruleset != two_dark.RULESET:
       raise NotImplementedError("partial reset requires the two-dark CUDA backend")
+    stream = self._stream_pointer()
     indices = np.asarray(indices)
     if indices.ndim == 1 and indices.size == 0:
       return
@@ -408,7 +404,7 @@ class CudaBatch:
           device_first.data_ptr(),
           device_indices.data_ptr(),
           len(indices),
-          self.stream.cuda_stream,
+          stream,
         ),
         "partial reset",
       )

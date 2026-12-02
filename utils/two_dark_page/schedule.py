@@ -15,6 +15,8 @@ from typing import Any
 
 CHECKPOINT_RE = re.compile(r"^checkpoint-update-(\d+)\.pt$")
 EVAL_RE = re.compile(r"^eval-(\d+)\.json$")
+RANDOM_CASES = {"current_vs_random_seat0", "current_vs_random_seat1"}
+REFERENCE_CASES = {"current_vs_reference_seat0", "current_vs_reference_seat1"}
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -131,40 +133,61 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
   )
 
 
-def eval_score(
-  eval_path: Path, target: int | None = None
-) -> tuple[float | None, float | None, float | None]:
-  if not eval_path.exists():
-    return None, None, None
-  data = json.loads(eval_path.read_text(encoding="utf-8"))
-  if target is not None and int(data.get("checkpoint_update", -1)) != target:
-    return None, None, None
-  cases = data.get("cases", [])
-  expected_full = {
-    "current_vs_random_seat0",
-    "current_vs_random_seat1",
-    "current_vs_reference_seat0",
-    "current_vs_reference_seat1",
-  }
-  expected_reference_only = {"current_vs_reference_seat0", "current_vs_reference_seat1"}
-  names = {case.get("name") for case in cases}
-  if names not in (expected_full, expected_reference_only) or any(
-    int(case.get("games", -1)) != 512 for case in cases
-  ):
-    return None, None, None
+def _evaluation_cases(eval_path, target, games, reference_update=None):
+  try:
+    data = json.loads(eval_path.read_text(encoding="utf-8"))
+  except (FileNotFoundError, json.JSONDecodeError):
+    return {}
+  if not isinstance(data, dict):
+    return {}
+  if target is not None and data.get("checkpoint_update") != target:
+    return {}
+  if reference_update is not None and data.get("reference_update") != reference_update:
+    return {}
 
-  def score(case):
+  # 旧报告可能没有记录每个换边场次的样本数，沿用当时固定的 512 局。
+  reported_games = data.get("games_per_case", 512)
+  if type(reported_games) is not int or reported_games < 1:
+    return {}
+  if games is not None and reported_games != games:
+    return {}
+  rows = data.get("cases")
+  if not isinstance(rows, list):
+    return {}
+  cases = {}
+  for case in rows:
+    if not isinstance(case, dict) or type(case.get("name")) is not str:
+      return {}
+    if case["name"] in cases or type(case.get("games")) is not int:
+      return {}
+    if case["games"] != reported_games:
+      return {}
+    cases[case["name"]] = case
+  return cases
+
+
+def _paired_score(cases, names):
+  if not names <= cases.keys():
+    return None
+  scores = []
+  for name in names:
+    case = cases[name]
     if "current_score_all" in case:
-      return float(case["current_score_all"])
-    draws = int(case["games"]) - int(case["decisive"])
-    return (float(case["current_wins"]) + 0.5 * draws) / max(1, int(case["games"]))
+      scores.append(float(case["current_score_all"]))
+    else:
+      draws = case["games"] - int(case["decisive"])
+      scores.append((float(case["current_wins"]) + 0.5 * draws) / case["games"])
+  return sum(scores) / len(scores)
 
-  random_scores = [score(case) for case in cases if case["name"].startswith("current_vs_random")]
-  reference_scores = [
-    score(case) for case in cases if case["name"].startswith("current_vs_reference")
-  ]
-  random_score = sum(random_scores) / len(random_scores) if random_scores else None
-  reference_score = sum(reference_scores) / len(reference_scores)
+
+def eval_score(
+  eval_path: Path, target: int | None = None, *, games: int | None = None
+) -> tuple[float | None, float | None, float | None]:
+  cases = _evaluation_cases(eval_path, target, games)
+  if cases.keys() not in (REFERENCE_CASES, RANDOM_CASES | REFERENCE_CASES):
+    return None, None, None
+  random_score = _paired_score(cases, RANDOM_CASES)
+  reference_score = _paired_score(cases, REFERENCE_CASES)
   combined = reference_score if random_score is None else (random_score + reference_score) / 2
   return combined, random_score, reference_score
 
@@ -173,50 +196,17 @@ def fixed_reference_score(
   eval_path: Path,
   target: int | None = None,
   reference_update: int | None = None,
+  *,
+  games: int | None = None,
 ) -> float | None:
-  if not eval_path.exists():
-    return None
-  data = json.loads(eval_path.read_text(encoding="utf-8"))
-  if target is not None and int(data.get("checkpoint_update", -1)) != target:
-    return None
-  if reference_update is not None and int(data.get("reference_update", -1)) != reference_update:
-    return None
-  cases = [
-    case
-    for case in data.get("cases", [])
-    if case.get("name", "").startswith("current_vs_reference")
-  ]
-  if len(cases) != 2 or any(int(case.get("games", -1)) != 512 for case in cases):
-    return None
-  scores = []
-  for case in cases:
-    if "current_score_all" in case:
-      scores.append(float(case["current_score_all"]))
-    else:
-      draws = int(case["games"]) - int(case["decisive"])
-      scores.append((float(case["current_wins"]) + 0.5 * draws) / max(1, int(case["games"])))
-  return sum(scores) / len(scores)
+  cases = _evaluation_cases(eval_path, target, games, reference_update)
+  return _paired_score(cases, REFERENCE_CASES)
 
 
-def random_evaluation_score(eval_path: Path, target: int | None = None) -> float | None:
-  if not eval_path.exists():
-    return None
-  data = json.loads(eval_path.read_text(encoding="utf-8"))
-  if target is not None and int(data.get("checkpoint_update", -1)) != target:
-    return None
-  cases = [
-    case for case in data.get("cases", []) if case.get("name", "").startswith("current_vs_random")
-  ]
-  if len(cases) != 2 or any(int(case.get("games", -1)) != 512 for case in cases):
-    return None
-  scores = []
-  for case in cases:
-    if "current_score_all" in case:
-      scores.append(float(case["current_score_all"]))
-    else:
-      draws = int(case["games"]) - int(case["decisive"])
-      scores.append((float(case["current_wins"]) + 0.5 * draws) / max(1, int(case["games"])))
-  return sum(scores) / len(scores)
+def random_evaluation_score(
+  eval_path: Path, target: int | None = None, *, games: int | None = None
+) -> float | None:
+  return _paired_score(_evaluation_cases(eval_path, target, games), RANDOM_CASES)
 
 
 def status(args: argparse.Namespace) -> None:
@@ -267,6 +257,7 @@ def status(args: argparse.Namespace) -> None:
 
 def summarize(args: argparse.Namespace) -> None:
   target = int(args.target)
+  games = getattr(args, "games", None)
   checkpoint = checkpoint_meta(Path(args.checkpoint))
   if checkpoint["update"] != target:
     raise RuntimeError(f"summary checkpoint update {checkpoint['update']} != target {target}")
@@ -281,12 +272,14 @@ def summarize(args: argparse.Namespace) -> None:
   steps = sum(int(rank["steps"]) for row in rows for rank in row["ranks"])
   wall_seconds = sum(max(float(rank["seconds"]) for rank in row["ranks"]) for row in rows)
   rate = steps / wall_seconds if wall_seconds else 0.0
-  combined, random_score, reference_score = eval_score(Path(args.eval), target)
+  combined, random_score, reference_score = eval_score(Path(args.eval), target, games=games)
   if combined is None:
     raise RuntimeError(f"invalid evaluation file {args.eval}")
   fixed_score = None
   if args.fixed_eval:
-    fixed_score = fixed_reference_score(Path(args.fixed_eval), target, args.fixed_reference_update)
+    fixed_score = fixed_reference_score(
+      Path(args.fixed_eval), target, args.fixed_reference_update, games=games
+    )
     if fixed_score is None:
       raise RuntimeError(f"invalid fixed-reference evaluation file {args.fixed_eval}")
   total_steps = checkpoint["env_steps_total"]
@@ -312,7 +305,7 @@ def summarize(args: argparse.Namespace) -> None:
     summary["fixed_reference_score_all"] = fixed_score
     summary["fixed_evaluation_file"] = Path(args.fixed_eval).name
   if args.random_eval:
-    random_eval_score = random_evaluation_score(Path(args.random_eval), target)
+    random_eval_score = random_evaluation_score(Path(args.random_eval), target, games=games)
     if random_eval_score is None:
       raise RuntimeError(f"invalid random evaluation file {args.random_eval}")
     summary["random_score_all"] = random_eval_score
@@ -439,6 +432,7 @@ def main() -> None:
   p.add_argument("--summary", required=True)
   p.add_argument("--progress", required=True)
   p.add_argument("--target", type=int, required=True)
+  p.add_argument("--games", type=int, help="require this many games per evaluation case")
   p.add_argument("--window-updates", type=int, default=50)
   p.add_argument("--base-update", type=int, required=True)
   p.add_argument("--base-env-steps", type=int, required=True)
@@ -466,6 +460,8 @@ def main() -> None:
   p.set_defaults(function=metadata)
 
   args = parser.parse_args()
+  if getattr(args, "games", None) is not None and args.games < 1:
+    parser.error("--games must be positive")
   args.function(args)
 
 

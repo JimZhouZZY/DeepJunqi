@@ -215,37 +215,31 @@ CombatResult Environment::step(int from_pos, int to_pos) {
   if (to_piece.is_empty()) {
     // 空位：直接移动，不触发战斗
     state_.move_piece(from_pos, to_pos, reveal_engineer);
-    state_.switch_turn();
-    state_.increment_turn_count();
     result = static_cast<CombatResult>(MOVE_ONLY); // 使用MOVE_ONLY表示成功移动到空位
   } else {
     // 有敌方棋子：触发战斗
     result = combat_resolver_->resolve_combat(from_pos, to_pos, reveal_engineer);
-    if (state_.is_game_over()) {
-      // CombatResolver returns early on a flag capture.
-      state_.increment_turn_count();
-    }
   }
 
+  state_.increment_turn_count();
   state_.add_move_to_history(from_pos, to_pos, current_player, static_cast<int>(result));
 
   // 检查是否需要揭示军旗（司令死亡）
   check_reveal_flag(result, current_player);
 
-  // 检查当前玩家是否有可移动的棋子
-  PlayerId new_current_player = state_.get_current_player();
-  if (!state_.is_game_over() && !combat_resolver_->has_movable_pieces(new_current_player)) {
-    state_.set_game_over(true);
-    state_.set_winner(opposite_player(new_current_player));
-    state_.set_current_player(NONE);
+  if (!state_.is_game_over()) {
+    state_.switch_turn();
+    if (!state_.has_movable_pieces(state_.get_current_player())) {
+      state_.set_game_over(true);
+      state_.set_winner(current_player);
+    }
   }
 
-  if (state_.is_game_over() && terminal_reason_ == "NONE") {
+  if (state_.is_game_over()) {
     terminal_reason_ = captured_flag ? "FLAG_CAPTURE" : "NO_LEGAL_MOVE";
+    state_.set_current_player(NONE);
   }
-  if (!state_.is_game_over()) {
-    update_draw_tracking(result != MOVE_ONLY);
-  }
+  update_draw_tracking(result != MOVE_ONLY);
   return result;
 }
 
@@ -762,6 +756,8 @@ void Environment::set_draw(const char *reason) {
 void Environment::update_draw_tracking(bool capture) {
   no_capture_ply_ = capture ? 0 : no_capture_ply_ + 1;
 
+  if (state_.is_game_over())
+    return;
   if (state_.get_turn_count() >= max_ply_) {
     set_draw("MAX_PLY");
     return;

@@ -118,6 +118,8 @@ def run_eval(args: argparse.Namespace, target: int, checkpoint: Path, schedule: 
       str(progress),
       "--target",
       str(target),
+      "--games",
+      str(args.games),
       "--window-updates",
       str(args.window_updates),
       "--base-update",
@@ -147,6 +149,8 @@ def main() -> None:
   parser.add_argument("--target-env-steps", type=int, default=1_000_000_000)
   parser.add_argument("--poll-seconds", type=float, default=10.0)
   args = parser.parse_args()
+  if args.games < 1:
+    parser.error("--games must be positive")
   if args.milestone_updates < 1 or args.window_updates < 1:
     parser.error("milestone and summary intervals must be positive")
   args.run_dir = args.run_dir.resolve()
