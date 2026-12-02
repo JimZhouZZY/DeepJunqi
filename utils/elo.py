@@ -1,0 +1,296 @@
+"""让给定模型列表进行配对换边的单循环比赛，统一拟合 Elo。"""
+
+import argparse
+import hashlib
+import json
+import math
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import lru_cache
+from itertools import combinations
+from multiprocessing import get_context
+from pathlib import Path
+
+import numpy as np
+
+from junqi.checkpoint import atomic_write, write_json
+
+ELO_SCALE = 400 / math.log(10)
+
+
+def fit_elo(names, matches, anchor, anchor_rating=1500.0, prior_sigma=800.0):
+  """胜计一分、和计半分，用整批赛果拟合 Elo，避免按处理顺序更新造成偏差。
+
+  固定 anchor 的分数消除整体平移自由度；弱高斯先验使全胜、全负时仍有有限解。
+  """
+  if len(names) < 2 or len(set(names)) != len(names) or anchor not in names:
+    raise ValueError("require unique players and a known anchor")
+  if not math.isfinite(anchor_rating) or not math.isfinite(prior_sigma) or prior_sigma <= 0:
+    raise ValueError("require finite anchor rating and positive prior sigma")
+  indices = {name: index for index, name in enumerate(names)}
+  graph = {name: set() for name in names}
+  design, scores, games = [], [], []
+  totals = {name: dict(wins=0, draws=0, losses=0) for name in names}
+  for match in matches:
+    left, right = match["left"], match["right"]
+    if left not in indices or right not in indices or left == right:
+      raise ValueError("match must name two distinct registered players")
+    wins, draws, losses = (match[key] for key in ("wins", "draws", "losses"))
+    counts = (wins, draws, losses)
+    if any(type(value) is not int or value < 0 for value in counts) or not sum(counts):
+      raise ValueError("match counts must be nonnegative integers with at least one game")
+    row = np.zeros(len(names))
+    row[indices[left]], row[indices[right]] = 1, -1
+    design.append(row)
+    scores.append(wins + 0.5 * draws)
+    games.append(sum(counts))
+    graph[left].add(right)
+    graph[right].add(left)
+    for name, values in ((left, counts), (right, counts[::-1])):
+      for key, value in zip(("wins", "draws", "losses"), values):
+        totals[name][key] += value
+  reached, pending = set(), [anchor]
+  while pending:
+    name = pending.pop()
+    if name not in reached:
+      reached.add(name)
+      pending.extend(graph[name] - reached)
+  if len(reached) != len(names):
+    raise ValueError("comparison graph is disconnected; ratings need linked matches")
+
+  free = [index for index, name in enumerate(names) if name != anchor]
+  matrix = np.asarray(design)[:, free]
+  scores, games = np.asarray(scores), np.asarray(games)
+  ridge = (ELO_SCALE / prior_sigma) ** 2
+  strength = np.zeros(len(free))
+
+  def objective(value):
+    differences = matrix @ value
+    return float(
+      (games * np.logaddexp(0, differences) - scores * differences).sum()
+      + ridge * (value @ value) / 2
+    )
+
+  for _ in range(100):
+    differences = matrix @ strength
+    probability = np.exp(-np.logaddexp(0, -differences))
+    gradient = matrix.T @ (games * probability - scores) + ridge * strength
+    if np.max(np.abs(gradient)) < 1e-9:
+      break
+    curvature = games * probability * (1 - probability)
+    hessian = matrix.T @ (curvature[:, None] * matrix) + ridge * np.eye(len(free))
+    direction = np.linalg.solve(hessian, gradient)
+    step = 1.0
+    while objective(strength - step * direction) > objective(strength) and step > 1e-8:
+      step *= 0.5
+    strength -= step * direction
+  else:
+    raise RuntimeError("Elo fit did not converge")
+
+  ratings = np.full(len(names), float(anchor_rating))
+  ratings[free] += ELO_SCALE * strength
+  table = []
+  for name, rating in zip(names, ratings):
+    row = totals[name]
+    count = sum(row.values())
+    table.append(
+      dict(
+        name=name,
+        elo=float(rating),
+        games=count,
+        **row,
+        score=(row["wins"] + 0.5 * row["draws"]) / count,
+      )
+    )
+  return sorted(table, key=lambda row: (-row["elo"], row["name"]))
+
+
+def file_hash(path):
+  digest = hashlib.sha256()
+  with Path(path).open("rb") as handle:
+    for block in iter(lambda: handle.read(1024 * 1024), b""):
+      digest.update(block)
+  return digest.hexdigest()
+
+
+def _play_matches(jobs, players, args, total):
+  """每个进程独立持有模型和采样器，只写自己负责的组合，避免共享随机生成器。"""
+  import torch
+
+  from junqi.agent import load_setup_policy, make_policy
+  from junqi.arena import evaluate
+
+  torch.set_num_threads(args.threads)
+  setup = load_setup_policy(args.setup) if args.setup else None
+
+  @lru_cache(maxsize=4)
+  def policy(name):
+    return make_policy(players[name], device=args.device, greedy=args.greedy)
+
+  for index, left, right in jobs:
+    # 所有组合共用开局和种子；两队交换位置，直接复用核心裁判。
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.precision == "bf16"):
+      try:
+        result = evaluate(
+          policy(left),
+          policy(right),
+          pairs=args.pairs,
+          batch_size=args.batch_size,
+          seed=args.seed,
+          shared_setup=setup,
+        )
+      except ValueError as error:
+        raise RuntimeError(f"match {index + 1}: {left} vs {right} failed") from error
+    match = dict(left=left, right=right, **result)
+    write_json(args.output / "matches" / f"{index:05d}.json", match)
+    print(
+      json.dumps(
+        {
+          "match": index + 1,
+          "total": total,
+          "left": left,
+          "right": right,
+          "wins": match["wins"],
+          "draws": match["draws"],
+          "losses": match["losses"],
+        }
+      ),
+      flush=True,
+    )
+
+
+def run(args):
+  import _junqi
+  import torch
+
+  from junqi import RULESET, networks
+
+  # 小批次 GPU 推理由独立进程并发推进，CPU 对局默认串行。
+  if args.parallel is None:
+    args.parallel = 4 if args.device == "cuda" else 1
+  if min(args.pairs, args.parallel) < 1:
+    raise ValueError("pairs and parallel must be positive")
+  paths = [path.resolve() for path in args.models]
+  if len(paths) < 2 or len(set(paths)) != len(paths):
+    raise ValueError("provide at least two distinct model files")
+  args.threads = 1
+  args.batch_size = min(args.pairs, 32)
+  args.greedy = False
+  torch.set_num_threads(args.threads)
+  if args.device == "cuda" and not torch.cuda.is_available():
+    raise ValueError("CUDA is unavailable in this Python environment")
+  args.precision = "bf16" if args.device == "cuda" and torch.cuda.is_bf16_supported() else "fp32"
+  # 同名权重用完整路径区分，列表可直接包含不同任务下的 latest.pt。
+  stems = Counter(path.stem for path in paths)
+  players = {path.stem if stems[path.stem] == 1 else path.as_posix(): str(path) for path in paths}
+  names = list(players)
+  schedule = list(combinations(names, 2))
+  output = args.output
+  manifest = output / "manifest.json"
+  previous = None
+  if manifest.exists():
+    if not args.resume:
+      raise ValueError("existing tournament requires --resume")
+    previous = json.loads(manifest.read_text(encoding="utf-8"))
+  elif args.resume:
+    raise ValueError("no tournament manifest to resume")
+  elif output.exists() and any(output.iterdir()):
+    raise ValueError("use an empty output directory for a new tournament")
+
+  # 新联赛使用固定种子和首个模型基准；续赛沿用清单中的随机流与分数原点。
+  args.seed = previous["seed"] if previous else 42
+  anchor = previous["anchor"] if previous else names[0]
+  anchor_rating = previous["anchor_rating"] if previous else 1500
+  prior_sigma = previous["prior_sigma"] if previous else 800
+  config = {
+    "ruleset": RULESET,
+    "players": {name: {"path": path, "sha256": file_hash(path)} for name, path in players.items()},
+    "setup": str(args.setup.resolve()) if args.setup else None,
+    "setup_sha256": file_hash(args.setup) if args.setup else None,
+    "native_sha256": file_hash(_junqi.__file__),
+    "network_sha256": file_hash(networks.__file__),
+    "torch": torch.__version__,
+    "device": args.device,
+    "precision": args.precision,
+    "pairs": args.pairs,
+    "batch_size": args.batch_size,
+    "seed": args.seed,
+    "greedy": args.greedy,
+    "anchor": anchor,
+    "anchor_rating": anchor_rating,
+    "prior_sigma": prior_sigma,
+    "schedule": schedule,
+  }
+  normalized = json.loads(json.dumps(config))
+  if previous is not None and previous != normalized:
+    raise ValueError("resuming requires the same models and configuration")
+  output.mkdir(parents=True, exist_ok=True)
+  write_json(manifest, config)
+  match_dir = output / "matches"
+  match_dir.mkdir(exist_ok=True)
+  jobs = []
+  for index, (left, right) in enumerate(schedule):
+    path = match_dir / f"{index:05d}.json"
+    if path.exists():
+      match = json.loads(path.read_text(encoding="utf-8"))
+      if (match["left"], match["right"]) != (left, right):
+        raise ValueError("stored match does not agree with tournament schedule")
+    else:
+      jobs.append((index, left, right))
+  print(
+    json.dumps({"planned": len(schedule), "pending": len(jobs), "parallel": args.parallel}),
+    flush=True,
+  )
+  if jobs and args.parallel > 1:
+    # spawn 同时适用于 Windows 和 CUDA；进程数不改变任一组合的对局种子。
+    with ProcessPoolExecutor(max_workers=args.parallel, mp_context=get_context("spawn")) as pool:
+      futures = [
+        pool.submit(_play_matches, jobs[index :: args.parallel], players, args, len(schedule))
+        for index in range(min(args.parallel, len(jobs)))
+      ]
+      for future in as_completed(futures):
+        future.result()
+  elif jobs:
+    _play_matches(jobs, players, args, len(schedule))
+  matches = [
+    json.loads((match_dir / f"{index:05d}.json").read_text(encoding="utf-8"))
+    for index in range(len(schedule))
+  ]
+  rankings = fit_elo(names, matches, anchor, anchor_rating, prior_sigma)
+  report = dict(config=config, games=sum(row["games"] for row in matches), rankings=rankings)
+  write_json(output / "ratings.json", report)
+  lines = [
+    f"Elo 基准：{anchor} = {anchor_rating:g}。胜计 1 分，和计 0.5 分。",
+    "",
+    "| 模型 | Elo | 对局 | 胜 | 和 | 负 | 得分率 |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+  ]
+  for row in rankings:
+    lines.append(
+      f"| {row['name']} | {row['elo']:.1f} | {row['games']} | {row['wins']} | "
+      f"{row['draws']} | {row['losses']} | {row['score']:.1%} |"
+    )
+  atomic_write(output / "ratings.md", lambda handle: handle.write("\n".join(lines) + "\n"))
+  return report
+
+
+def main(argv=None):
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument(
+    "--models", type=Path, nargs="+", required=True, help="参加单循环的权重路径列表"
+  )
+  parser.add_argument("--pairs", type=int, default=8, help="每组换边对局的对数，一对为两盘")
+  parser.add_argument("--setup", type=Path, help="所有对局共用的阵型池或布阵权重")
+  parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  parser.add_argument("--parallel", type=int, help="并行对战进程数，默认 CUDA 为 4、CPU 为 1")
+  parser.add_argument("--resume", action="store_true")
+  parser.add_argument("--output", type=Path, required=True)
+  args = parser.parse_args(argv)
+  try:
+    run(args)
+  except (ValueError, OSError) as error:
+    parser.error(str(error))
+
+
+if __name__ == "__main__":
+  main()

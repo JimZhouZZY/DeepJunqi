@@ -1,62 +1,47 @@
-# 双人暗棋规则引擎
+# 双人暗棋规则与接入设计
 
-`junqi.two_dark.Environment` 是独立的双人暗棋裁判。它使用 12×5、60 格
-棋盘和 alphazero 中已固定的铁路、山界、行营、大本营、布阵限制与战斗优先级。
+## 已实现的接口
 
-环境对象同时提供两类接口。`perfect_state()`、`get_piece()` 和
-`load_board_state()` 供可信的裁判、重放和训练标签生成器使用。策略只能读取
-`observation(player)`、`piece_support(player)`、`feature_planes(player)` 和合法动作。
-对手未公开棋种在 observation 中为 `UNKNOWN`。如果铁路转向证明工兵，候选掩码和
-特征平面会保留这一条公开事实。司令死亡后公开军旗位置也会进入观测特征。
+`two-dark-v1` 使用 12 行 5 列的棋盘，两席各部署 25 枚棋子，按 `起格 × 60 + 终格` 编号走法。夺旗或对方无合法动作可获胜。CPU 裁判先结算胜负；仍在进行的对局依次检查 1000 半回合上限、连续 200 半回合无交战、同一局面第三次出现。四暗的组队、席位淘汰和静默判和另见[四暗规则](rules.md)。
 
-终局优先级与四人标准规则一致。夺旗和无合法动作结束对局，重复三次、连续 200
-个无战斗半回合和 1000 半回合分别产生 `REPETITION`、`NO_CAPTURE_LIMIT` 和
-`MAX_PLY` 和棋。`legal_actions` 返回去重后的 `from * 60 + to` 动作编号。
-
-## GPU 训练路径
-
-`utils/build_cuda_two.sh` 构建 2-seat CUDA state library，
-`utils/cuda_two_rollout.py` 提供与四人 `CudaBatch` 相同的 GPU-resident batch 接口。
-布局初始化后，合法动作、隐藏身份支持、战斗、无碰撞和棋、重复三次、1000 ply
-上限和终局状态都在 GPU 状态机中推进。`AtaraxosTwoMoveNet` 使用相同的 token、
-support mask、outcome head 和 replay/cadence 训练约定，区别只在 60 格和 2-seat
-观测形状。
-
-Python 入口：
+`_junqi_two` 提供 CPU 裁判，`perfect_state()` 和 `load_board_state()` 供可信的重放与测试使用。本席通过 `observation(player)` 获得可见棋面，通过 `piece_support(player)` 取得身份候选。双人 CUDA 批量后端输出本席朝向的 `cells`、`history`、`global`、`piece_support`，以及填充后的合法动作和有效数量。CPU 的 14 通道特征平面与 GPU 行棋网络输入各有自己的格式。
 
 ```python
 from junqi.two_dark import Environment, RED
 
-env = Environment()
-env.reset_random()
-observation = env.observation(RED)
-actions = env.legal_actions(RED)
+game = Environment()
+game.reset_random()
+board = game.observation(RED)
+actions = game.legal_actions(RED)
 ```
 
-`_junqi_two` 与原 `_junqi` 分开构建，避免改变四人模型的观测与检查点契约。
+双人行棋网络保留格点 token、注意力层、合法走法的 query/key 打分和负／和／胜价值头。固定布阵 PPO 支持同席后继的分类 λ 回报、标量 GAE、优势筛选和 EMA。默认先验在合法动作间均匀，可切换为先均匀选可动棋子、再均匀选落点。联合训练同时学习布阵；教师模仿是单独的实验入口。[构建、联合训练与评测](two-dark-release-audit.md) · [教师预训练](two-dark-warmstart.md)
 
-## Ataraxos 训练契约
+## 与四暗共用代码的规划
 
-双人训练入口 `junqi.two_dark_train` 复刻的是 Ataraxos 的行棋网络训练部分，
-而不是一个只使用 PPO clipping 的普通自博弈脚本。
+下表中的文件名均指当前实现。迁移按[开发约定](PHILOSOPHY.md)保留两个规则集及其权重接口。
 
-- 行棋网络使用格点 token、value token、绝对位置编码、Transformer encoder、
-  key-query 合法动作头和三分类胜和负价值头。
-- rollout 保存每个行动席位的后继关系。价值目标使用同一席位的 categorical
-  TD(lambda) return，优势使用 scalar GAE(lambda)。
-- 优势按全局绝对值分位数过滤，默认保留最高 25% 的信号。
-- 损失同时包含 PPO clipped policy loss、行为策略 reverse-KL、默认对所有合法
-  动作均匀的 uniform magnet reverse-KL、categorical value loss 和梯度裁剪。
-  可选的 source-uniform prior 保留了四人 JunQi 适配中的棋子来源变体。
-- 学习率和 prior 系数使用可审计的退火配置，checkpoint 同时保存当前模型和
-  EMA 模型。独立评测可以选择 EMA 模型。
-- 固定布局入口可使用布局库和冻结对手。联合训练入口 `tools.run_two_dark_coldstart_v5`
-  则使用当前布阵策略填充新开对局，并用已结束的对局结果更新布阵策略。行棋策略在同一批 GPU 环境中更新。
+| 边界 | 已对齐的部分 | 当前分歧与拟定归属 |
+| --- | --- | --- |
+| 规则与拓扑 | 两套原生裁判各自决定合法动作；双人 CUDA 从 CPU 的 `Board` 导出道路和铁路邻接。 | 四暗按席位淘汰、对家组队；双人有山界、双席轮转和重复判和。各引擎继续拥有拓扑及终局逻辑。双人 `CombatResolver` 与 `Environment::step` 都检查无棋可走，集中到一次回合结算；战斗函数只给出双方棋子的去留。 |
+| 观测与推断 | 两种策略都只需要本席可见资料和合法动作。 | 双人 CPU 给普通暗子较宽的候选集，CUDA 还按部署位置等事件收紧，人工适配器又自行拼装输入。由双人原生观测导出席位变换、公开事件和候选，GPU 按同一语义批量生成；工具只把人工录入的公开战果交给观测层。四暗沿用各席独立的候选传播。 |
+| 规则与策略 | 双人教师在可见候选上计算交换收益；价值与风险系数属于策略。 | `two_dark_teacher._combat` 复制了战斗判定，`two_dark_setup._legal_masks` 自建棋盘格、库存和布阵限制。由双人裁判导出战果表、部署顺序及可完成前缀的合法掩码，在设备上缓存；`heuristics.py` 保留各模式自己的评分。双人 `material_score` 用真值与固定子力价值打分，仓内无策略调用；审查外部绑定使用后退到可信诊断或移除。 |
+| 行棋与布阵网络 | 两种行棋模型的 Transformer 和 query/key 动作头结构接近；双人已直接复用 `AtaraxosSetupNet`。 | 在 `networks.py` 复用相同的编码循环和动作打分。四暗的 `value_token_projection` 与双人的 `value_projection`、位置表、首手／存活特征、局面归一化及缺省候选各自保留。两类网络继续直接注册现有层，双人原导入名只作兼容入口。 |
+| 采样与 PPO | 两者都需要同席轨迹、合法动作采样、分类价值目标和断点。 | 双人的片段可在一局中途结束，固定对手、优势筛选、先验、EMA 与联合布阵都有独立语义。按实参对齐才复用纯计算；规则适配给出行动方和结果，`move_train.py` 负责行棋更新，`setup_train.py` 负责布阵更新。保留联合训练一次采样供两者使用，以及分段自举和布阵回放。 |
+| 权重、评测与工具 | 两种玩法都需要加载策略、配对换边和保存结果。 | `tools/evaluate_two_dark*.py`、手动适配器与训练端分别构建网络、读权重。`checkpoint.py` 按四暗版本或双人既有 format 解析，`agent.py` 统一选择模型或 EMA，`arena.py` 执行换边。批量环境绑定移入 `src/junqi`；联合训练从 `tools/run_two_dark_coldstart_v5.py` 收回核心，手动页面、看板和调度归 `utils/`。 |
 
-论文中与这些实现直接对应的内容是 λ-return 和 advantage filtering、动态
-regularization 与 update-size coupling，以及 move network 的 categorical value
-head 和 key-query action head。原始 Stratego 仓库的 `RLConfig` 和
-`CircularBuffer` 是代码参考。论文同时明确区分 setup self-play、move self-play、
-belief training 和 test-time search。双人训练入口包含行棋和布阵学习。模型建议直接调用行棋策略，隐藏身份的候选集合由游戏规则计算。
+### 建议保留的入口
 
-构建、联合训练、独立评测和 dashboard 命令见 [双人分支交接](two-dark-release-audit.md)。
+本次以 `origin/main` 为合并基线。开发分支 `origin/dev` 已有位于 `src/junqi/cuda_rollout.py` 的四暗设备绑定和 `gpu_collection.py` 的采样实现。迁移双人设备接口前应先与这两处对照，复用缓冲管理和批量读写约定，保留各玩法的状态布局、C 函数入口和终局编码。
+
+- **裁判**保留 `src/native/engine/`、`src/native/two_dark/` 以及各自的 pybind 和 CUDA 目标。双人 `Environment` 将观测生成委托给本规则集的观测实现；两套裁判都向调用方提供本席资料。双人 CPU 用红／黑 `+1/-1`，CUDA 用席位索引 `0/1`，这项转换连同动作坐标旋转一起在适配边界完成。
+- **网络与策略**沿用 `src/junqi/networks.py`、`agent.py` 和 `heuristics.py`。复用网络计算时由两种模型传入各自的投影层和特征。双人调用方可继续从原模块导入 `AtaraxosTwoMoveNet`。双人布阵采样通过规则接口获得 25 个部署槽和库存，消除对四暗包顶层常量的依赖。
+- **训练与评测**沿用 `move_train.py`、`setup_train.py`、`arena.py` 和 `checkpoint.py`。固定布阵与联合布阵共享一次行棋更新，联合模式额外消费布阵回放。四暗已有规则版本、双人 v1 模仿权重、v2 PPO 和 v5 联合断点分别解析。Elo 工具等双人换边统计接入 `arena.py` 后才开放双人模型列表。
+- **展示与运维**归入 `utils/`。将手动适配器连同 HTML、启动器一起迁移，评测监控和看板保留独立入口；旧 `tools/` 中真正更新模型参数的逻辑移入核心。按调用关系迁移后，在干净安装中验证工具资源和相对路径。
+
+### 迁移顺序与验收
+
+1. **固定裁判与观测契约。** 为每种玩法分别保存固定布局、动作序列、双方视角和终局原因。双人重点测黑方坐标与布阵槽位变换、工兵铁路转向、夺旗与炸弹的优先级、无棋可走及多个和棋条件同一步触发。交换两个仍不可区分的敌子身份，公开输入和动作分布应一致。CPU 与 CUDA 对同一轨迹逐项比对观测、掩码和结果。候选语义的修正单独评测，避免与纯移动代码混为一次变更。
+2. **先接通两套引擎，再共享网络。** 由 `judge.py` 按规则集选裁判，给编排层提供重置、读取本席观测与合法动作、执行动作、读取终局结果四项操作。CPU 可在边界将变长动作转为填充动作；CUDA 直接使用本设备缓冲。四暗原有 `Game`、`Batch` 和默认策略入口继续工作。固定观测比较重构前后 logits、价值和种子选招；两种旧权重分别严格加载，核对键、形状、类型、注册顺序与优化器槽位。
+3. **合并训练与工具入口。** 先统一推理、原子写入和换边统计，再迁移双人的固定布阵 PPO、教师模仿和联合布阵。分别验证纯权重推理、热启动、完整续训；用固定轨迹对照分类目标、优势、一次优化后的参数，以及恢复后的 EMA 和随机流。联合训练按现行语义在恢复时重建在途对局。保留旧 CLI 到调用方完成迁移，并验证安装后的入口与网页都能工作。
+4. **最后删重复代码。** 在相同硬件、并行局数、历史长度与精度下比较迁移前后的推理吞吐、采样步数／秒和显存。确认 CPU、GPU 及手动对弈都改走新入口后，再删除过渡导入、旧工具和重复判定。

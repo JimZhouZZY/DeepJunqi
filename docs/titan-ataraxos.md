@@ -97,7 +97,7 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 
 ## 四卡持续训练与交接
 
-长跑的训练进程从最近一次完整断点恢复。运行目录中的 `runtime/` 固定本次 Python 代码和引擎，`inputs/` 固定模型、阵型和校验值。
+2026-11-13 启动的四卡长跑使用 `junqi-human-train.service` 从最近一次完整断点恢复。运行目录为 `runs/titan-human-long-20261113/`，其中 `runtime/` 固定本次 Python 代码和引擎，`inputs/` 固定模型、阵型和校验值。
 
 初始权重取 `move-pilot/checkpoint_0024.pt`。它在人类留出阵型上对 `railguard` 的无交战折返率低于续跑末尾检查点。每卡 24 局，PPO 小批量 128，单轮更新。每局四席独立抽取训练集原始方向阵型。前 6,360 次更新中，50% 对局使用旧模型作为冻结对手，其余为当前策略自博弈。学习率 `3e-5` 在 600 次更新内降至 `1e-5`。合法走法先验的 KL 系数 `0.025` 在 900 次更新内降至 `0.005`，采样策略 KL 系数为 `0.1`，熵系数为 `0.004`。
 
@@ -109,7 +109,8 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 - 日常评测在第 4 张卡上与训练并行，完整报告原子写入 `trainer/eval/panel-11072-1504/`。旧面板的结果保存在 `trainer/eval/panel-1504-continuation/`、`trainer/eval/panel-1504/` 和 `trainer/eval/` 根目录，可按共同对手对照。现行 `eval.sh` 的版本见 [Titan 评测脚本](../utils/titan/human_eval.sh)。
 
 ```sh
-RUN="runs/titan-human-long"
+RUN="runs/titan-human-long-20261113"
+systemctl --user status junqi-human-train.service junqi-human-eval.timer --no-pager
 tail -n 3 "$RUN/trainer/metrics.jsonl"
 ls -lt "$RUN/trainer/eval/panel-11072-1504/"
 ```
@@ -127,6 +128,6 @@ bash eval.sh milestone "$SNAPSHOT"
 
 在第 13838 次更新的完整断点上对照测速。合并采样张量回传、复用整批观测并缓存模型的阶段归一化常量后，原配置的四卡试验连续 8 次更新的模型、Adam 和各卡随机状态与原版逐项一致。随后测试每卡 24、48、96 和 128 局，以及优化批量、Adam 和 NCCL 传输方式。每卡 96 局、优化批量 256 的试验在预热后完成约 2,426 步/秒和 594 条有效训练样本/秒，原版为 2,067 步/秒和 490 条/秒。测速期间评测独立停用。
 
-生产训练用 优化后的运行代码从第 13838 次更新继续，每次更新采样 384 局。`latest.pt` 每 2 次更新保存，编号快照每 8 次更新保存，以维持原先的大致保存间隔。`trainer/performance-transition.json` 记录断点、配置及回滚文件。半小时评测沿用之前的固定对手、留出阵型和种子。
+生产训练使用 `runtime-perf-q1OKHE/` 从第 13838 次更新继续，每次更新采样 384 局。`latest.pt` 每 2 次更新保存，编号快照每 8 次更新保存，以维持原先的大致保存间隔。`trainer/performance-transition.json` 记录断点、配置及回滚文件，同级运行目录 `junqi-perf-20261116-q1OKHE/` 保存性能对照。半小时评测沿用之前的固定对手、留出阵型和种子。
 
 信念与搜索可以在稳定的行棋、布阵检查点上接入。四暗军棋的未公开棋子包括对家和两位对手，也包括身份不明的阵亡棋子。信念解码可预测其原始阵型，按各席库存和部署规则约束，并用公开轨迹回放验证。搜索的模拟席位各自读取采样世界中自己的棋种和公开事件。首个对照在同一冻结行棋上比较直接出手、规则约束采样加搜索、学习信念加搜索，同时测每步延迟。[Ataraxos 信念与搜索](https://arxiv.org/html/2511.07312v2#S3.SS5)

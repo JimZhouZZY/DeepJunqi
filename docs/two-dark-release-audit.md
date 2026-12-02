@@ -7,8 +7,8 @@
 ```sh
 python -m pip install -e '.[dev]'
 cmake -S . -B build-check -DJUNQI_PYTHON=ON
-cmake --build build-check --parallel
-ctest --test-dir build-check --output-on-failure
+cmake --build build-check --config Release --parallel
+ctest --test-dir build-check -C Release --output-on-failure
 python -m pytest -q tests/test_two_dark.py tests/test_two_dark_setup.py \
   tests/test_two_dark_setup_geometry.py tests/test_two_dark_train.py
 ```
@@ -45,7 +45,7 @@ python tools/update_two_dark_dashboard.py --local-run-dir runs/two-dark
 
 已有权重的张量形状仍可加载。CUDA 坐标特征、棋种候选集合和合法动作已修正，旧权重的得分需在新环境重测。现有运行产出的历史得分对应其原环境。
 
-GPU 裁判对照测试使用合法随机布阵，对比双方合法动作、终局、胜方和棋种候选集合。Linux 或 WSL 上完成前面的 CPU 和 CUDA 构建后，可用下列命令复现。
+GPU 裁判对照测试从 24 个红方先行的随机布阵出发，逐步比较当前行动方的合法动作、终局状态和胜方，同时验证本席坐标及 GPU 候选掩码包含真实棋种。两端候选集合逐位相等、完整观测一致性和终局原因仍待专门用例验证。Linux 或 WSL 上完成前面的 CPU 和 CUDA 构建后，可用下列命令复现。
 
 ```sh
 c++ -std=c++20 -I src/native/two_dark -I src/native/cuda_two \
@@ -57,7 +57,7 @@ LD_LIBRARY_PATH="build-cuda-two:${CUDA_HOME:-/usr/local/cuda}/lib64:${LD_LIBRARY
   build-cuda-two/check_two_dark
 ```
 
-交接验证通过 6 项 CTest、98 项 pytest 和 42 项子检查。WSL CUDA 构建后完成 24 局 CPU/CUDA 对照，共 8,322 个半回合。完整的多卡训练需要另做运行验证。
+分支提交时的交接记录为 6 项 CTest、98 项 pytest 和 42 项子检查通过。原记录在 WSL 上完成 24 局 CPU/CUDA 对照，共 8,322 个半回合。完整的多卡训练仍待验证。
 
 ## 来源和提交范围
 

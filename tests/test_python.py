@@ -1,4 +1,6 @@
+import json
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -12,6 +14,30 @@ def compare_observations(test, actual, expected):
 
 
 class JunqiTests(unittest.TestCase):
+  def test_flag_capture_eliminates_seat_before_identity_propagation(self):
+    # 实战回归：工兵夺旗后，被夺席先退场，不能再把军旗推断到另一座大本营。
+    path = Path(__file__).with_name("fixtures") / "flag-capture-inventory.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    final = record["actions"].pop()
+    game = judge.replay(**record)
+    before = judge.observe_for(game, 0, history_limit=0)
+    self.assertFalse(before["piece_support"][118] & (1 << junqi.Kind.MINE))
+    self.assertEqual(
+      np.count_nonzero(
+        (before["cells"][:, 1] == 3) & ((before["piece_support"] & (1 << junqi.Kind.FLAG)) != 0)
+      ),
+      2,
+    )
+    self.assertTrue(game.check_action(final)["legal"])
+    game.step(final)
+    self.assertEqual(game.status()["elimination_reasons"][3], "FLAG_CAPTURED")
+    self.assertTrue(game.done)
+    self.assertEqual(game.winner, 0)
+    for viewer in range(junqi.SEATS):
+      view = judge.observe_for(game, viewer, history_limit=0)
+      self.assertFalse(np.any(view["cells"][:, 1] == 3))
+      self.assertTrue(np.all(view["piece_support"][view["cells"][:, 1] < 0] == 0))
+
   def test_inferred_flag_survives_replay_without_public_reveal(self):
     # 固定对局中，东席在第 493 步可以确定尚未公开的北席军旗。
     game = junqi.Game(seed=3)

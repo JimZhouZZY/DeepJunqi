@@ -1,0 +1,1335 @@
+{
+  "date": "2026-11-20",
+  "config": {
+    "ruleset": "four-dark-v1",
+    "setup_sha256": "f8d6d20b8028eea1a31890586bd01029fd62cdb41cc284b89ebae3e284639362",
+    "native_sha256": "9f77734c829a2f21346122f97a3d3479cbab224c312ccaa6bd0245e7c909ed98",
+    "network_sha256": "c12df5e19d48b94a00261cfa8285d296941070680490ddbff1fa33a0ff28de0f",
+    "torch": "2.14.1+cu130",
+    "device": "cuda",
+    "precision": "bf16",
+    "pairs": 8,
+    "batch_size": 8,
+    "seed": 20261120,
+    "greedy": false,
+    "anchor": "reference-11072",
+    "anchor_rating": 1500,
+    "prior_sigma": 800
+  },
+  "parallel": 4,
+  "cpu_threads_per_process": 1,
+  "models": [
+    {
+      "name": "initial",
+      "step": 0,
+      "sha256": "608509b9a1540f7f2c1f457da4cdfcd2102db8a5adcdb29f7ff7d118b15f27c1",
+      "plies": 0,
+      "role": "initial",
+      "weight_file": "initial.pt"
+    },
+    {
+      "name": "reference-1504",
+      "step": 1504,
+      "sha256": "00f4588c23c7bed98b843b5035ab20a280bbb7204618afcec17a422e51ffd5c6",
+      "plies": 39721096,
+      "role": "reference",
+      "weight_file": "reference-1504.pt"
+    },
+    {
+      "name": "checkpoint_6144",
+      "step": 6144,
+      "sha256": "1029b2f960bbd3d51d4dc0383241e4d052c57d7bc2ce42f0e9be6e4201fceae7",
+      "plies": 135678506,
+      "role": "snapshot",
+      "weight_file": "checkpoint_6144.pt"
+    },
+    {
+      "name": "checkpoint_7136",
+      "step": 7136,
+      "sha256": "c430492336a27499be982a18015c68b6108c03dbe46b6c83a8e096d97d29bea9",
+      "plies": 167471589,
+      "role": "snapshot",
+      "weight_file": "checkpoint_7136.pt"
+    },
+    {
+      "name": "checkpoint_8000",
+      "step": 8000,
+      "sha256": "c95eca2e7bf781a02a6751c4428d65d3ea6bcd8728654e00a21c9f04d36e0fbc",
+      "plies": 196326026,
+      "role": "snapshot",
+      "weight_file": "checkpoint_8000.pt"
+    },
+    {
+      "name": "checkpoint_8800",
+      "step": 8800,
+      "sha256": "12e0cf08386d85971c93359baf7a82be5f70a7996ecdd7d40ef2a2c1e13d94ff",
+      "plies": 222448181,
+      "role": "snapshot",
+      "weight_file": "checkpoint_8800.pt"
+    },
+    {
+      "name": "reference-11072",
+      "step": 11072,
+      "sha256": "bdc882777c528d1595febf88b324415edb01cfed798e9f08a18c6f582c3ab9dd",
+      "plies": 301711321,
+      "role": "reference",
+      "weight_file": "reference-11072.pt"
+    },
+    {
+      "name": "checkpoint_13112",
+      "step": 13112,
+      "sha256": "85627a18856e166111e428996e2cad9394bdfeccb32d2aa40af36e2275d5702a",
+      "plies": 379443924,
+      "role": "snapshot",
+      "weight_file": "checkpoint_13112.pt"
+    },
+    {
+      "name": "checkpoint_14228",
+      "step": 14228,
+      "sha256": "be0058c85e11a4c05684f2e15e0fbf9e20751550b3e870203d5c2a06c806f7b3",
+      "plies": 475805354,
+      "role": "snapshot",
+      "weight_file": "checkpoint_14228.pt"
+    },
+    {
+      "name": "checkpoint_14856",
+      "step": 14856,
+      "sha256": "d769f019898815a4a831cab262e9f2a3c9630ed118bb0255f06a852af485b5e9",
+      "plies": 589547439,
+      "role": "snapshot",
+      "weight_file": "checkpoint_14856.pt"
+    },
+    {
+      "name": "checkpoint_15960",
+      "step": 15960,
+      "sha256": "3f5e32909b0ca42588d5418bfe7a2094aa4601305887d440155f987032e2f06d",
+      "plies": 789533083,
+      "role": "snapshot",
+      "weight_file": "checkpoint_15960.pt"
+    },
+    {
+      "name": "checkpoint_17000",
+      "step": 17000,
+      "sha256": "bababe2fa9e10dcc398696775ba908e79289a4c21ff386a1a3580a43d7568668",
+      "plies": 990260277,
+      "role": "snapshot",
+      "weight_file": "checkpoint_17000.pt"
+    },
+    {
+      "name": "checkpoint_18024",
+      "step": 18024,
+      "sha256": "2b63de385788c1a5c81174013114f6219e7e0faced0d8f6ef1103791f7942b45",
+      "plies": 1189455794,
+      "role": "snapshot",
+      "weight_file": "checkpoint_18024.pt"
+    },
+    {
+      "name": "checkpoint_18760",
+      "step": 18760,
+      "sha256": "f1578f91940a632a33fe5a03160e16a22a816f2f7600f6df261c676acdf6ce36",
+      "plies": 1331824443,
+      "role": "snapshot",
+      "weight_file": "checkpoint_18760.pt"
+    },
+    {
+      "name": "latest",
+      "step": 18854,
+      "sha256": "f8bd06d41329d0a2860a646e96cd75e1624335a48e9859f6d35b726d2aa23017",
+      "plies": 1353278092,
+      "role": "latest",
+      "weight_file": "latest.pt"
+    }
+  ],
+  "games": 1680,
+  "reused_matchups": 28,
+  "new_matchups": 77,
+  "rankings": [
+    {
+      "name": "checkpoint_18760",
+      "elo": 1672.931304851423,
+      "games": 224,
+      "wins": 168,
+      "draws": 10,
+      "losses": 46,
+      "score": 0.7723214285714286
+    },
+    {
+      "name": "latest",
+      "elo": 1652.9540982385727,
+      "games": 224,
+      "wins": 163,
+      "draws": 11,
+      "losses": 50,
+      "score": 0.7522321428571429
+    },
+    {
+      "name": "checkpoint_15960",
+      "elo": 1642.157447101615,
+      "games": 224,
+      "wins": 161,
+      "draws": 10,
+      "losses": 53,
+      "score": 0.7410714285714286
+    },
+    {
+      "name": "checkpoint_18024",
+      "elo": 1588.6261139489202,
+      "games": 224,
+      "wins": 147,
+      "draws": 12,
+      "losses": 65,
+      "score": 0.6830357142857143
+    },
+    {
+      "name": "checkpoint_14856",
+      "elo": 1559.1408422687146,
+      "games": 224,
+      "wins": 137,
+      "draws": 17,
+      "losses": 70,
+      "score": 0.6495535714285714
+    },
+    {
+      "name": "checkpoint_14228",
+      "elo": 1522.6196035496873,
+      "games": 224,
+      "wins": 125,
+      "draws": 22,
+      "losses": 77,
+      "score": 0.6071428571428571
+    },
+    {
+      "name": "checkpoint_17000",
+      "elo": 1507.3958295599743,
+      "games": 224,
+      "wins": 124,
+      "draws": 16,
+      "losses": 84,
+      "score": 0.5892857142857143
+    },
+    {
+      "name": "reference-11072",
+      "elo": 1500.0,
+      "games": 224,
+      "wins": 126,
+      "draws": 9,
+      "losses": 89,
+      "score": 0.5825892857142857
+    },
+    {
+      "name": "checkpoint_13112",
+      "elo": 1490.3108287233679,
+      "games": 224,
+      "wins": 121,
+      "draws": 13,
+      "losses": 90,
+      "score": 0.5691964285714286
+    },
+    {
+      "name": "checkpoint_8000",
+      "elo": 1351.4822694017203,
+      "games": 224,
+      "wins": 86,
+      "draws": 12,
+      "losses": 126,
+      "score": 0.4107142857142857
+    },
+    {
+      "name": "checkpoint_8800",
+      "elo": 1349.4081801013222,
+      "games": 224,
+      "wins": 88,
+      "draws": 7,
+      "losses": 129,
+      "score": 0.40848214285714285
+    },
+    {
+      "name": "checkpoint_7136",
+      "elo": 1261.1136447584659,
+      "games": 224,
+      "wins": 68,
+      "draws": 7,
+      "losses": 149,
+      "score": 0.31919642857142855
+    },
+    {
+      "name": "checkpoint_6144",
+      "elo": 1138.076985676251,
+      "games": 224,
+      "wins": 46,
+      "draws": 5,
+      "losses": 173,
+      "score": 0.21651785714285715
+    },
+    {
+      "name": "reference-1504",
+      "elo": 1102.6241650457678,
+      "games": 224,
+      "wins": 41,
+      "draws": 4,
+      "losses": 179,
+      "score": 0.19196428571428573
+    },
+    {
+      "name": "initial",
+      "elo": 513.3462941640448,
+      "games": 224,
+      "wins": 0,
+      "draws": 3,
+      "losses": 221,
+      "score": 0.006696428571428571
+    }
+  ],
+  "matches": [
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_14856",
+      "games": 16,
+      "wins": 4,
+      "draws": 1,
+      "losses": 11,
+      "plies": 5717,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_15960",
+      "games": 16,
+      "wins": 1,
+      "draws": 0,
+      "losses": 15,
+      "plies": 4930,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_17000",
+      "games": 16,
+      "wins": 5,
+      "draws": 0,
+      "losses": 11,
+      "plies": 4958,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_18024",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 6173,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_18760",
+      "games": 16,
+      "wins": 1,
+      "draws": 2,
+      "losses": 13,
+      "plies": 5897,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 6,
+      "draws": 2,
+      "losses": 8,
+      "plies": 5163,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 3691,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 2878,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 4850,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 10,
+      "draws": 0,
+      "losses": 6,
+      "plies": 4847,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 7,
+      "draws": 0,
+      "losses": 9,
+      "plies": 4862,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 4,
+      "draws": 2,
+      "losses": 10,
+      "plies": 6474,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 5,
+      "draws": 0,
+      "losses": 11,
+      "plies": 5540,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8800",
+      "right": "latest",
+      "games": 16,
+      "wins": 1,
+      "draws": 0,
+      "losses": 15,
+      "plies": 5164,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_15960",
+      "games": 16,
+      "wins": 7,
+      "draws": 1,
+      "losses": 8,
+      "plies": 7452,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_17000",
+      "games": 16,
+      "wins": 8,
+      "draws": 1,
+      "losses": 7,
+      "plies": 7278,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_18024",
+      "games": 16,
+      "wins": 8,
+      "draws": 1,
+      "losses": 7,
+      "plies": 8491,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_18760",
+      "games": 16,
+      "wins": 5,
+      "draws": 0,
+      "losses": 11,
+      "plies": 6216,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 7,
+      "draws": 2,
+      "losses": 7,
+      "plies": 6205,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 15,
+      "draws": 1,
+      "losses": 0,
+      "plies": 4445,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 3663,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 15,
+      "draws": 0,
+      "losses": 1,
+      "plies": 5165,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 5587,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 13,
+      "draws": 1,
+      "losses": 2,
+      "plies": 6163,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 6,
+      "draws": 4,
+      "losses": 6,
+      "plies": 6392,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 8,
+      "draws": 5,
+      "losses": 3,
+      "plies": 7034,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14856",
+      "right": "latest",
+      "games": 16,
+      "wins": 4,
+      "draws": 0,
+      "losses": 12,
+      "plies": 6995,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_17000",
+      "games": 16,
+      "wins": 10,
+      "draws": 1,
+      "losses": 5,
+      "plies": 7625,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_18024",
+      "games": 16,
+      "wins": 8,
+      "draws": 2,
+      "losses": 6,
+      "plies": 8130,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_18760",
+      "games": 16,
+      "wins": 7,
+      "draws": 2,
+      "losses": 7,
+      "plies": 7439,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 11,
+      "draws": 0,
+      "losses": 5,
+      "plies": 5689,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 4331,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 3673,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 4972,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 5668,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 13,
+      "draws": 1,
+      "losses": 2,
+      "plies": 5975,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 5395,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 9,
+      "draws": 1,
+      "losses": 6,
+      "plies": 6462,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_15960",
+      "right": "latest",
+      "games": 16,
+      "wins": 8,
+      "draws": 2,
+      "losses": 6,
+      "plies": 6988,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_18024",
+      "games": 16,
+      "wins": 4,
+      "draws": 1,
+      "losses": 11,
+      "plies": 8245,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_18760",
+      "games": 16,
+      "wins": 4,
+      "draws": 1,
+      "losses": 11,
+      "plies": 7581,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 5122,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 14,
+      "draws": 1,
+      "losses": 1,
+      "plies": 4140,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 3754,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 5270,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 10,
+      "draws": 0,
+      "losses": 6,
+      "plies": 5522,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 10,
+      "draws": 2,
+      "losses": 4,
+      "plies": 5454,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 8,
+      "draws": 3,
+      "losses": 5,
+      "plies": 7061,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 5,
+      "draws": 4,
+      "losses": 7,
+      "plies": 6706,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_17000",
+      "right": "latest",
+      "games": 16,
+      "wins": 4,
+      "draws": 2,
+      "losses": 10,
+      "plies": 7312,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_18760",
+      "games": 16,
+      "wins": 6,
+      "draws": 1,
+      "losses": 9,
+      "plies": 8462,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 11,
+      "draws": 0,
+      "losses": 5,
+      "plies": 6341,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 13,
+      "draws": 0,
+      "losses": 3,
+      "plies": 4884,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 3011,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 5693,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 5643,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 12,
+      "draws": 1,
+      "losses": 3,
+      "plies": 5659,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 11,
+      "draws": 1,
+      "losses": 4,
+      "plies": 5493,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 8,
+      "draws": 4,
+      "losses": 4,
+      "plies": 6773,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18024",
+      "right": "latest",
+      "games": 16,
+      "wins": 4,
+      "draws": 1,
+      "losses": 11,
+      "plies": 6956,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "reference-11072",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 5855,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 4256,
+      "reused": true
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 3432,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 14,
+      "draws": 0,
+      "losses": 2,
+      "plies": 5723,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 15,
+      "draws": 1,
+      "losses": 0,
+      "plies": 5110,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 15,
+      "draws": 0,
+      "losses": 1,
+      "plies": 5026,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 12,
+      "draws": 0,
+      "losses": 4,
+      "plies": 5967,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 10,
+      "draws": 1,
+      "losses": 5,
+      "plies": 6297,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_18760",
+      "right": "latest",
+      "games": 16,
+      "wins": 7,
+      "draws": 2,
+      "losses": 7,
+      "plies": 8464,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "reference-1504",
+      "games": 16,
+      "wins": 13,
+      "draws": 0,
+      "losses": 3,
+      "plies": 4094,
+      "reused": true
+    },
+    {
+      "left": "reference-11072",
+      "right": "initial",
+      "games": 16,
+      "wins": 16,
+      "draws": 0,
+      "losses": 0,
+      "plies": 2910,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 15,
+      "draws": 1,
+      "losses": 0,
+      "plies": 5073,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 15,
+      "draws": 0,
+      "losses": 1,
+      "plies": 4439,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 11,
+      "draws": 1,
+      "losses": 4,
+      "plies": 5096,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 9,
+      "draws": 0,
+      "losses": 7,
+      "plies": 5058,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 9,
+      "draws": 1,
+      "losses": 6,
+      "plies": 5146,
+      "reused": false
+    },
+    {
+      "left": "reference-11072",
+      "right": "latest",
+      "games": 16,
+      "wins": 5,
+      "draws": 2,
+      "losses": 9,
+      "plies": 6158,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "initial",
+      "games": 16,
+      "wins": 15,
+      "draws": 1,
+      "losses": 0,
+      "plies": 4426,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 4,
+      "draws": 0,
+      "losses": 12,
+      "plies": 4185,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 4,
+      "draws": 0,
+      "losses": 12,
+      "plies": 4187,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 3986,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 1,
+      "draws": 0,
+      "losses": 15,
+      "plies": 4525,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 1,
+      "draws": 0,
+      "losses": 15,
+      "plies": 3943,
+      "reused": false
+    },
+    {
+      "left": "reference-1504",
+      "right": "latest",
+      "games": 16,
+      "wins": 1,
+      "draws": 1,
+      "losses": 14,
+      "plies": 5306,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "checkpoint_6144",
+      "games": 16,
+      "wins": 0,
+      "draws": 0,
+      "losses": 16,
+      "plies": 3413,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 0,
+      "draws": 1,
+      "losses": 15,
+      "plies": 3519,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 0,
+      "draws": 1,
+      "losses": 15,
+      "plies": 3105,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 0,
+      "draws": 0,
+      "losses": 16,
+      "plies": 3575,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 0,
+      "draws": 0,
+      "losses": 16,
+      "plies": 3336,
+      "reused": false
+    },
+    {
+      "left": "initial",
+      "right": "latest",
+      "games": 16,
+      "wins": 0,
+      "draws": 0,
+      "losses": 16,
+      "plies": 3119,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_6144",
+      "right": "checkpoint_7136",
+      "games": 16,
+      "wins": 4,
+      "draws": 2,
+      "losses": 10,
+      "plies": 5529,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_6144",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 2,
+      "draws": 1,
+      "losses": 13,
+      "plies": 4583,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_6144",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 3,
+      "draws": 0,
+      "losses": 13,
+      "plies": 5273,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_6144",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 0,
+      "draws": 1,
+      "losses": 15,
+      "plies": 5350,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_6144",
+      "right": "latest",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 4996,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_7136",
+      "right": "checkpoint_8000",
+      "games": 16,
+      "wins": 5,
+      "draws": 3,
+      "losses": 8,
+      "plies": 5037,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_7136",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 1,
+      "draws": 0,
+      "losses": 15,
+      "plies": 4571,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_7136",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 4844,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_7136",
+      "right": "latest",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 5098,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8000",
+      "right": "checkpoint_13112",
+      "games": 16,
+      "wins": 6,
+      "draws": 0,
+      "losses": 10,
+      "plies": 4530,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8000",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 3,
+      "draws": 1,
+      "losses": 12,
+      "plies": 5213,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_8000",
+      "right": "latest",
+      "games": 16,
+      "wins": 2,
+      "draws": 0,
+      "losses": 14,
+      "plies": 5471,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_13112",
+      "right": "checkpoint_14228",
+      "games": 16,
+      "wins": 6,
+      "draws": 3,
+      "losses": 7,
+      "plies": 5149,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_13112",
+      "right": "latest",
+      "games": 16,
+      "wins": 6,
+      "draws": 0,
+      "losses": 10,
+      "plies": 5747,
+      "reused": false
+    },
+    {
+      "left": "checkpoint_14228",
+      "right": "latest",
+      "games": 16,
+      "wins": 4,
+      "draws": 1,
+      "losses": 11,
+      "plies": 5637,
+      "reused": false
+    }
+  ]
+}
