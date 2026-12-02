@@ -241,6 +241,22 @@
             <option value="3">西方</option>
           </select></label
         >
+        <label id="first-seat-label" hidden>
+          首手
+          <select id="first-seat">
+            <option value="0">北方</option>
+            <option value="1">东方</option>
+            <option value="2" selected>南方</option>
+            <option value="3">西方</option>
+          </select>
+        </label>
+        <label>
+          行棋顺序
+          <select id="direction">
+            <option value="-1" selected>逆时针</option>
+            <option value="1">顺时针</option>
+          </select>
+        </label>
         <label id="north-south-label">
           <span id="north-south-caption">北南队模型</span>
           <select id="north-south" required></select>
@@ -258,32 +274,19 @@
           </select></label
         >
         <section id="manual-setup" class="manual-setup" hidden aria-label="手动录入设置">
-          <div class="manual-order">
-            <label
-              >首手
-              <select id="first-seat">
-                <option value="0">北方</option>
-                <option value="1">东方</option>
-                <option value="2" selected>南方</option>
-                <option value="3">西方</option>
-              </select>
-            </label>
-            <label
-              >行棋顺序
-              <select id="direction">
-                <option value="1">顺时针</option>
-                <option value="-1">逆时针</option>
-              </select>
-            </label>
-          </div>
           <details id="formation-editor">
             <summary>编辑本席阵型</summary>
             <p class="muted formation-help">
               请核对本席与线上阵型。依次点选两枚棋子交换位置。军旗在大本营，地雷在后两排，炸弹避开前排。
             </p>
-            <button id="sample-formation" type="button">重抽本席</button>
+            <div class="formation-actions">
+              <button id="sample-formation" type="button">重抽本席</button>
+              <button id="import-formation" type="button">导入 JQL</button>
+              <input id="formation-file" type="file" accept=".jql" hidden />
+            </div>
             <p id="formation-status" class="muted" role="status"></p>
-            <div id="formation-grid" class="formation-grid" role="group" aria-label="前排到后排" hidden></div>
+            <p id="formation-orientation" class="muted formation-help" hidden></p>
+            <div id="formation-grid" class="formation-grid" role="group" aria-describedby="formation-orientation" hidden></div>
             <details id="formation-paste">
               <summary>粘贴阵型 JSON</summary>
               <label class="muted" for="formation-json">按本席布阵顺序填入 25 个棋种编号。</label>

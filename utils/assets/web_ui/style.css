@@ -704,14 +704,10 @@ dialog::backdrop {
   padding-block: 8px;
   border-block: 1px solid var(--line);
 }
-.manual-order {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+.formation-actions {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
-}
-.manual-order label {
-  display: grid;
-  gap: 3px;
 }
 .formation-help,
 #formation-status {
@@ -720,7 +716,7 @@ dialog::backdrop {
 }
 .formation-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--formation-columns, 5), minmax(0, 1fr));
   gap: 4px;
   padding: 7px;
   background: #f4ead6;
@@ -738,7 +734,7 @@ dialog::backdrop {
 .formation-grid button:hover:not(:disabled) {
   background: var(--formation-color);
 }
-.formation-grid button:disabled {
+.formation-grid button[data-slot="-1"] {
   opacity: 1;
   background: #e8e6d5;
   border-color: transparent;
