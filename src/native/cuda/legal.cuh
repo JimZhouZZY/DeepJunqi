@@ -1,7 +1,5 @@
 #pragma once
 
-#include "device.cuh"
-
 struct LegalTargets {
   static constexpr int word_count = (cells + 31) / 32;
   unsigned words[word_count]{};
@@ -16,8 +14,6 @@ namespace legal_detail {
 inline constexpr int engineer = 0;
 inline constexpr int marshal = 8;
 inline constexpr int bomb = 10;
-inline constexpr int camp = 1;
-inline constexpr int headquarters = 2;
 
 __device__ inline bool movable_source(const DeviceGame &game, const DeviceBoard &board, int seat,
                                       int source) {
@@ -53,8 +49,7 @@ __device__ inline bool has_open_neighbor(const DeviceGame &game, const DeviceBoa
 
 } // namespace legal_detail
 
-// Source indexing is absolute; output destinations can optionally be rotated.
-// The current turn does not constrain probes for a given seat.
+// 起点用绝对格号，落点可旋转到指定视角。查询可以指定任一席位。
 __device__ inline LegalTargets legal_targets(const DeviceGame &game, const DeviceBoard &board,
                                              int seat, int source, bool use_engineer = true,
                                              const unsigned char *output_rotation = nullptr) {
@@ -87,7 +82,7 @@ __device__ inline LegalTargets legal_targets(const DeviceGame &game, const Devic
         if (legal_detail::allowed_destination(game, board, seat, destination)) {
           targets.insert(output_rotation == nullptr ? destination : output_rotation[destination]);
         }
-        // Engineers may turn on rail, but never traverse an occupied cell.
+        // 工兵可在铁路转弯，搜索路径遇到有子的格位即停止扩展。
         if (game.owner[destination] == no_cell) {
           queue[end++] = static_cast<unsigned char>(destination);
         }
@@ -114,4 +109,17 @@ __device__ inline bool can_move_to(const DeviceGame &game, const DeviceBoard &bo
                                    int source, int destination, bool use_engineer = true) {
   return destination >= 0 && destination < cells && source != destination &&
          legal_targets(game, board, seat, source, use_engineer).contains(destination);
+}
+
+__device__ inline bool has_move(const DeviceGame &game, const DeviceBoard &board, int seat) {
+  if (seat < 0 || seat >= seats) {
+    return false;
+  }
+  for (int source = 0; source < cells; ++source) {
+    if (legal_detail::movable_source(game, board, seat, source) &&
+        legal_detail::has_open_neighbor(game, board, seat, source)) {
+      return true;
+    }
+  }
+  return false;
 }

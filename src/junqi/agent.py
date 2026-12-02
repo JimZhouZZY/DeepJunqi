@@ -87,14 +87,16 @@ def sample_actions(logits, legal_ids):
 
 
 # 行棋策略：工厂、历史窗口适配与推理时的动作选择。
-def make_move_network(architecture="graph", **config):
+def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
+  from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet
 
-  if architecture == "graph":
+  two = is_two_dark(ruleset)
+  if architecture == "graph" and not two:
     return PolicyValueNet(**config)
   if architecture == "ataraxos":
-    return AtaraxosMoveNet(**config)
-  raise ValueError(f"unknown move architecture: {architecture}")
+    return AtaraxosMoveNet(ruleset=ruleset, **config)
+  raise ValueError(f"unsupported move architecture {architecture!r} for {ruleset!r}")
 
 
 class CheckpointPolicy:
@@ -120,10 +122,8 @@ class CheckpointPolicy:
     self.greedy = self.temperature == 0
     self.reversal_penalty = float(reversal_penalty)
     self.take_last_flag = take_last_flag
-    checkpoint = read_checkpoint(path, inference=True)
+    self.model, checkpoint, _ = load_move_model(path, self.device)
     self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
-    self.model = make_move_network(**checkpoint["model_config"]).to(self.device).eval()
-    self.model.load_state_dict(checkpoint["model"])
     self.model.requires_grad_(False)
     self.requires_capture_counts = getattr(self.model, "use_capture_counts", False)
     self.generator = None if self.greedy else torch.Generator(device=self.device)
@@ -131,8 +131,6 @@ class CheckpointPolicy:
     self.history_length = max(model_history, SEATS) if reversal_penalty else model_history
     if checkpoint.get("history_limit", model_history) != model_history:
       raise ValueError(f"inconsistent checkpoint history length: {path}")
-    if checkpoint.get("ruleset", RULESET) != RULESET:
-      raise ValueError(f"checkpoint ruleset does not match {RULESET!r}: {path}")
 
   def _forward(self, observation, ids, offsets, *, distribution=False):
     import torch
@@ -270,9 +268,9 @@ def setup_geometry():
 
 
 @lru_cache(maxsize=1)
-def kind_choices():
-  masks = np.arange(1 << KINDS)[:, None]
-  return (masks & (1 << np.arange(KINDS))) != 0
+def kind_choices(kinds=KINDS):
+  masks = np.arange(1 << kinds)[:, None]
+  return (masks & (1 << np.arange(kinds))) != 0
 
 
 def masked_probabilities(logits, choices):
@@ -482,3 +480,94 @@ def load_setup_policy(path, device="cpu"):
     return HumanLayoutPolicy.from_data(data)
 
   return AtaraxosSetupPolicy.load(path, device=device)
+
+
+def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
+  """根据规则集读取原快照的网络配置，返回模型及实际选用的权重字段。"""
+  from .judge import is_two_dark
+
+  two = is_two_dark(ruleset)
+  if checkpoint.get("ruleset", ruleset) != ruleset:
+    raise ValueError(f"checkpoint ruleset {checkpoint['ruleset']!r} does not match {ruleset!r}")
+
+  key = "model"
+  if two:
+    saved = checkpoint["config"]
+    config = dict(
+      architecture="ataraxos",
+      width=int(saved["width"]),
+      history_length=int(saved["history_limit"]),
+      depth=int(saved["depth"]),
+      heads=int(saved["heads"]),
+    )
+    if use_ema and "ema_model" in checkpoint:
+      key = "ema_model"
+  else:
+    config = checkpoint["model_config"]
+  model = make_move_network(ruleset=ruleset, **config).to(device)
+  model.load_state_dict(checkpoint[key])
+  return model.eval(), key
+
+
+def load_move_model(path, device, *, ruleset=RULESET, use_ema=False):
+  import torch
+
+  from .judge import is_two_dark
+
+  checkpoint = (
+    torch.load(path, map_location=device, weights_only=False)
+    if is_two_dark(ruleset)
+    else read_checkpoint(path, inference=True)
+  )
+  model, key = load_move_weights(checkpoint, device, ruleset=ruleset, use_ema=use_ema)
+  return model, checkpoint, key
+
+
+def masked_action_logits(logits, counts):
+  """屏蔽填充动作；终局行留一个有限占位，供批量采样使用。"""
+  import torch
+
+  valid = torch.arange(logits.shape[1], device=logits.device)[None, :] < counts[:, None]
+  safe = logits.masked_fill(~valid, -torch.inf)
+  safe[:, 0] = torch.where(counts > 0, safe[:, 0], torch.zeros_like(safe[:, 0]))
+  return safe, valid
+
+
+def select_actions(model, observation, legal, counts, mask, deterministic, device):
+  import torch
+
+  from .heuristics import HiddenMacV7Teacher
+
+  selected = torch.zeros(mask.shape[0], dtype=torch.long, device=device)
+  if not bool(mask.any()):
+    return selected
+  if model is None:
+    count = counts[mask].long()
+    selected[mask] = (torch.rand(int(mask.sum()), device=device) * count.float()).long()
+    return selected
+  if isinstance(model, HiddenMacV7Teacher):
+    chosen, _ = model.choose(
+      {key: value[mask] for key, value in observation.items()},
+      legal[mask],
+      counts[mask],
+      sample=not deterministic,
+    )
+    selected[mask] = chosen
+    return selected
+  view = {key: value[mask] for key, value in observation.items()}
+  # 同场模型可使用不同的历史窗口，每个模型读取与训练时相同的最近若干步。
+  history_length = getattr(model, "history_length", None)
+  if history_length is not None and view["history"].shape[1] > history_length:
+    view["history"] = view["history"][:, view["history"].shape[1] - history_length :]
+    view["global"][:, 10].clamp_(max=history_length)
+  logits, _ = model(
+    view,
+    legal[mask],
+    return_outcome_logits=True,
+  )
+  safe_logits, _ = masked_action_logits(logits, counts[mask])
+  if deterministic:
+    selected[mask] = safe_logits.argmax(dim=1)
+  else:
+    selected[mask] = torch.distributions.Categorical(logits=safe_logits).sample()
+  return selected

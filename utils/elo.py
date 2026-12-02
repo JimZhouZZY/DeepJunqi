@@ -1,6 +1,5 @@
 """让给定模型列表进行配对换边的单循环比赛，统一拟合 Elo。"""
 
-import argparse
 import hashlib
 import json
 import math
@@ -13,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from junqi import judge
 from junqi.checkpoint import atomic_write, write_json
 
 ELO_SCALE = 400 / math.log(10)
@@ -117,28 +117,45 @@ def _play_matches(jobs, players, args, total):
   """每个进程独立持有模型和采样器，只写自己负责的组合，避免共享随机生成器。"""
   import torch
 
-  from junqi.agent import load_setup_policy, make_policy
-  from junqi.arena import evaluate
+  from junqi.agent import load_move_model, load_setup_policy, make_policy
+  from junqi.arena import evaluate, evaluate_two_models, prepare_layouts
 
   torch.set_num_threads(args.threads)
-  setup = load_setup_policy(args.setup) if args.setup else None
+  two = judge.is_two_dark(args.ruleset)
+  if two:
+    layouts = prepare_layouts(args.setup, args.pairs, args.seed)
+  else:
+    setup = load_setup_policy(args.setup) if args.setup else None
 
   @lru_cache(maxsize=4)
   def policy(name):
+    if two:
+      model, _, _ = load_move_model(players[name], args.device, ruleset=args.ruleset, use_ema=True)
+      return model
     return make_policy(players[name], device=args.device, greedy=args.greedy)
 
   for index, left, right in jobs:
     # 所有组合共用开局和种子；两队交换位置，直接复用核心裁判。
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.precision == "bf16"):
       try:
-        result = evaluate(
-          policy(left),
-          policy(right),
-          pairs=args.pairs,
-          batch_size=args.batch_size,
-          seed=args.seed,
-          shared_setup=setup,
-        )
+        if two:
+          result = evaluate_two_models(
+            policy(left),
+            policy(right),
+            layouts=layouts,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            device=args.device,
+          )
+        else:
+          result = evaluate(
+            policy(left),
+            policy(right),
+            pairs=args.pairs,
+            batch_size=args.batch_size,
+            seed=args.seed,
+            shared_setup=setup,
+          )
       except ValueError as error:
         raise RuntimeError(f"match {index + 1}: {left} vs {right} failed") from error
     match = dict(left=left, right=right, **result)
@@ -160,10 +177,16 @@ def _play_matches(jobs, players, args, total):
 
 
 def run(args):
-  import _junqi
+  import junqi_four_dark
   import torch
 
-  from junqi import RULESET, networks
+  from junqi import networks
+
+  two = judge.is_two_dark(args.ruleset)
+  if args.device is None:
+    args.device = "cuda" if two else "cpu"
+  if two and args.device != "cuda":
+    raise ValueError("双暗 Elo 使用 CUDA 裁判，请选择 CUDA 设备")
 
   # 小批次 GPU 推理由独立进程并发推进，CPU 对局默认串行。
   if args.parallel is None:
@@ -203,11 +226,11 @@ def run(args):
   anchor_rating = previous["anchor_rating"] if previous else 1500
   prior_sigma = previous["prior_sigma"] if previous else 800
   config = {
-    "ruleset": RULESET,
+    "ruleset": args.ruleset,
     "players": {name: {"path": path, "sha256": file_hash(path)} for name, path in players.items()},
     "setup": str(args.setup.resolve()) if args.setup else None,
     "setup_sha256": file_hash(args.setup) if args.setup else None,
-    "native_sha256": file_hash(_junqi.__file__),
+    "native_sha256": file_hash(judge.two_dark.__file__ if two else junqi_four_dark.__file__),
     "network_sha256": file_hash(networks.__file__),
     "torch": torch.__version__,
     "device": args.device,
@@ -221,6 +244,9 @@ def run(args):
     "prior_sigma": prior_sigma,
     "schedule": schedule,
   }
+  if two:
+    config["cuda_sha256"] = file_hash(judge.rollout_library_path(args.ruleset))
+    config["prefer_ema"] = True
   normalized = json.loads(json.dumps(config))
   if previous is not None and previous != normalized:
     raise ValueError("resuming requires the same models and configuration")
@@ -275,13 +301,13 @@ def run(args):
 
 
 def main(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument(
     "--models", type=Path, nargs="+", required=True, help="参加单循环的权重路径列表"
   )
   parser.add_argument("--pairs", type=int, default=8, help="每组换边对局的对数，一对为两盘")
-  parser.add_argument("--setup", type=Path, help="所有对局共用的阵型池或布阵权重")
-  parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  parser.add_argument("--setup", type=Path, help="四暗共用布阵策略或阵型池，双暗共用 .npz 阵型库")
+  parser.add_argument("--device", choices=("cpu", "cuda"), help="四暗默认 CPU，双暗使用 CUDA")
   parser.add_argument("--parallel", type=int, help="并行对战进程数，默认 CUDA 为 4、CPU 为 1")
   parser.add_argument("--resume", action="store_true")
   parser.add_argument("--output", type=Path, required=True)

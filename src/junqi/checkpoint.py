@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -118,6 +119,57 @@ def reconcile_metrics(path, update):
       if row["update"] > update:
         handle.truncate(row_start)
         break
+      if not line.endswith(b"\n"):
+        handle.write(b"\n")
+
+
+@contextmanager
+def _lock_training_output(output, resume):
+  output.mkdir(parents=True, exist_ok=True)
+  with (output / ".train.lock").open("a") as lock:
+    try:
+      if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+      else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+      raise ValueError(f"cannot lock training output {output}: {error}") from error
+
+    latest = output / "latest.pt"
+    metrics = output / "metrics.jsonl"
+    if latest.exists() or latest.is_symlink():
+      if resume is None or Path(resume).resolve() != latest.resolve():
+        raise ValueError(
+          "output contains a checkpoint; resume its latest.pt or choose a new directory"
+        )
+    elif metrics.exists() and metrics.stat().st_size:
+      raise ValueError("output contains training metrics without latest.pt; choose a new directory")
+    yield
+
+
+@contextmanager
+def training_output(output, resume=None):
+  """启动时只由主进程锁定目录和检查断点，所有进程共享校验结果。"""
+  import torch.distributed as dist
+
+  distributed = dist.is_initialized()
+  with ExitStack() as stack:
+    error = [None]
+    if not distributed or dist.get_rank() == 0:
+      try:
+        stack.enter_context(_lock_training_output(output, resume))
+      except (OSError, ValueError) as exception:
+        error[0] = str(exception)
+    if distributed:
+      dist.broadcast_object_list(error, src=0)
+    if error[0] is not None:
+      raise ValueError(error[0])
+    yield
 
 
 def move_config(config):
@@ -216,3 +268,21 @@ def latest_snapshots(directory, count):
     if suffix.isascii() and suffix.isdecimal() and path.is_file():
       snapshots.append((int(suffix), path))
   return [path for _, path in sorted(snapshots)[-count:]]
+
+
+def device_rng_state(device):
+  import torch
+
+  return {
+    "torch": torch.get_rng_state(),
+    "cuda": torch.cuda.get_rng_state(device),
+  }
+
+
+def restore_device_rng(state, device):
+  import torch
+
+  if state is None:
+    return
+  torch.set_rng_state(state["torch"].cpu())
+  torch.cuda.set_rng_state(state["cuda"].cpu(), device=device)

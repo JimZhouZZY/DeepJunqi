@@ -36,6 +36,29 @@ class TrainingTests(unittest.TestCase):
     with patch.object(sys, "argv", command + ["--no-capture-counts"]):
       self.assertFalse(resolved_config(move_train.parse_args(), saved=None).use_capture_counts)
 
+  def test_teacher_keeps_inventory_while_learner_stores_only_model_inputs(self):
+    def teacher(obs, ids, offsets, rng):
+      self.assertEqual(obs["remaining_inventory"].shape, (1, 4, 12))
+      self.assertIn("capture_counts", obs)
+      return ids[offsets[:-1]]
+
+    for use_counts in (False, True):
+      with self.subTest(use_counts=use_counts):
+        config = Config(
+          envs=1, architecture="ataraxos", greedy_fraction=0, use_capture_counts=use_counts
+        )
+        rollout, _ = move_train.collect(
+          torch.nn.Identity(),
+          config,
+          np.random.default_rng(73),
+          "cpu",
+          imitation=True,
+          teacher=teacher,
+        )
+        self.assertGreater(len(rollout), 0)
+        self.assertNotIn("remaining_inventory", rollout.obs)
+        self.assertEqual("capture_counts" in rollout.obs, use_counts)
+
   def test_team_targets_are_from_acting_seat_even_if_eliminated(self):
     # Seat 2 could already be eliminated by game 0's final move. Its earlier
     # decisions have the same target as seat 0's, since their team won.
@@ -71,6 +94,13 @@ class TrainingTests(unittest.TestCase):
     np.testing.assert_allclose(
       value, [[0.02, 0.08, 0.9], [1, 0, 0], [0, 0, 1], [0, 0, 1]], atol=1e-6
     )
+
+  def test_simultaneous_elimination_at_quiet_limit_has_no_training_penalty(self):
+    state = np.zeros((3, 12), dtype=np.int32)
+    state[:, 3:6] = [70, 1, -1]
+    state[0, 6:10] = 1
+    state[2, 4] = 0
+    np.testing.assert_array_equal(move_train._quiet_draw_mask(state), [True, False, False])
 
   def test_quiet_draw_returns_penalize_both_teams_without_changing_draw_label(self):
     from types import SimpleNamespace

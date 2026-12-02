@@ -11,8 +11,8 @@ import torch
 from junqi import NO_ACTION, Batch, judge
 from junqi.agent import load_setup_policy, make_move_network, sample_actions, tensor_observation
 from junqi.checkpoint import read_checkpoint
+from junqi.judge import CudaBatch
 from junqi.move_train import _sample_rollout
-from utils.cuda_rollout import CudaBatch
 
 
 def cpu_batch(layouts):

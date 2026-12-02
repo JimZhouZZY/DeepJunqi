@@ -10,7 +10,8 @@ import numpy as np
 import torch
 
 from junqi import NO_ACTION, RULESET, SEATS, judge, transform_action
-from utils.cuda_rollout import HISTORY_CAPACITY as HISTORY_RING
+from junqi.judge import DEFAULT_LEGAL_WIDTH
+from junqi.judge import HISTORY_CAPACITY as HISTORY_RING
 
 OBSERVATION_DTYPES = {
   "cells": torch.int16,
@@ -271,7 +272,7 @@ def main():
   parser.add_argument("--games", type=int, default=16, help="number of seeded random games")
   parser.add_argument("--seed", type=int, default=20261117)
   parser.add_argument("--history-limit", type=int, default=HISTORY_RING)
-  parser.add_argument("--legal-width", type=int, default=512)
+  parser.add_argument("--legal-width", type=int, default=DEFAULT_LEGAL_WIDTH)
   parser.add_argument("--max-ticks", type=int, default=8_000)
   parser.add_argument("--scenarios", type=Path, help="optional referee replay JSON file")
   args = parser.parse_args()
@@ -285,7 +286,7 @@ def main():
   if device.index is None:
     device = torch.device("cuda", torch.cuda.current_device())
 
-  from utils.cuda_rollout import CudaBatch
+  from junqi.judge import CudaBatch
 
   print(json.dumps(run_parity(args, device, CudaBatch), indent=2))
 
