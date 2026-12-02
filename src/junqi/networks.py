@@ -6,17 +6,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, SEATS, board
+from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, RULESET, SEATS, board_adjacency, judge
 
 
 # 轻量图网络：格点消息传递、公开历史与队伍价值。
 def _adjacency():
-  topology = board()
-  matrix = torch.zeros((CELLS, CELLS))
-  for name in ("road_edges", "rail_edges"):
-    first, second = torch.from_numpy(topology[name]).long().T
-    matrix[first, second] = 1.0
-    matrix[second, first] = 1.0
+  matrix = torch.as_tensor(board_adjacency(), dtype=torch.get_default_dtype())
   return matrix / matrix.sum(dim=1, keepdim=True).clamp_min(1.0)
 
 
@@ -153,34 +148,34 @@ class PolicyValueNet(nn.Module):
 
 # Ataraxos 行棋：格点 token、合法动作评分与胜和负价值头。
 class AtaraxosMoveNet(nn.Module):
-  """Encode canonical board cells and a value token with pre-norm attention.
+  """按规则集构造行棋网络；动作头和负、和、胜价值头共用同一编码器。"""
 
-  The policy is a source/destination query-key product indexed by legal IDs.
-  The value head classifies the acting team's loss, draw, or win. Each public
-  history event contributes a signed displacement and a battle-outcome plane.
-  Optional per-cell kind support is derived by the engine for this seat only.
-  """
-
-  def __init__(self, *, width=384, history_length=32, depth=8, heads=8):
+  def __init__(self, *, width=384, history_length=32, depth=8, heads=8, ruleset=RULESET):
     super().__init__()
+    cells, self.seats, kinds, _ = judge.geometry(ruleset)
+    self.ruleset = ruleset
+    two = ruleset == judge.two_dark.RULESET
     if width < 8 or heads < 1 or width % heads or depth < 1:
       raise ValueError("require depth and heads >= 1 and width >= 8 divisible by heads")
-    if not 0 <= history_length <= MAX_HISTORY:
+    if (two and history_length < 1) or (not two and not 0 <= history_length <= MAX_HISTORY):
       raise ValueError("invalid history length")
-    self.width = width
+    self.width, self.depth, self.heads = width, depth, heads
     self.history_length = history_length
-    self.depth = depth
-    self.heads = heads
-    self.register_buffer("cell_ids", torch.arange(CELLS), persistent=False)
-    self.register_buffer("kind_bits", 1 << torch.arange(KINDS), persistent=False)
-    self.register_buffer(
-      "phase_scale", torch.tensor([1024, 70], dtype=torch.int32), persistent=False
-    )
-
-    cell_features = 4 + (SEATS + 1) + 2 * (KINDS + 1) + 4 + KINDS + 2 * history_length
-    self.cell_projection = nn.Linear(cell_features, width)
-    self.value_token_projection = nn.Linear(2 + SEATS + SEATS, width)
-    self.position = nn.Parameter(torch.empty(1, CELLS + 1, width))
+    self.register_buffer("cell_ids", torch.arange(cells), persistent=False)
+    self.register_buffer("kind_bits", 1 << torch.arange(kinds), persistent=False)
+    if not two:
+      self.register_buffer(
+        "phase_scale", torch.tensor([1024, 70], dtype=torch.int32), persistent=False
+      )
+    features = 4 + self.seats + 1 + 2 * (kinds + 1) + 4 + kinds + 2 * history_length
+    self.cell_projection = nn.Linear(features, width)
+    # 历史 checkpoint 以各自的属性名保存价值投影，避免同一层注册两次。
+    projection = nn.Linear(2 + 2 * self.seats, width)
+    if two:
+      self.value_projection = projection
+    else:
+      self.value_token_projection = projection
+    self.position = nn.Parameter(torch.empty(1, cells + 1, width))
     nn.init.trunc_normal_(self.position, std=0.1)
     self.layers = nn.ModuleList(
       [
@@ -201,50 +196,8 @@ class AtaraxosMoveNet(nn.Module):
     self.key = nn.Linear(width, width)
     self.outcome = nn.Linear(width, 3)
 
-  # 身份候选集是本席可推断的约束；队友私有等级不进入输入。
-  def _board_features(self, cells, events, piece_support):
-    terrain = F.one_hot(cells[..., 0].long(), 4)
-    owner = F.one_hot(cells[..., 1].long() + 1, SEATS + 1)
-    own_kind = F.one_hot(cells[..., 2].long() + 1, KINDS + 1)
-    public_kind = F.one_hot(cells[..., 3].long() + 1, KINDS + 1)
-    piece_properties = cells[..., 4:6]
-    coordinates = (cells[..., 6:8] - 8) / 8
-    if piece_support is None:
-      piece_support = cells.new_zeros(cells.shape[:2])
-    support = (piece_support.long().unsqueeze(-1) & self.kind_bits) != 0
-
-    origin = self.cell_ids[:, None] == events[:, None, :, 1]
-    destination = self.cell_ids[:, None] == events[:, None, :, 2]
-    moves = destination.float() - origin.float()
-    battles = destination * (events[:, None, :, 3].clamp_min(0) / 3)
-    return torch.cat(
-      (
-        terrain,
-        owner,
-        own_kind,
-        public_kind,
-        piece_properties,
-        coordinates,
-        support,
-        moves,
-        battles,
-      ),
-      dim=-1,
-    )
-
-  # 第一个 token 表示队伍价值，其余 token 按固定格点编号排列。
-  def _encode(self, observation):
-    cells, events, state = (observation[name] for name in ("cells", "history", "global"))
-    if events.shape[1] != self.history_length:
-      raise ValueError("history width does not match the policy configuration")
-    board = self._board_features(cells, events, observation.get("piece_support"))
-    phase = state[:, 2:4].float() / self.phase_scale
-    alive = state[:, 6:10]
-    first = F.one_hot(state[:, 11].long(), SEATS)
-    dtype = self.cell_projection.weight.dtype
-    value = self.value_token_projection(torch.cat((phase, alive, first), dim=-1).to(dtype))
-    tokens = torch.cat((value[:, None], self.cell_projection(board.to(dtype))), dim=1)
-    tokens = tokens + self.position
+  def _encode_tokens(self, board_tokens, value):
+    tokens = torch.cat((value[:, None], board_tokens), dim=1) + self.position
     for layer in self.layers:
       tokens = layer(tokens)
     return self.norm(tokens)
@@ -270,6 +223,78 @@ class AtaraxosMoveNet(nn.Module):
       return logits, outcome
     probabilities = outcome.softmax(dim=-1)
     return logits, probabilities[:, 2] - probabilities[:, 0]
+
+  def _board_features(self, cells, events, piece_support):
+    """按席数展开本席棋面；双人快照沿用饱和编码与缺省全候选。"""
+
+    def categorical(values, classes):
+      indices = values.long()
+      if bounded:
+        indices = indices.clamp(0, classes - 1)
+      return F.one_hot(indices, classes)
+
+    seats = self.seats
+    bounded = self.ruleset == judge.two_dark.RULESET
+    kinds = self.kind_bits.numel()
+    if piece_support is None:
+      piece_support = cells.new_full(cells.shape[:2], (1 << kinds) - 1 if bounded else 0)
+    candidates = (piece_support.long().unsqueeze(-1) & self.kind_bits) != 0
+    origin = self.cell_ids[:, None] == events[:, None, :, 1]
+    destination = self.cell_ids[:, None] == events[:, None, :, 2]
+    coords = cells[..., 6:8].float() if bounded else cells[..., 6:8]
+    return torch.cat(
+      (
+        categorical(cells[..., 0], 4),
+        categorical(cells[..., 1].long() + 1, seats + 1),
+        categorical(cells[..., 2].long() + 1, kinds + 1),
+        categorical(cells[..., 3].long() + 1, kinds + 1),
+        cells[..., 4:6],
+        (coords - 8) / 8,
+        candidates,
+        destination.float() - origin.float(),
+        destination * (events[:, None, :, 3].clamp_min(0) / 3),
+      ),
+      dim=-1,
+    )
+
+  def _features(self, observation):
+    return self._board_features(
+      observation["cells"], observation["history"], observation.get("piece_support")
+    )
+
+  def _encode(self, observation):
+    state = observation["global"]
+    if observation["history"].shape[1] != self.history_length:
+      raise ValueError("history width does not match the policy configuration")
+    board = self._features(observation)
+    two = self.ruleset == judge.two_dark.RULESET
+    phase_scale = torch.tensor([1000, 200], device=state.device) if two else self.phase_scale
+    phase = state[:, 2:4].float() / phase_scale
+    alive = state[:, 6 : 6 + self.seats]
+    first = state[:, 11].long()
+    if two:
+      first = first.clamp(0, 1)
+      dtype = torch.float32
+      projection = self.value_projection
+    else:
+      dtype = self.cell_projection.weight.dtype
+      projection = self.value_token_projection
+    global_features = torch.cat((phase, alive, F.one_hot(first, self.seats)), dim=-1)
+    value = projection(global_features.to(dtype))
+    return self._encode_tokens(self.cell_projection(board.to(dtype)), value)
+
+
+class AtaraxosTwoMoveNet(AtaraxosMoveNet):
+  """双人旧网络名，供既有调用方加载同一结构。"""
+
+  def __init__(self, *, width=384, history_length=32, depth=8, heads=8):
+    super().__init__(
+      ruleset=judge.two_dark.RULESET,
+      width=width,
+      history_length=history_length,
+      depth=depth,
+      heads=heads,
+    )
 
 
 # 因果布阵：同一组层用于整段训练和 K/V 缓存增量解码。

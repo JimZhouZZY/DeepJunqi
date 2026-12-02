@@ -2,26 +2,26 @@
 
 固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双人分支交接](two-dark-release-audit.md)。
 
-1. `junqi.two_dark_warmstart` 使用合法随机布局和双人启发式教师做模仿学习。
-2. `tools/build_two_dark_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
-3. `junqi.two_dark_train` 加载教师预训练得到的行棋权重，重新开始 PPO 计数，在布局库上分段采样。
+1. `junqi.move_train --ruleset two-dark-v1 imitate` 使用合法随机布局和双人启发式教师做模仿学习。
+2. `utils/two_dark_page/build_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
+3. `junqi.move_train --ruleset two-dark-v1` 加载教师预训练得到的行棋权重，重新开始 PPO 计数，在布局库上分段采样。
 
 当前训练入口示例：
 
 ```sh
 CUDA_VISIBLE_DEVICES="$JUNQI_GPU" \
-python -m junqi.two_dark_warmstart \
+python -m junqi.move_train --ruleset two-dark-v1 imitate \
   --output-dir runs/two-dark-warmstart \
   --device cuda --updates 8 --envs 128 --max-plies 1000 \
   --history-limit 32 --width 128 --depth 2 --heads 4 \
   --minibatch 256 --epochs 3 --lr 2e-4
 
-python -m tools.build_two_dark_layout_library \
+python -m utils.two_dark_page.build_layout_library \
   --output runs/layout-bank-8192.npz --count 8192
 
 CUDA_VISIBLE_DEVICES="$JUNQI_GPUS" \
 python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT" \
-  -m junqi.two_dark_train \
+  -m junqi.move_train --ruleset two-dark-v1 \
   --output-dir runs/two-dark-ppo-layoutbank \
   --warm-start runs/two-dark-warmstart/latest.pt \
   --layout-library runs/layout-bank-8192.npz \

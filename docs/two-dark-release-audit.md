@@ -16,10 +16,10 @@ python -m pytest -q tests/test_two_dark.py tests/test_two_dark_setup.py \
 训练使用 Linux 或 WSL、支持 NCCL 的 PyTorch 和 CUDA 工具链。以下示例使用 Bash。先将 `CUDA_ARCH` 设为目标 GPU 的 CUDA 架构，并将 `CUDA_VISIBLE_DEVICES` 和 `JUNQI_GPU_COUNT` 设为本次获分配的设备及数量。
 
 ```sh
-bash utils/build_cuda_two.sh
+bash utils/build_cuda.sh --ruleset two-dark-v1
 python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT" \
-  -m tools.run_two_dark_coldstart_v5 --output-dir runs/two-dark --envs 96 --updates 100
-python -m tools.build_two_dark_layout_library --output runs/eval-layouts.npz --count 8192
+  -m junqi.joint_train --output-dir runs/two-dark --envs 96 --updates 100
+python -m utils.two_dark_page.build_layout_library --output runs/eval-layouts.npz --count 8192
 ```
 
 在原运行目录续训时，使用 `--resume runs/two-dark/latest.pt`，并沿用网络尺寸。此文件默认每 10 次更新保存一次，里程碑及计划结束时也会保存。它保存优化器、布阵回放和 PyTorch 随机状态。恢复时重新生成进行中的对局和布阵池。每 50 次更新生成独立评测快照，保存行棋与布阵权重，供评测追赶进度。
@@ -27,10 +27,10 @@ python -m tools.build_two_dark_layout_library --output runs/eval-layouts.npz --c
 使用独立评测进程时，将它的可见设备限制在获分配的 GPU 范围内。`REFERENCE_PT` 是同一个长期保留的可信基准文件，`REFERENCE_UPDATE` 为其真实更新编号。固定布局评测将候选与基准交换席位，以 `(胜局数 + 0.5 × 和局数) / 总局数` 计算得分。随机对手独立报告。只加载可信来源的 checkpoint。
 
 ```sh
-python -m tools.run_two_dark_eval_watch_v12 --run-dir runs/two-dark \
+python -m utils.two_dark_page.eval_watch --run-dir runs/two-dark \
   --reference-checkpoint "$REFERENCE_PT" --reference-update "$REFERENCE_UPDATE" \
   --layout-library runs/eval-layouts.npz
-python tools/update_two_dark_dashboard.py --local-run-dir runs/two-dark
+python -m utils.two_dark_page.update_dashboard --local-run-dir runs/two-dark
 ```
 
 双击 `artifacts/two-dark-training-dashboard.html` 查看结果。将 `--local-run-dir` 指向训练目录或已通过其他方式取得的本地遥测目录。加 `--watch` 按间隔刷新。
@@ -48,9 +48,9 @@ python tools/update_two_dark_dashboard.py --local-run-dir runs/two-dark
 GPU 裁判对照测试从 24 个红方先行的随机布阵出发，逐步比较当前行动方的合法动作、终局状态和胜方，同时验证本席坐标及 GPU 候选掩码包含真实棋种。两端候选集合逐位相等、完整观测一致性和终局原因仍待专门用例验证。Linux 或 WSL 上完成前面的 CPU 和 CUDA 构建后，可用下列命令复现。
 
 ```sh
-c++ -std=c++20 -I src/native/two_dark -I src/native/cuda_two \
+c++ -std=c++20 -I src/native -I src/native/cuda/two_dark \
   -I "${CUDA_HOME:-/usr/local/cuda}/include" tests/cuda/check_two_dark.cpp \
-  build-check/libjunqi_two.a -L build-cuda-two \
+  build-check/libjunqi_two_dark.a -L build-cuda-two \
   -L "${CUDA_HOME:-/usr/local/cuda}/lib64" -ljunqi_two_cuda_rollout -lcudart \
   -o build-cuda-two/check_two_dark
 LD_LIBRARY_PATH="build-cuda-two:${CUDA_HOME:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}" \

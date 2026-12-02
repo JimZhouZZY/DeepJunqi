@@ -1,0 +1,1470 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DeepJunqi · 真人对战适配器 v2026.11.22.3</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0d1117;
+        --panel: #161c24;
+        --panel-2: #1d2632;
+        --line: #304052;
+        --text: #edf3f9;
+        --muted: #9daebe;
+        --red: #ef6b73;
+        --black: #73a7e8;
+        --gold: #f4c95d;
+        --green: #68d391;
+        --danger: #f08080;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: radial-gradient(circle at 10% 0%, #18283a 0, var(--bg) 38rem);
+        color: var(--text);
+        font:
+          14px/1.45 "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+      button,
+      input,
+      textarea,
+      select {
+        font: inherit;
+      }
+      button {
+        color: var(--text);
+        background: #263548;
+        border: 1px solid #405269;
+        border-radius: 8px;
+        padding: 8px 12px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #31465e;
+      }
+      button.primary {
+        background: #28634d;
+        border-color: #3f9d78;
+      }
+      button.warn {
+        background: #6d4a24;
+        border-color: #b47b3b;
+      }
+      button.ghost {
+        background: transparent;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      .shell {
+        max-width: 1480px;
+        margin: 0 auto;
+        padding: 22px;
+      }
+      header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 20px;
+        margin-bottom: 18px;
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 25px;
+        letter-spacing: 0.02em;
+      }
+      h2 {
+        margin: 0 0 10px;
+        font-size: 16px;
+      }
+      p {
+        margin: 5px 0;
+      }
+      .subtle {
+        color: var(--muted);
+      }
+      .status-pill {
+        padding: 7px 11px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .layout {
+        display: grid;
+        grid-template-columns: minmax(580px, 1.35fr) minmax(360px, 0.8fr);
+        gap: 18px;
+        align-items: start;
+      }
+      .panel {
+        background: color-mix(in srgb, var(--panel) 94%, transparent);
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        box-shadow: 0 14px 40px #0004;
+        padding: 16px;
+      }
+      .board-wrap {
+        display: grid;
+        grid-template-columns: 34px minmax(480px, 1fr);
+        gap: 8px;
+      }
+      .row-labels {
+        display: grid;
+        grid-template-rows: repeat(12, 1fr);
+        gap: 5px;
+        padding: 2px 0;
+      }
+      .row-labels span {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .board {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 5px;
+        aspect-ratio: 5 / 12;
+      }
+      .cell {
+        position: relative;
+        min-width: 0;
+        border: 1px solid #405060;
+        border-radius: 8px;
+        background: #202b36;
+        color: #e9eef5;
+        padding: 0;
+        transition:
+          transform 0.12s,
+          border-color 0.12s,
+          box-shadow 0.12s;
+      }
+      .cell:hover {
+        transform: translateY(-1px);
+        border-color: #a9bfd1;
+      }
+      .cell.camp {
+        background: #273c38;
+      }
+      .cell.hq {
+        background: #3c3230;
+      }
+      .cell.rail {
+        box-shadow: inset 0 0 0 1px #47677b;
+      }
+      .cell.red {
+        background: linear-gradient(145deg, #512e38, #2d242b);
+      }
+      .cell.black {
+        background: linear-gradient(145deg, #2d4560, #222a36);
+      }
+      .cell.legal-source {
+        border: 2px solid var(--gold);
+        box-shadow: 0 0 0 2px #f4c95d33;
+      }
+      .cell.legal-dest {
+        border: 2px dashed var(--green);
+      }
+      .cell.selected {
+        outline: 2px solid #fff;
+        outline-offset: 1px;
+      }
+      .cell .coord {
+        position: absolute;
+        top: 3px;
+        left: 5px;
+        color: #aebdca;
+        font-size: 10px;
+      }
+      .cell .piece {
+        display: flex;
+        height: 100%;
+        align-items: center;
+        justify-content: center;
+        font-size: clamp(17px, 3.2vw, 27px);
+        font-weight: 700;
+      }
+      .cell .owner-dot {
+        position: absolute;
+        right: 5px;
+        bottom: 4px;
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #8999a8;
+      }
+      .cell.red .owner-dot {
+        background: var(--red);
+      }
+      .cell.black .owner-dot {
+        background: var(--black);
+      }
+      .cell .moved {
+        position: absolute;
+        left: 5px;
+        bottom: 2px;
+        color: var(--gold);
+        font-size: 10px;
+      }
+      .legend,
+      .toolbar,
+      .inline {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      .legend {
+        margin-top: 10px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        display: inline-block;
+      }
+      .dot.red {
+        background: var(--red);
+      }
+      .dot.black {
+        background: var(--black);
+      }
+      .side-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      label {
+        color: var(--muted);
+        font-size: 12px;
+        display: block;
+        margin-bottom: 4px;
+      }
+      input,
+      textarea,
+      select {
+        width: 100%;
+        background: #101720;
+        color: var(--text);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 8px;
+      }
+      textarea {
+        min-height: 65px;
+        resize: vertical;
+        font-family: "Cascadia Mono", Consolas, monospace;
+        font-size: 12px;
+      }
+      .card {
+        border-top: 1px solid var(--line);
+        padding-top: 13px;
+        margin-top: 13px;
+      }
+      .turn {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 11px 12px;
+        background: var(--panel-2);
+        border-radius: 9px;
+        margin-bottom: 12px;
+      }
+      .turn strong {
+        font-size: 18px;
+      }
+      .turn .red-text {
+        color: var(--red);
+      }
+      .turn .black-text {
+        color: var(--black);
+      }
+      .suggestion {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+        padding: 9px 0;
+        border-bottom: 1px solid #273442;
+      }
+      .suggestion:last-child {
+        border-bottom: 0;
+      }
+      .suggestion .prob {
+        color: var(--gold);
+        font-variant-numeric: tabular-nums;
+      }
+      .meter {
+        height: 7px;
+        background: #101720;
+        border-radius: 5px;
+        overflow: hidden;
+        margin-top: 6px;
+      }
+      .meter > i {
+        display: block;
+        height: 100%;
+        background: linear-gradient(90deg, var(--red), #ceb34e, var(--green));
+      }
+      .history {
+        max-height: 250px;
+        overflow: auto;
+      }
+      .history-row {
+        display: grid;
+        grid-template-columns: 32px 1fr auto;
+        gap: 8px;
+        padding: 6px 0;
+        border-bottom: 1px solid #273442;
+      }
+      .history-row .ply {
+        color: var(--muted);
+      }
+      .history-row .result {
+        color: var(--gold);
+      }
+      .error {
+        color: var(--danger);
+        min-height: 20px;
+      }
+      .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: flex-start;
+        justify-content: center;
+        background: #0009;
+        z-index: 5;
+        padding: 24px;
+        overflow: auto;
+      }
+      .modal-backdrop.open {
+        display: flex;
+      }
+      .modal {
+        width: min(620px, 100%);
+        max-height: calc(100vh - 48px);
+        overflow-y: auto;
+        background: #17202b;
+        border: 1px solid #506176;
+        border-radius: 14px;
+        padding: 18px;
+        box-shadow: 0 24px 80px #000b;
+      }
+      .modal h2 {
+        margin-bottom: 14px;
+      }
+      .result-grid {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+        margin: 14px 0;
+      }
+      .result-grid button {
+        min-height: 48px;
+      }
+      .small {
+        font-size: 12px;
+      }
+      @media (max-width: 980px) {
+        .layout {
+          grid-template-columns: 1fr;
+        }
+        .board-wrap {
+          grid-template-columns: 30px minmax(380px, 1fr);
+        }
+      }
+      @media (max-width: 560px) {
+        .shell {
+          padding: 10px;
+        }
+        header {
+          flex-direction: column;
+        }
+        .board-wrap {
+          grid-template-columns: 24px minmax(280px, 1fr);
+        }
+        .cell .coord {
+          display: none;
+        }
+      }
+
+      /* Wood-board presentation for real-game layout entry. */
+      :root {
+        --bg: #cfa56d;
+        --panel: #f1d29a;
+        --panel-2: #e5bd7e;
+        --line: #8d6139;
+        --text: #4d2b16;
+        --muted: #765537;
+        --red: #f28b16;
+        --black: #337db9;
+        --gold: #fff0a0;
+        --green: #66a51c;
+        --danger: #9d3027;
+      }
+      body {
+        background-color: var(--bg);
+        background-image:
+          repeating-linear-gradient(90deg, #ffffff12 0 2px, transparent 2px 31px),
+          repeating-linear-gradient(0deg, #7044170e 0 2px, transparent 2px 26px),
+          linear-gradient(125deg, #e2bd83, #bd8b50);
+        color: var(--text);
+      }
+      .shell {
+        max-width: 1280px;
+        padding: 18px 22px 28px;
+      }
+      header {
+        padding: 11px 14px;
+        margin-bottom: 14px;
+        border: 2px solid #8a5a2e;
+        border-radius: 9px;
+        background: linear-gradient(#f6dca6, #dcae69);
+        box-shadow:
+          inset 0 1px #fff8,
+          0 4px 0 #8a5a2e66;
+      }
+      h1 {
+        color: #6e3510;
+        font-size: 27px;
+        text-shadow: 0 1px #fff6;
+      }
+      .build-tag {
+        font-size: 0.58em;
+        font-weight: 600;
+        color: #8b5d35;
+        vertical-align: middle;
+      }
+      .panel {
+        background: linear-gradient(135deg, #f4dca9ee, #dcb174ee);
+        border: 2px solid #8d6139;
+        border-radius: 9px;
+        box-shadow:
+          0 5px 0 #79502b55,
+          inset 0 1px #fff8;
+      }
+      .status-pill {
+        color: #5b3b22;
+        border-color: #9e7043;
+        background: #f4dba6aa;
+      }
+      button {
+        color: #fff8e7;
+        background: linear-gradient(#c97621, #89420b);
+        border-color: #743708;
+        border-radius: 4px;
+        box-shadow:
+          inset 0 1px #fff5,
+          0 2px 0 #6c3c1e66;
+        text-shadow: 0 1px #542500;
+      }
+      button:hover {
+        background: linear-gradient(#df8d2c, #a6520f);
+      }
+      button.primary {
+        background: linear-gradient(#449bd0, #24618f);
+        border-color: #184e79;
+      }
+      button.warn {
+        background: linear-gradient(#df8a22, #9c4d0e);
+      }
+      button.ghost {
+        color: #70451f;
+        background: #f4d99f99;
+        text-shadow: none;
+      }
+      .turn {
+        background: linear-gradient(#ebca8c, #d5a966);
+        border: 1px solid #a27442;
+        box-shadow: inset 0 1px #fff6;
+      }
+      .turn strong {
+        color: #6d310f;
+        font-size: 22px;
+      }
+      h2 {
+        font-size: 20px;
+      }
+      label {
+        font-size: 15px;
+      }
+      .row-labels span {
+        font-size: 14px;
+      }
+      .legend {
+        font-size: 14px;
+      }
+      .small {
+        font-size: 14px;
+      }
+      .board-wrap {
+        grid-template-columns: 29px minmax(440px, 1fr);
+        gap: 6px;
+      }
+      .board {
+        position: relative;
+        gap: 6px;
+        padding: 4px;
+        border: 7px solid #80552f;
+        border-radius: 5px;
+        background: #d9ae70;
+        box-shadow:
+          inset 0 0 0 2px #f7dca7,
+          0 4px 0 #70461f66;
+        overflow: hidden;
+      }
+      .board::before {
+        content: "";
+        position: absolute;
+        inset: 4%;
+        opacity: 0.42;
+        pointer-events: none;
+        background:
+          repeating-linear-gradient(
+            0deg,
+            transparent 0 8.1%,
+            #4c2b19 8.1% 8.55%,
+            transparent 8.55% 16.6%
+          ),
+          repeating-linear-gradient(
+            90deg,
+            transparent 0 19%,
+            #4c2b19 19% 19.45%,
+            transparent 19.45% 38.8%
+          );
+        z-index: 0;
+      }
+      .cell {
+        z-index: 1;
+        border: 1px solid #8b6339;
+        border-radius: 3px;
+        background: #d6ad73;
+        color: #5b2c0a;
+        box-shadow:
+          inset 0 1px #fff6,
+          0 2px 0 #69422166;
+      }
+      .cell:hover {
+        transform: translateY(-2px) scale(1.02);
+        border-color: #fff1bf;
+      }
+      .cell.camp {
+        border: 5px solid #69a817;
+        border-radius: 50%;
+        background: radial-gradient(circle, #d8b477 0 52%, #9f792f 54% 58%, #d0a95f 60%);
+        box-shadow:
+          0 0 0 2px #527b12,
+          inset 0 1px #fff8;
+      }
+      .cell.camp .coord,
+      .cell.camp .owner-dot,
+      .cell.camp .moved {
+        display: none;
+      }
+      .cell.hq {
+        background: linear-gradient(#e3bf83, #c99654);
+      }
+      .cell.rail {
+        box-shadow:
+          inset 0 0 0 1px #724a27,
+          inset 0 1px #fff6,
+          0 2px 0 #69422166;
+      }
+      .cell.red {
+        background: linear-gradient(#f28e1c, #b6500b);
+        border-color: #8d3905;
+        color: #fff7e8;
+        text-shadow: 0 1px #743000;
+      }
+      .cell.black {
+        background: linear-gradient(#4e9bd0, #1d5c91);
+        border-color: #184d78;
+        color: #fff;
+        text-shadow: 0 1px #163f63;
+      }
+      .cell.legal-source {
+        border: 3px solid #fff0a0;
+        box-shadow:
+          0 0 0 2px #9c5e09,
+          inset 0 1px #fff;
+      }
+      .cell.legal-dest {
+        border: 3px dashed #4d9b32;
+      }
+      .cell.selected {
+        outline: 3px solid #fff;
+        outline-offset: 2px;
+      }
+      .cell .coord {
+        color: #f8e3b7;
+        text-shadow: 0 1px #63340f;
+      }
+      .cell .piece {
+        font-family: "Microsoft YaHei", sans-serif;
+        font-size: clamp(18px, 3vw, 26px);
+        letter-spacing: 0.02em;
+      }
+      .legend {
+        color: #6f4a2c;
+      }
+      .card {
+        border-top-color: #a57846;
+      }
+      input,
+      textarea,
+      select {
+        color: #542f16;
+        background: #f8e3b3;
+        border-color: #a67946;
+      }
+      .suggestion {
+        border-bottom-color: #bd8f58;
+      }
+      .suggestion .prob {
+        color: #8d4c08;
+      }
+      .meter {
+        background: #c79b5e;
+      }
+      .error {
+        color: #9d3027;
+      }
+      .modal {
+        background: linear-gradient(#f3d8a5, #d5aa6d);
+        border-color: #8d6139;
+        color: #4d2b16;
+      }
+      .modal .subtle {
+        color: #765537;
+      }
+      .setup-mode-banner {
+        display: none;
+        margin: 0 0 10px;
+        padding: 8px 11px;
+        border: 2px solid #9b641e;
+        border-radius: 5px;
+        background: #fff0a8;
+        color: #6d3b08;
+        font-weight: 700;
+      }
+      .setup-mode-banner.visible {
+        display: block;
+      }
+      .setup-selected {
+        outline: 3px solid #fff;
+        outline-offset: 3px;
+      }
+
+      /* Compact rectangular piece cards inside square board slots. */
+      .board {
+        gap: 3px;
+        padding: 3px;
+      }
+      .cell {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-color: transparent;
+        box-shadow: none;
+      }
+      .cell.red,
+      .cell.black {
+        background: transparent;
+        border-color: transparent;
+        box-shadow: none;
+      }
+      .cell.red .piece,
+      .cell.black .piece {
+        width: 70%;
+        height: 46%;
+        min-height: 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 2px;
+        border: 1px solid;
+        box-shadow:
+          inset 0 1px #fff8,
+          0 2px 0 #5e351e66;
+        font-size: clamp(20px, 3.2vw, 30px);
+        line-height: 1;
+        letter-spacing: 0;
+      }
+      .cell.red .piece {
+        background: linear-gradient(#f39524, #bd590d);
+        border-color: #8d3905;
+      }
+      .cell.black .piece {
+        background: linear-gradient(#4e9bd0, #246696);
+        border-color: #184d78;
+      }
+      .cell .coord {
+        display: none;
+      }
+      .cell .owner-dot {
+        display: none;
+      }
+      .cell.red.legal-source .piece,
+      .cell.black.legal-source .piece {
+        outline: 3px solid #fff0a0;
+        outline-offset: 1px;
+      }
+      .cell.setup-selected .piece {
+        outline: 3px solid #fff;
+        outline-offset: 2px;
+      }
+      .cell.red.legal-dest,
+      .cell.black.legal-dest {
+        border: 2px dashed #4d9b32;
+      }
+      .cell.camp {
+        width: 46%;
+        height: 46%;
+        min-width: 0;
+        min-height: 0;
+        justify-self: center;
+        align-self: center;
+        border-color: #527b12;
+      }
+      .cell.camp:not(.occupied) .piece {
+        display: none;
+      }
+      .cell.camp.occupied {
+        width: 100%;
+        height: 100%;
+        border-radius: 50%;
+      }
+      .cell .moved {
+        left: auto;
+        right: 4px;
+        bottom: 2px;
+        color: #fff0a0;
+        text-shadow: 0 1px #6b3b0b;
+      }
+      :root {
+        --ui-scale: 1.1;
+      }
+      html {
+        font-size: max(16px, calc(16px * var(--ui-scale)));
+      }
+      body {
+        font-size: 1rem;
+      }
+      .shell {
+        zoom: 1;
+      }
+      .board {
+        position: relative;
+      }
+      .board {
+        aspect-ratio: 5 / 10.5;
+      }
+      .arrow-layer {
+        position: absolute;
+        inset: 0;
+        z-index: 4;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        overflow: visible;
+      }
+      .arrow-layer line {
+        fill: none;
+        stroke-linecap: round;
+        stroke-width: 3;
+        opacity: 0.92;
+      }
+      .arrow-layer text {
+        font:
+          700 16px "Segoe UI",
+          "Microsoft YaHei",
+          sans-serif;
+        paint-order: stroke;
+        stroke: #fff7;
+        stroke-width: 2px;
+      }
+      .arrow-1 {
+        stroke: #e63946;
+      }
+      .arrow-2 {
+        stroke: #1976d2;
+      }
+      .arrow-3 {
+        stroke: #f39c12;
+      }
+      .arrow-4,
+      .arrow-5,
+      .arrow-6,
+      .arrow-7,
+      .arrow-8 {
+        stroke: #6b7280;
+      }
+      .arrow-label-1 {
+        fill: #b21f2d;
+      }
+      .arrow-label-2 {
+        fill: #145da0;
+      }
+      .arrow-label-3 {
+        fill: #925b00;
+      }
+      .value-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 6px;
+        margin: 8px 0;
+      }
+      .value-card {
+        padding: 7px 5px;
+        text-align: center;
+        border: 1px solid #b27b42;
+        border-radius: 5px;
+        background: #f3dba4aa;
+      }
+      .value-card b {
+        display: block;
+        font-size: 1.25rem;
+        color: #6e3510;
+      }
+      .value-card small {
+        color: #765537;
+      }
+      .ai-hint {
+        color: #765537;
+        font-size: 0.82rem;
+      }
+      .flag-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .marshal-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .marshal-grid label {
+        padding: 10px;
+        border: 2px solid #b27b42;
+        border-radius: 6px;
+        background: #f3dba4aa;
+        color: #6e3510;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <header>
+        <div
+          ><h1>DeepJunqi · 真人对战适配器 <span class="build-tag">v2026.11.22.3</span></h1
+          ><p class="subtle"
+            >第三方 App 由你手动操作。本页只负责记录局面、标记战斗结果和给出模型建议。</p
+          ></div
+        >
+        <div id="modelPill" class="status-pill">模型状态读取中…</div>
+      </header>
+      <div class="layout">
+        <section class="panel">
+          <div class="turn"
+            ><div
+              ><span class="subtle">当前行动方</span><br /><strong id="turnText"
+                >读取中…</strong
+              ></div
+            ><div class="subtle" id="plyText">第 0 手</div></div
+          >
+          <div id="setupModeBanner" class="setup-mode-banner"
+            >布阵编辑模式 · 依次点击两个己方棋子交换位置</div
+          >
+          <div class="board-wrap">
+            <div class="row-labels" id="rowLabels"></div><div class="board" id="board"></div>
+          </div>
+          <div class="legend"
+            ><span><i class="dot red"></i>红方</span><span><i class="dot black"></i>黑方</span
+            ><span>金边可作为起点</span><span>绿虚线为可到达格</span
+            ><span>黄点表示该棋子已经移动过</span></div
+          >
+          <div class="toolbar" style="margin-top: 13px">
+            <button id="setupModeButton" class="warn">编辑布阵</button
+            ><button id="suggestButton" class="primary">请求 AI 建议</button
+            ><button id="undoButton">撤销上一步</button><button id="exportButton">导出记录</button>
+          </div>
+          <div class="error" id="error"></div>
+          <div class="card"><h2>最近记录</h2><div class="history" id="history"></div></div>
+        </section>
+        <aside>
+          <section class="panel">
+            <h2>局面设置</h2>
+            <div class="side-grid">
+              <div
+                ><label for="mySide">我方</label
+                ><select id="mySide"
+                  ><option value="1">红方（先手）</option
+                  ><option value="-1">黑方</option></select
+                ></div
+              >
+              <div
+                ><label for="seed">影子局面种子</label
+                ><input id="seed" type="number" value="20261122"
+              /></div>
+              <div
+                ><label for="displayScale">显示比例</label
+                ><select id="displayScale"
+                  ><option value="90">90%</option
+                  ><option value="100">100%</option
+                  ><option value="110" selected>110%</option
+                  ><option value="125">125%</option
+                  ><option value="140">140%</option></select
+                ></div
+              >
+            </div>
+            <label for="setup" style="margin-top: 10px"
+              >红方标准布阵编码。红黑双方使用同一相对布局，黑方会自动旋转到本方阵地。可填 25
+              个非行营槽位，或 30 个完整槽位</label
+            >
+            <textarea id="setup"></textarea>
+            <div class="toolbar" style="margin-top: 8px"
+              ><button id="newButton" class="warn">应用并重新开始</button
+              ><button id="randomButton" class="ghost">换一份影子局面</button></div
+            >
+            <p class="subtle small"
+              >编码为 1 雷、2 炸、3 旗、10 工、20 排、30 连、40 营、50 团、60 旅、70 师、80 军、90
+              司、0 空。敌方暗棋只保留一个合法的内部影子类型，模型不会看到它。</p
+            >
+          </section>
+          <section class="panel" style="margin-top: 18px"
+            ><h2>AI 建议</h2><div id="valueBox" class="subtle">点击“请求 AI 建议”后显示。</div
+            ><div id="suggestions" style="margin-top: 10px"></div
+          ></section>
+          <section class="panel" style="margin-top: 18px"
+            ><h2>使用流程</h2
+            ><p>1. 在第三方 App 中确认己方布阵，把编码填入上面的输入框并重新开始。</p
+            ><p>2. 在第三方 App 里手动走棋，再在本页点击同一对起点和终点。</p
+            ><p>3. 空位移动会自动提交。发生战斗时，在弹窗中标记攻击方胜、防守方胜或同归于尽。</p
+            ><p
+              >4. 若看到工兵已经因铁路拐弯而明牌，可勾选“工兵已公开”。撤销只影响本页记录。</p
+            ></section
+          >
+        </aside>
+      </div>
+    </main>
+    <div class="modal-backdrop" id="modalBackdrop"
+      ><div class="modal"
+        ><h2 id="modalTitle">标记这次战斗</h2><p class="subtle" id="modalMove"></p
+        ><div class="result-grid"
+          ><button data-result="1">攻击方胜</button><button data-result="2">防守方胜</button
+          ><button data-result="3">同归于尽</button><button data-result="0">返回修改</button></div
+        ><div class="side-grid"
+          ><div
+            ><label for="revealType">防守方明牌类型，可留空</label
+            ><select id="revealType"
+              ><option value="">不记录</option
+              ><option value="1">雷</option
+              ><option value="2">炸</option
+              ><option value="3">旗</option
+              ><option value="10">工</option
+              ><option value="20">排</option
+              ><option value="30">连</option
+              ><option value="40">营</option
+              ><option value="50">团</option
+              ><option value="60">旅</option
+              ><option value="70">师</option
+              ><option value="80">军</option
+              ><option value="90">司</option></select
+            ></div
+          ><div style="display: flex; align-items: end"
+            ><label
+              ><input
+                type="checkbox"
+                id="engineerRevealed"
+                style="width: auto; margin-right: 5px"
+              />工兵已公开</label
+            ></div
+          ></div
+        ><div class="marshal-grid"
+          ><label
+            ><input
+              type="checkbox"
+              id="attackerMarshal"
+              style="width: auto; margin-right: 5px"
+            />攻击方是司令，阵亡后亮旗</label
+          ><label
+            ><input
+              type="checkbox"
+              id="defenderMarshal"
+              style="width: auto; margin-right: 5px"
+            />防守方是司令，阵亡后亮旗</label
+          ></div
+        ><div class="flag-grid" style="margin-top: 10px"
+          ><div
+            ><label for="redFlagPosition">红方军旗位置</label
+            ><select id="redFlagPosition"
+              ><option value="">不指定</option
+              ><option value="1">左侧大本营</option
+              ><option value="3">右侧大本营</option></select
+            ></div
+          ><div
+            ><label for="blackFlagPosition">黑方军旗位置</label
+            ><select id="blackFlagPosition"
+              ><option value="">不指定</option
+              ><option value="56">左侧大本营</option
+              ><option value="58">右侧大本营</option></select
+            ></div
+          ></div
+        ><div class="side-grid" style="margin-top: 10px"
+          ><label
+            ><input
+              type="checkbox"
+              id="terminal"
+              style="width: auto; margin-right: 5px"
+            />这一步后对局结束</label
+          ><div
+            ><label for="terminalWinner">终局结果</label
+            ><select id="terminalWinner"
+              ><option value="attacker">攻击方胜</option
+              ><option value="defender">防守方胜</option
+              ><option value="draw">和棋</option></select
+            ></div
+          ></div
+        ><div class="toolbar" style="justify-content: flex-end; margin-top: 12px"
+          ><button id="cancelModal" class="ghost">取消</button></div
+        ></div
+      ></div
+    >
+    <script>
+      const $ = (id) => document.getElementById(id);
+      let state = null,
+        selectedFrom = null,
+        pending = null,
+        setupSelected = null,
+        mode = "play",
+        aiSuggestions = [];
+      const labels = {
+        1: "雷",
+        2: "炸",
+        3: "旗",
+        10: "工",
+        20: "排",
+        30: "连",
+        40: "营",
+        50: "团",
+        60: "旅",
+        70: "师",
+        80: "军",
+        90: "司",
+      };
+      const sideName = (side) => (side === 1 ? "红方" : "黑方");
+      const post = async (url, body = {}) => {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "请求失败");
+        return data;
+      };
+      const load = async () => {
+        const response = await fetch("/api/state");
+        state = await response.json();
+        render();
+      };
+      const setError = (message = "") => {
+        $("error").textContent = message;
+      };
+      function render() {
+        if (!state) return;
+        $("turnText").textContent = state.done
+          ? `对局结束${state.winner ? ` · ${sideName(state.winner)}胜` : " · 和棋"}`
+          : sideName(state.current_player) +
+            (state.current_player === state.my_side ? " · 轮到你" : " · 记录对手");
+        $("turnText").className = state.done
+          ? ""
+          : state.current_player === 1
+            ? "red-text"
+            : "black-text";
+        $("plyText").textContent = `第 ${state.ply} 手 · 无战斗 ${state.quiet_plies}`;
+        $("setupModeBanner").classList.toggle("visible", mode === "setup");
+        $("setupModeButton").textContent = mode === "setup" ? "完成布阵" : "编辑布阵";
+        $("setupModeButton").disabled = !state.setup_editable;
+        $("mySide").value = String(state.my_side);
+        if (document.activeElement !== $("setup")) $("setup").value = state.my_setup;
+        $("seed").value = state.seed;
+        $("modelPill").textContent = state.model
+          ? `EMA update ${state.model.update} · ${Math.round(state.model.env_steps_total / 1e6)}M steps`
+          : state.model_error || "模型尚未加载";
+        const board = $("board");
+        board.innerHTML = "";
+        const rows = $("rowLabels");
+        rows.innerHTML = "";
+        const rowsInView =
+          state.my_side === -1
+            ? Array.from({ length: 12 }, (_, index) => index)
+            : Array.from({ length: 12 }, (_, index) => 11 - index);
+        for (const absoluteRow of rowsInView) {
+          const span = document.createElement("span");
+          span.textContent = absoluteRow + 1;
+          rows.appendChild(span);
+          for (let displayCol = 0; displayCol < 5; displayCol++) {
+            const absoluteCol = state.my_side === -1 ? 4 - displayCol : displayCol;
+            const cell = state.cells[absoluteRow * 5 + absoluteCol];
+            const button = document.createElement("button");
+            button.className =
+              "cell " +
+              (cell.terrain === 2 ? "camp " : cell.terrain === 3 ? "hq " : "") +
+              (cell.terrain === 1 ? "rail " : "") +
+              (cell.owner === 0 ? "red " : cell.owner === 1 ? "black " : "") +
+              (cell.owner !== null ? "occupied " : "") +
+              (cell.legal_source ? "legal-source " : "") +
+              (cell.legal_dest ? "legal-dest " : "") +
+              (selectedFrom === cell.position ? "selected " : "") +
+              (setupSelected === cell.position ? "setup-selected" : "");
+            button.dataset.position = cell.position;
+            button.title = `${absoluteRow + 1},${absoluteCol + 1} · ${cell.terrain_name}`;
+            button.innerHTML = `<span class="coord">${absoluteRow + 1},${absoluteCol + 1}</span><span class="piece">${cell.label}</span>${cell.owner !== null ? '<i class="owner-dot"></i>' : ""}${cell.moved ? '<span class="moved">●</span>' : ""}`;
+            button.onclick = () => cellClick(cell.position);
+            board.appendChild(button);
+          }
+        }
+        drawArrows(board);
+        const history = $("history");
+        history.innerHTML = state.history.length
+          ? state.history
+              .slice()
+              .reverse()
+              .map(
+                (event) =>
+                  `<div class="history-row"><span class="ply">${event.ply}</span><span>${sideName(event.actor)} ${moveText(event.from, event.to)}</span><span class="result">${event.result_name}</span></div>`,
+              )
+              .join("")
+          : '<p class="subtle">还没有记录。</p>';
+      }
+      function moveText(a, b) {
+        const ar = Math.floor(a / 5) + 1,
+          ac = (a % 5) + 1,
+          br = Math.floor(b / 5) + 1,
+          bc = (b % 5) + 1;
+        return `${ar},${ac} → ${br},${bc}`;
+      }
+      // 用棋格中心定位候选走法的箭头，以适配页面缩放和不同视角。
+      function drawArrows(board) {
+        if (!aiSuggestions.length) return;
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.id = "arrowLayer";
+        svg.classList.add("arrow-layer");
+        const boardRect = board.getBoundingClientRect();
+        svg.setAttribute("viewBox", `0 0 ${boardRect.width} ${boardRect.height}`);
+        svg.setAttribute("preserveAspectRatio", "none");
+        const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+        defs.innerHTML =
+          '<marker id="arrowHead1" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="#e63946"/></marker><marker id="arrowHead2" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="#1976d2"/></marker><marker id="arrowHead3" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 z" fill="#f39c12"/></marker>';
+        svg.appendChild(defs);
+        const point = (position) => {
+          const button = board.querySelector(`[data-position="${position}"]`);
+          if (!button) return { x: 0, y: 0 };
+          const rect = button.getBoundingClientRect();
+          return {
+            x: rect.left + rect.width / 2 - boardRect.left,
+            y: rect.top + rect.height / 2 - boardRect.top,
+          };
+        };
+        aiSuggestions.forEach((item, index) => {
+          const from = point(item.from),
+            to = point(item.to),
+            n = Math.min(index + 1, 8);
+          const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+          line.setAttribute("x1", from.x);
+          line.setAttribute("y1", from.y);
+          line.setAttribute("x2", to.x);
+          line.setAttribute("y2", to.y);
+          line.setAttribute(
+            "stroke-width",
+            (2.5 + 5 * Math.sqrt(Math.max(0, Number(item.probability) || 0))).toFixed(2),
+          );
+          line.setAttribute("class", `arrow-${n}`);
+          line.setAttribute("marker-end", `url(#arrowHead${Math.min(index + 1, 3)})`);
+          svg.appendChild(line);
+          const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+          label.setAttribute("x", from.x + 8);
+          label.setAttribute("y", from.y - 8);
+          label.setAttribute("class", `arrow-label-${Math.min(index + 1, 3)}`);
+          label.textContent = `${index + 1}`;
+          svg.appendChild(label);
+        });
+        board.appendChild(svg);
+      }
+      async function cellClick(position) {
+        setError("");
+        if (state.done) return;
+        if (mode === "setup") {
+          const cell = state.cells[position];
+          const myOwner = state.my_side === 1 ? 0 : 1;
+          if (cell.owner !== myOwner || cell.type === null) {
+            setError("布阵模式只能选择己方棋子。");
+            return;
+          }
+          if (setupSelected === null) {
+            setupSelected = position;
+            render();
+            return;
+          }
+          if (setupSelected === position) {
+            setupSelected = null;
+            render();
+            return;
+          }
+          try {
+            state = await post("/api/swap", { from: setupSelected, to: position });
+            setupSelected = null;
+            render();
+          } catch (error) {
+            setError(error.message);
+            setupSelected = null;
+            render();
+          }
+          return;
+        }
+        if (selectedFrom === null) {
+          const cell = state.cells[position];
+          const currentOwner = state.current_player === 1 ? 0 : 1;
+          const manualOpponent =
+            state.current_player !== state.my_side && cell.owner === currentOwner;
+          if (!cell.legal_source && !manualOpponent) {
+            setError("请选择当前行动方的一枚可移动棋子。");
+            return;
+          }
+          selectedFrom = position;
+          render();
+          return;
+        }
+        if (position === selectedFrom) {
+          selectedFrom = null;
+          render();
+          return;
+        }
+        const action = state.legal_actions.find(
+          (value) => Math.floor(value / 60) === selectedFrom && value % 60 === position,
+        );
+        if (action === undefined && state.current_player === state.my_side) {
+          const sourceCell = state.cells[selectedFrom];
+          setError(
+            sourceCell.type === 1
+              ? "雷是固定棋子，不能行棋。布阵阶段只能在最后两排交换。"
+              : "这个终点不是合法动作。",
+          );
+          return;
+        }
+        const target = state.cells[position];
+        if (target.owner === null) {
+          pending = { from: selectedFrom, to: position };
+          await commit(0);
+        } else {
+          pending = { from: selectedFrom, to: position };
+          $("modalMove").textContent =
+            `${sideName(state.current_player)} ${moveText(selectedFrom, position)}`;
+          $("modalBackdrop").classList.add("open");
+        }
+      }
+      async function commit(result) {
+        try {
+          const reveal = $("revealType").value;
+          const terminal = $("terminal").checked;
+          const terminalWinner = $("terminalWinner").value;
+          const winner =
+            !terminal || terminalWinner === "draw"
+              ? null
+              : terminalWinner === "attacker"
+                ? state.current_player
+                : -state.current_player;
+          const flag_positions = {
+            red: $("redFlagPosition").value === "" ? null : Number($("redFlagPosition").value),
+            black:
+              $("blackFlagPosition").value === "" ? null : Number($("blackFlagPosition").value),
+          };
+          state = await post("/api/commit", {
+            from: pending ? pending.from : selectedFrom,
+            to: pending ? pending.to : selectedFrom,
+            result: Number(result),
+            reveal_type: reveal === "" ? null : Number(reveal),
+            engineer_revealed: $("engineerRevealed").checked,
+            attacker_marshal: $("attackerMarshal").checked,
+            defender_marshal: $("defenderMarshal").checked,
+            flag_positions,
+            terminal,
+            winner,
+          });
+          aiSuggestions = [];
+          selectedFrom = null;
+          pending = null;
+          $("modalBackdrop").classList.remove("open");
+          $("revealType").value = "";
+          $("engineerRevealed").checked = false;
+          $("attackerMarshal").checked = false;
+          $("defenderMarshal").checked = false;
+          $("redFlagPosition").value = "";
+          $("blackFlagPosition").value = "";
+          $("terminal").checked = false;
+          $("terminalWinner").value = "attacker";
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      }
+      $("setupModeButton").onclick = () => {
+        if (!state.setup_editable) return;
+        mode = mode === "setup" ? "play" : "setup";
+        selectedFrom = null;
+        setupSelected = null;
+        render();
+      };
+      $("suggestButton").onclick = async () => {
+        if (mode === "setup") {
+          setError("请先完成布阵编辑。");
+          return;
+        }
+        try {
+          setError("模型计算中…");
+          const result = await post("/api/suggest", { count: 8 });
+          setError("");
+          if (!result.available) {
+            aiSuggestions = [];
+            $("valueBox").textContent = result.reason;
+            $("suggestions").innerHTML = "";
+            render();
+            return;
+          }
+          const value = result.value;
+          aiSuggestions = result.suggestions;
+          $("valueBox").innerHTML =
+            `<div class="value-grid"><div class="value-card"><b>${percent(value.win)}</b><small>模型胜率</small></div><div class="value-card"><b>${percent(value.draw)}</b><small>模型和棋率</small></div><div class="value-card"><b>${percent(value.loss)}</b><small>模型负率</small></div><div class="value-card"><b>${value.score.toFixed(3)}</b><small>价值评分</small></div></div><div class="meter"><i style="width:${Math.max(0, Math.min(100, (value.score + 1) * 50))}%"></i></div><p class="ai-hint">这是 model-free 策略网络的价值头预测，不是额外对局统计。棋盘箭头对应 top-k 建议，模型 update ${result.model.update}。</p>`;
+          $("suggestions").innerHTML = result.suggestions
+            .map(
+              (item, index) =>
+                `<div class="suggestion"><div><strong>${index + 1}. ${item.move}</strong><div class="subtle small">箭头 ${index + 1} · 点击棋盘中的起点和终点完成记录</div></div><div class="prob">${percent(item.probability)}</div></div>`,
+            )
+            .join("");
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("undoButton").onclick = async () => {
+        try {
+          state = await post("/api/undo");
+          aiSuggestions = [];
+          selectedFrom = null;
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("exportButton").onclick = async () => {
+        try {
+          const data = await post("/api/export");
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `deepjunqi-session-${Date.now()}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("newButton").onclick = async () => {
+        try {
+          const side = Number($("mySide").value);
+          state = await post("/api/new", {
+            my_side: side,
+            seed: Number($("seed").value),
+            [side === 1 ? "red_setup" : "black_setup"]: $("setup").value,
+          });
+          mode = "play";
+          aiSuggestions = [];
+          selectedFrom = null;
+          setupSelected = null;
+          $("suggestions").innerHTML = "";
+          $("valueBox").textContent = "点击“请求 AI 建议”后显示。";
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("randomButton").onclick = async () => {
+        try {
+          state = await post("/api/new", {
+            my_side: Number($("mySide").value),
+            seed: Math.floor(Math.random() * 1e9),
+          });
+          mode = "play";
+          aiSuggestions = [];
+          selectedFrom = null;
+          setupSelected = null;
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("mySide").onchange = async () => {
+        if (!state) return;
+        try {
+          state = await post("/api/set-side", { my_side: Number($("mySide").value) });
+          aiSuggestions = [];
+          $("setup").value = state.my_setup;
+          $("suggestions").innerHTML = "";
+          $("valueBox").textContent = "点击“请求 AI 建议”后显示。";
+          render();
+        } catch (error) {
+          setError(error.message);
+        }
+      };
+      $("displayScale").onchange = () => {
+        const scale = Number($("displayScale").value);
+        document.documentElement.style.setProperty("--ui-scale", scale / 100);
+        localStorage.setItem("deepjunqi-ui-scale", String(scale));
+      };
+      document.querySelectorAll("[data-result]").forEach(
+        (button) =>
+          (button.onclick = () => {
+            if (Number(button.dataset.result) === 0) {
+              pending = null;
+              selectedFrom = null;
+              $("modalBackdrop").classList.remove("open");
+              render();
+            } else commit(Number(button.dataset.result));
+          }),
+      );
+      $("cancelModal").onclick = () => {
+        pending = null;
+        selectedFrom = null;
+        $("modalBackdrop").classList.remove("open");
+        render();
+      };
+      const savedScale = Number(localStorage.getItem("deepjunqi-ui-scale") || 110);
+      $("displayScale").value = String(savedScale);
+      document.documentElement.style.setProperty("--ui-scale", savedScale / 100);
+      function percent(value) {
+        return `${(100 * value).toFixed(1)}%`;
+      }
+      load();
+    </script>
+  </body>
+</html>

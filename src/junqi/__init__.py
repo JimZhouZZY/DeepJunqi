@@ -1,8 +1,6 @@
 """四暗军棋的 Python 入口、规则常量与枚举。"""
 
-from enum import IntEnum
-
-from _junqi import (
+from junqi_four_dark import (
   CELLS,
   INVENTORY,
   KINDS,
@@ -13,8 +11,12 @@ from _junqi import (
   SEATS,
   Batch,
   Game,
+  Kind,
+  Outcome,
+  Terrain,
   action_id,
   board,
+  board_adjacency,
   combat_outcomes,
   decode_action,
   deployment_mask,
@@ -23,36 +25,6 @@ from _junqi import (
   rail_paths,
   transform_action,
 )
-
-
-class Kind(IntEnum):
-  ENGINEER = 0
-  PLATOON = 1
-  COMPANY = 2
-  BATTALION = 3
-  REGIMENT = 4
-  BRIGADE = 5
-  DIVISION = 6
-  ARMY = 7
-  MARSHAL = 8
-  MINE = 9
-  BOMB = 10
-  FLAG = 11
-
-
-class Terrain(IntEnum):
-  STATION = 0
-  CAMP = 1
-  HEADQUARTERS = 2
-  CENTER = 3
-
-
-class Outcome(IntEnum):
-  QUIET = 0
-  ATTACKER_WINS = 1
-  DEFENDER_WINS = 2
-  BOTH_REMOVED = 3
-
 
 __all__ = [
   "CELLS",
@@ -70,6 +42,7 @@ __all__ = [
   "Outcome",
   "action_id",
   "board",
+  "board_adjacency",
   "position_info",
   "position_moves",
   "combat_outcomes",

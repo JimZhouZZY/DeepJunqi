@@ -1,4 +1,4 @@
-"""六种仅使用本席局面信息的启发式决策策略。"""
+"""使用本席局面信息的启发式策略与双人教师。"""
 
 from collections import deque
 from dataclasses import dataclass
@@ -15,6 +15,7 @@ from . import (
   Outcome,
   Terrain,
   board,
+  board_adjacency,
   combat_outcomes,
   position_info,
   position_moves,
@@ -60,13 +61,8 @@ _HAS_MOVED = 4
 def _geometry():
   """共享拓扑特征，铁路射线直接使用原生棋盘定义。"""
   topology = board()
-  edges = np.concatenate((topology["rail_edges"], topology["road_edges"]))
-  neighbors = [[] for _ in range(CELLS)]
-  adjacency = np.zeros((CELLS, CELLS), dtype=bool)
-  for src, dst in edges:
-    neighbors[src].append(dst)
-    neighbors[dst].append(src)
-    adjacency[src, dst] = adjacency[dst, src] = True
+  adjacency = board_adjacency()
+  neighbors = [np.flatnonzero(row) for row in adjacency]
   neighbor_ids = np.full((CELLS, max(map(len, neighbors))), CELLS, dtype=np.int16)
   for cell, adjacent in enumerate(neighbors):
     neighbor_ids[cell, : len(adjacent)] = adjacent
@@ -593,3 +589,99 @@ def choose_heuristic(name, observations, ids, offsets, rng):
     begin, end = offsets[row : row + 2]
     actions[row] = ids[begin + np.argmax(best_ties[begin:end])]
   return actions
+
+
+class HiddenMacV7Teacher:
+  """按双暗行动席的可见信息为一批合法走法评分。"""
+
+  name = "hiddenmac-heuristic-v7-adapter"
+
+  def __init__(self, *, temperature: float = 0.35):
+    if temperature <= 0:
+      raise ValueError("temperature must be positive")
+    import torch
+
+    from .judge import two_dark
+
+    self.temperature = float(temperature)
+    self.combat = torch.tensor(two_dark.COMBAT_TABLE, dtype=torch.float32)
+    self.values = torch.tensor(
+      (5.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 7.0, 9.0, 1000.0), dtype=torch.float32
+    )
+    self.counts = torch.tensor(two_dark.INVENTORY, dtype=torch.float32)
+
+  def _scores(self, observation, legal):
+    import torch
+
+    cells = observation["cells"]
+    support = observation["piece_support"].long()
+    actions = legal.clamp_min(0).long()
+    source = actions // 60
+    target = actions % 60
+    rows = torch.arange(len(actions), device=actions.device)[:, None]
+    source_cell = cells[rows, source]
+    target_cell = cells[rows, target]
+    attacker = source_cell[..., 2].long().clamp(0, 11)
+    target_support = support[rows, target]
+    bits = ((target_support[..., None] >> torch.arange(12, device=legal.device)) & 1).float()
+    posterior = bits * self.counts.to(legal.device)
+    posterior = posterior / posterior.sum(-1, keepdim=True).clamp_min(1.0)
+
+    combat = self.combat.to(legal.device)[attacker]
+    target_value = self.values.to(legal.device)
+    attacker_value = target_value[attacker]
+    expected = (posterior * combat * target_value).sum(-1)
+    expected -= (posterior * (combat < 0).float() * attacker_value[..., None] * 1.15).sum(-1)
+    expected -= (posterior * (combat == 0).float() * attacker_value[..., None] * 0.12).sum(-1)
+
+    # 相对阵营 0 表示己方，空格才记为 −1。
+    target_empty = target_cell[..., 1] < 0
+    target_public = target_cell[..., 3]
+    only_flag = target_support == (1 << 11)
+    capture_flag = (target_public == 11) | only_flag
+    expected = torch.where(capture_flag, torch.full_like(expected, 2000.0), expected)
+    expected = torch.where(target_empty, torch.zeros_like(expected), expected)
+
+    # 坐标已经转到行动席视角，行营与敌方大本营分别提供保护和进攻奖励。
+    terrain = target_cell[..., 0]
+    y = target_cell[..., 7].float()
+    source_y = source_cell[..., 7].float()
+    progress = (y - source_y) * 0.08
+    progress = torch.where(target_empty, progress, torch.zeros_like(progress))
+    progress += torch.where(
+      terrain == 2, torch.full_like(progress, 0.12), torch.zeros_like(progress)
+    )
+    progress += torch.where(
+      terrain == 3, torch.full_like(progress, 1.5), torch.zeros_like(progress)
+    )
+
+    # 结合旗位与公开走子历史，对护旗和立即折返分别评分。
+    flag_risk = torch.where((target_support & (1 << 11)) != 0, torch.full_like(expected, 0.8), 0.0)
+    risk = torch.where(source_cell[..., 4] > 0, torch.full_like(expected, 0.08), 0.0)
+    risk += torch.where(attacker >= 9, torch.full_like(expected, 0.2), torch.zeros_like(expected))
+    scores = expected + progress - flag_risk * attacker_value * 0.04 - risk
+
+    # Repeating the exact reverse move is discouraged using the visible history.
+    history = observation["history"]
+    if history.shape[1]:
+      previous_source = history[..., 1][:, -1]
+      previous_target = history[..., 2][:, -1]
+      reversal = (source == previous_target[:, None]) & (target == previous_source[:, None])
+      scores = scores - reversal.float() * 0.8
+
+    return scores
+
+  def choose(self, observation, legal, counts, *, sample: bool = False):
+    import torch
+
+    scores = self._scores(observation, legal)
+    valid = torch.arange(legal.shape[1], device=legal.device)[None, :] < counts[:, None]
+    scores = scores.masked_fill(~valid, -torch.inf)
+    best = scores.argmax(dim=1)
+    if sample:
+      # Gumbel 采样增加教师标签的多样性；温度越低，选招越接近最高分。
+      noise = -torch.empty_like(scores).exponential_().log()
+      scores = scores / self.temperature + noise
+      scores = scores.masked_fill(~valid, -torch.inf)
+      best = scores.argmax(dim=1)
+    return best, scores

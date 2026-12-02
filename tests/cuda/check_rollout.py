@@ -281,7 +281,7 @@ def main():
   if device.index is None:
     device = torch.device("cuda", torch.cuda.current_device())
 
-  from utils.cuda_rollout import CudaBatch
+  from junqi.judge import CudaBatch
 
   print(json.dumps(run_parity(args, device, CudaBatch), indent=2))
 

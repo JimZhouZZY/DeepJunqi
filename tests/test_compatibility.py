@@ -11,12 +11,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import pytest
 import torch
 
-from junqi import Batch
-from junqi.agent import CheckpointPolicy, pad_legal, tensor_observation
+from junqi import RULESET, Batch, arena, judge, move_train, setup_train
+from junqi.agent import CheckpointPolicy, load_move_weights, pad_legal, tensor_observation
 from junqi.checkpoint import atomic_write, read_checkpoint, write_json
-from junqi.networks import AtaraxosMoveNet, AtaraxosSetupNet, PolicyValueNet
+from junqi.networks import AtaraxosMoveNet, AtaraxosSetupNet, AtaraxosTwoMoveNet, PolicyValueNet
 
 
 def fingerprint(value):
@@ -64,7 +65,38 @@ assert not {'torch', 'junqi.networks', 'junqi.move_train', 'junqi.setup_train'} 
           contract["parameter_order"],
         )
         for method, signature in contract["signatures"].items():
-          self.assertEqual(str(inspect.signature(getattr(cls, method))), signature)
+          actual = inspect.signature(getattr(cls, method))
+          if cls is AtaraxosMoveNet and method == "__init__":
+            # 新增可选规则参数；其余签名逐项与原始网络清单核对。
+            rule = actual.parameters["ruleset"]
+            self.assertEqual(rule.kind, inspect.Parameter.KEYWORD_ONLY)
+            self.assertEqual(rule.default, RULESET)
+            actual = actual.replace(parameters=[p for p in actual.parameters.values() if p != rule])
+          self.assertEqual(str(actual), signature)
+
+  def test_two_dark_checkpoint_schema_and_ema_selection(self):
+    config = dict(width=16, depth=2, heads=4, history_length=4)
+    model = AtaraxosMoveNet(ruleset=judge.two_dark.RULESET, **config)
+    raw = model.state_dict()
+    schema = [(key, list(x.shape), str(x.dtype)) for key, x in raw.items()]
+    self.assertEqual(
+      fingerprint(schema), "79fa4cbea0d506a2909d52d3b3ccd9e3cc4b48916376019dd340c42353187cd3"
+    )
+    AtaraxosTwoMoveNet(**config).load_state_dict(raw, strict=True)
+    saved = dict(config=dict(width=16, depth=2, heads=4, history_limit=4), model=raw)
+    ema = dict(raw, **{"outcome.bias": raw["outcome.bias"] + 1})
+    for weights, prefer_ema, key in (
+      (saved, True, "model"),
+      (dict(saved, ema_model=ema), False, "model"),
+      (dict(saved, ema_model=ema), True, "ema_model"),
+    ):
+      restored, selected = load_move_weights(
+        weights, "cpu", ruleset=judge.two_dark.RULESET, use_ema=prefer_ema
+      )
+      self.assertEqual(selected, key)
+      torch.testing.assert_close(
+        restored.outcome.bias, weights[key]["outcome.bias"], rtol=0, atol=0
+      )
 
   def test_legacy_graph_weights_load_with_unchanged_outputs(self):
     torch.manual_seed(83)
@@ -105,6 +137,90 @@ assert not {'torch', 'junqi.networks', 'junqi.move_train', 'junqi.setup_train'} 
         atomic_write(path, fail)
       self.assertEqual(path.read_bytes(), original)
       self.assertEqual(list(Path(directory).iterdir()), [path])
+
+
+@pytest.mark.parametrize(
+  ("module", "four_option", "two_option"),
+  [
+    (move_train, "--greedy-fraction", "--train-every-per-player"),
+    (setup_train, "--pairs", "--layout-bank"),
+    (arena, "--candidate", "--reference-checkpoint"),
+  ],
+)
+@pytest.mark.parametrize("ruleset", [None, "four-dark-v1", "two-dark-v1"])
+def test_shared_cli_selects_the_ruleset(module, four_option, two_option, ruleset, capsys):
+  argv = ["--help"]
+  if ruleset:
+    argv.extend(["--ruleset", ruleset])
+  with pytest.raises(SystemExit) as result:
+    module.main(argv)
+  assert result.value.code == 0
+  help_text = capsys.readouterr().out
+  assert (four_option in help_text) == (ruleset != "two-dark-v1")
+  assert (two_option in help_text) == (ruleset == "two-dark-v1")
+
+
+@pytest.mark.parametrize(
+  ("ruleset", "expected"),
+  [
+    (
+      "two-dark-v1",
+      [
+        -0.042274341,
+        -0.066066921,
+        -0.125998899,
+        -0.075077668,
+        -0.204340458,
+        -0.127283782,
+        -0.072974093,
+        -0.206894338,
+      ],
+    ),
+    (
+      "four-dark-v1",
+      [
+        -0.037955027,
+        -0.069465369,
+        -0.161216825,
+        -0.041154124,
+        -0.231028885,
+        -0.149769694,
+        -0.051385455,
+        -0.223805055,
+      ],
+    ),
+  ],
+)
+def test_legacy_move_network_numerics(ruleset, expected):
+  # 固定参数、首末格历史及终局填充，基准值来自 b78d8bb6211a 的两份原始网络。
+  cells = judge.geometry(ruleset).cells
+  model = AtaraxosMoveNet(ruleset=ruleset, width=16, depth=1, heads=2, history_length=2).eval()
+  with torch.no_grad():
+    for index, param in enumerate(model.parameters()):
+      values = torch.arange(param.numel(), dtype=torch.float32).reshape_as(param)
+      param.copy_(0.15 * torch.sin(values * 0.17 + index))
+    observation = {
+      "cells": torch.zeros(2, cells, 8, dtype=torch.int16),
+      "global": torch.tensor(
+        [[0, 0, 53, 7, 0, -1, 1, 1, 0, 0, 2, 1], [0, -1, 201, 70, 1, -1, 0, 1, 0, 1, 1, 0]]
+      ),
+      "history": torch.tensor(
+        [
+          [[-1] * 10, [0, 0, cells - 1, 2, -1, -1, -1, -1, 0, -1]],
+          [[1, cells - 1, 0, 0, -1, -1, -1, -1, 0, -1], [-1] * 10],
+        ]
+      ),
+      "piece_support": torch.arange(cells).expand(2, -1),
+    }
+    observation["cells"][:, 0, 1:4] = -1
+    observation["cells"][:, -1, 1:4] = torch.tensor([1, -1, 8])
+    ids = torch.tensor([[cells - 1, cells * (cells - 1), -1], [-1, -1, -1]])
+    policy, outcome = model.forward_distribution(observation, ids)
+    assert torch.isneginf(policy[0, 2]) and torch.isneginf(policy[1, 1:]).all()
+    assert policy[1, 0] == 0
+    torch.testing.assert_close(
+      torch.cat([policy[0, :2], outcome.flatten()]), torch.tensor(expected), rtol=1e-5, atol=2e-6
+    )
 
 
 if __name__ == "__main__":

@@ -182,6 +182,25 @@ class JunqiTests(unittest.TestCase):
       absolute.step(absolute_action)
       compare_observations(self, game.observe(), absolute.observe())
 
+  def test_four_dark_public_enums_roundtrip(self):
+    import pickle
+    from enum import IntEnum
+
+    for enum, count in ((junqi.Kind, 12), (junqi.Terrain, 4), (junqi.Outcome, 4)):
+      self.assertTrue(issubclass(enum, IntEnum))
+      self.assertEqual(enum.__module__, "junqi")
+      self.assertEqual(list(enum), list(range(count)))
+      for member in enum:
+        self.assertIs(pickle.loads(pickle.dumps(member)), member)
+
+  def test_adjacency_matches_all_road_and_rail_edges(self):
+    topology = junqi.board()
+    expected = np.zeros((junqi.CELLS, junqi.CELLS), dtype=bool)
+    for key in ("road_edges", "rail_edges"):
+      first, second = topology[key].T
+      expected[first, second] = expected[second, first] = True
+    np.testing.assert_array_equal(junqi.board_adjacency(), expected)
+
   def test_board_and_deployment(self):
     board = junqi.board()
     self.assertEqual(board["deployment_cells"].shape, (4, 25))
