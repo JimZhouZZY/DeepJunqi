@@ -52,6 +52,11 @@ let hints = false;
 let moveOverlay = false;
 let moveCount = displayedCandidateCount;
 let timer = null;
+let formation = null;
+let formationSource = -1;
+let formationRequest = null;
+let startingGame = false;
+let reportedAction = null;
 const analyses = new Map();
 const pending = new Set();
 
@@ -487,13 +492,21 @@ function isLive() {
 }
 
 function canMove() {
-  return isLive() && current.mode === "human" && !current.done && current.turn === current.seat;
+  return (
+    isLive() &&
+    !current.done &&
+    (current.mode === "external" || (current.mode === "human" && current.turn === current.seat))
+  );
+}
+
+function canAskForHints() {
+  return canMove() && (current.mode !== "external" || current.turn === current.seat);
 }
 
 function overlayMoves() {
   if (!moveOverlay) return [];
   const frame = frames[viewedPly];
-  if (frame.done || (frame.mode === "human" && frame.turn !== frame.seat)) return [];
+  if (frame.done || (!frame.perspectives && frame.turn !== frame.seat)) return [];
   return analyses.get(viewedPly)?.moves?.slice(0, moveCount) ?? [];
 }
 
@@ -507,7 +520,7 @@ function visibleKind(frame, index) {
   const [, owner, own, publicKind] = frame.cells[index];
   const choice = el("perspective").value;
   let kind = own;
-  if (frame.mode === "watch" && choice !== "public") {
+  if (frame.perspectives && choice !== "public") {
     const viewer = choice === "actor" ? frame.turn : choice === "referee" ? owner : Number(choice);
     kind = frame.perspectives?.[viewer]?.kinds[index] ?? -1;
   }
@@ -515,11 +528,17 @@ function visibleKind(frame, index) {
 }
 
 function visibleSupport(frame, index) {
-  if (frame.mode === "human") return frame.support[index];
+  if (!frame.perspectives) return frame.support[index];
   const choice = el("perspective").value;
   if (choice === "public" || choice === "referee") return 0;
   const viewer = choice === "actor" ? frame.turn : Number(choice);
   return frame.perspectives?.[viewer]?.support[index] ?? 0;
+}
+
+function chooseMove(action) {
+  if (!canMove() || busy || !current.legal.includes(action)) return;
+  if (current.mode === "external") openMoveReport(action);
+  else apply("move", { action });
 }
 
 function selectCell(index) {
@@ -528,7 +547,7 @@ function selectCell(index) {
   if (canMove() && !busy) {
     const action = selected * points.length + index;
     if (selected >= 0 && current.legal.includes(action)) {
-      apply("move", { action });
+      chooseMove(action);
       return;
     }
     const isSource = current.legal.some((id) => unpack(id)[0] === index);
@@ -648,18 +667,20 @@ function renderControls() {
   const frame = frames[viewedPly];
   const live = isLive();
   const watching = current.mode === "watch";
+  const external = current.mode === "external";
+  const direction = current.direction === -1 ? "逆时针" : "顺时针";
   const playerTurn = canMove();
   const turn = frame.turn;
   const playingNow = playing && (Boolean(review) || live);
   document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
-  el("board-view").hidden = watching;
-  el("board-view").textContent = seats[current.seat] + "方视角";
-  el("perspective-label").hidden = !watching;
+  el("board-view").hidden = Boolean(frame.perspectives);
+  el("board-view").textContent = (external ? "本席 · " : "") + seats[current.seat] + "方视角";
+  el("perspective-label").hidden = !frame.perspectives;
   el("turn").textContent = frame.done
     ? frame.winner >= 0
       ? teams[frame.winner] + "队胜"
       : "和棋"
-    : seats[turn] + "方行棋" + (playerTurn ? " · 轮到你" : "");
+    : seats[turn] + "方行棋" + (external ? " · " + direction : playerTurn ? " · 轮到你" : "");
   const partner = el("partner-dot");
   const turnDot = el("turn-dot");
   turnDot.hidden = frame.done && frame.winner < 0;
@@ -676,6 +697,8 @@ function renderControls() {
   el("next").disabled = review
     ? live || playingNow
     : live && (!watching || busy || frame.done || playingNow);
+  el("undo").hidden = !external;
+  el("undo").disabled = !external || !live || current.ply === 0 || busy;
   el("play").hidden = !watching;
   el("play").disabled = review ? current.ply === 0 : !live || frame.done || (busy && !playingNow);
   el("play").setAttribute("aria-pressed", String(playingNow));
@@ -691,14 +714,15 @@ function renderControls() {
       ? "对局结束"
       : playerTurn
         ? selected < 0
-          ? "选择己方棋子"
+          ? external
+            ? "选择行棋方的棋子"
+            : "选择己方棋子"
           : "选择高亮落点"
         : "模型正在行棋…";
   el("quiet").textContent =
     "实际无交战 " +
     frame.quiet +
-    " / " +
-    quietLimit +
+    (external ? "" : " / " + quietLimit) +
     " 步 · 模型观测 " +
     frame.quiet_observed.toFixed(1) +
     " 步";
@@ -751,6 +775,11 @@ function renderMatchup() {
   el("scenario-mode").setAttribute("aria-pressed", String(Boolean(review)));
   el("watch-mode").setAttribute("aria-pressed", String(!review && current.mode === "watch"));
   el("human-mode").setAttribute("aria-pressed", String(current.mode === "human"));
+  el("manual-mode").setAttribute("aria-pressed", String(current.mode === "external"));
+  const external = current.mode === "external";
+  el("match-title").textContent = external ? "本席分析模型" : "对阵";
+  el("team-a-display").hidden = external && current.seat % 2 !== 0;
+  el("team-b-display").hidden = external && current.seat % 2 !== 1;
   if (review) return;
   for (const [id, team, seatsOnTeam] of [
     ["team-a", current.north_south, [0, 2]],
@@ -909,7 +938,7 @@ function policyButton(move, frame) {
   button.className = "policy-move";
   button.dataset.action = move.action;
   button.style.setProperty("--mass", percent(move.probability));
-  if (adoptable) button.title = "采纳此走法";
+  if (adoptable) button.title = current.mode === "external" ? "填写线上战果" : "采纳此走法";
   else button.setAttribute("aria-pressed", String(pinned === move.action));
   button.append(
     span(coordinates(src) + " → " + coordinates(dst)),
@@ -927,7 +956,7 @@ function policyButton(move, frame) {
   button.addEventListener("click", () => {
     if (frames[viewedPly] !== frame) return;
     if (adoptable) {
-      if (canMove() && current.legal.includes(move.action)) apply("move", { action: move.action });
+      chooseMove(move.action);
       return;
     }
     pinned = pinned === move.action ? null : move.action;
@@ -943,12 +972,12 @@ function renderAnalysis() {
   const frame = frames[viewedPly];
   const result = analyses.get(viewedPly);
   const live = isLive();
-  const canAsk = canMove();
+  const canAsk = canAskForHints();
   const want = !frame.done && (frame.mode === "watch" || (canAsk && hints));
   el("request-analysis").hidden = !canAsk;
   el("request-analysis").textContent = hints ? "隐藏候选列表" : "显示候选列表";
   const status = el("analysis-status");
-  const data = frame.mode === "human" && !hints ? undefined : result;
+  const data = frame.mode !== "watch" && !hints ? undefined : result;
   const available = data && !data.error;
   status.hidden = Boolean(available);
   el("analysis-seat").textContent = available
@@ -1005,7 +1034,11 @@ function renderAnalysis() {
       bar.style.width = percent(values[i]);
     });
   }
-  el("policy-instruction").textContent = canAsk ? "点击采纳" : "策略概率";
+  el("policy-instruction").textContent = canAsk
+    ? current.mode === "external"
+      ? "点击填写战果"
+      : "点击采纳"
+    : "策略概率";
   const moves = data.moves.map((move) => policyButton(move, frame));
   el("policy-moves").replaceChildren(...moves.slice(0, displayedCandidateCount));
   el("extra-moves").replaceChildren(...moves.slice(displayedCandidateCount));
@@ -1038,7 +1071,7 @@ async function analyze() {
     !frame ||
     frame.done ||
     (!review && !isLive()) ||
-    (frame.mode === "human" && (!canMove() || (!hints && !moveOverlay)))
+    (frame.mode !== "watch" && (!canAskForHints() || (!hints && !moveOverlay)))
   )
     return;
   const { id, ply } = frame;
@@ -1098,11 +1131,110 @@ function seek(ply, pause = true) {
   analyze();
 }
 
+function reportError(message = "") {
+  el("report-error").hidden = !message;
+  el("report-error").textContent = message;
+}
+
+function canBeFlag(cell) {
+  const flag = names.length - 1;
+  const kind = visibleKind(current, cell);
+  return (
+    config.board.terrain[cell] === 2 &&
+    (kind === flag || (kind < 0 && (visibleSupport(current, cell) & (1 << flag)) !== 0))
+  );
+}
+
+function renderReportBattle() {
+  const [src, dst] = unpack(reportedAction);
+  const attacker = current.cells[src][1];
+  const defender = current.cells[dst][1];
+  const outcome = Number(el("report-outcome").value);
+  const attackerLost = outcome === 2 || outcome === 3;
+  const defenderLost = outcome === 1 || outcome === 3;
+  const capture = el("report-capture");
+  const canCapture = defenderLost && canBeFlag(dst);
+  const knownFlag = canCapture && visibleKind(current, dst) === names.length - 1;
+  el("report-collision").hidden = defender < 0 || outcome === 0;
+  el("report-capture-label").hidden = !canCapture;
+  capture.disabled = !canCapture || knownFlag;
+  capture.checked = canCapture && (knownFlag || capture.checked);
+
+  const flags = el("report-flags");
+  const selectedFlags = new Map(
+    [...flags.querySelectorAll("select")].map((select) => [Number(select.dataset.seat), select.value]),
+  );
+  flags.replaceChildren();
+  for (const [seat, lost, removedCell] of [
+    [attacker, attackerLost, src],
+    [defender, defenderLost && !capture.checked, dst],
+  ]) {
+    if (!lost || seat < 0) continue;
+    const candidates = [];
+    let alreadyRevealed = false;
+    current.cells.forEach(([, owner, , publicKind], cell) => {
+      if (owner !== seat || cell === removedCell || !canBeFlag(cell)) return;
+      if (publicKind === names.length - 1) alreadyRevealed = true;
+      candidates.push(cell);
+    });
+    if (!candidates.length || alreadyRevealed) continue;
+    const label = document.createElement("label");
+    const select = document.createElement("select");
+    select.dataset.seat = seat;
+    select.add(new Option("未亮旗", "-1"));
+    for (const cell of candidates) select.add(new Option(coordinates(cell), String(cell)));
+    select.value = selectedFlags.get(seat) ?? "-1";
+    label.append(seats[seat] + "方亮旗", select);
+    flags.append(label);
+  }
+  for (const input of el("report-eliminations").querySelectorAll("input")) {
+    input.disabled = capture.checked && Number(input.value) === defender;
+    if (input.disabled) input.checked = false;
+  }
+}
+
+function openMoveReport(action) {
+  reportedAction = action;
+  const [src, dst] = unpack(action);
+  const collision = current.cells[dst][1] >= 0;
+  el("move-report-form").reset();
+  el("report-flags").replaceChildren();
+  el("report-route").textContent = coordinates(src) + " → " + coordinates(dst);
+  el("report-quiet").hidden = collision;
+  el("report-outcome-label").hidden = !collision;
+  el("report-outcome").disabled = !collision;
+  el("report-extra").open = false;
+  const fieldset = el("report-eliminations");
+  const legend = fieldset.querySelector("legend");
+  fieldset.replaceChildren(legend);
+  current.alive.forEach((alive, seat) => {
+    if (!alive) return;
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = seat;
+    label.append(checkbox, seats[seat] + "方");
+    fieldset.append(label);
+  });
+  reportError();
+  renderReportBattle();
+  el("move-report").showModal();
+}
+
 async function apply(path, data = {}) {
-  if (review || !isLive() || busy || current.done || el("setup").open || el("scenario-picker").open)
+  const undo = path === "undo";
+  if (
+    review ||
+    !isLive() ||
+    busy ||
+    (current.done && !undo) ||
+    el("setup").open ||
+    el("scenario-picker").open
+  )
     return;
   const { id, ply } = current;
   error();
+  reportError();
   busy = true;
   clearTimeout(timer);
   renderControls();
@@ -1111,6 +1243,13 @@ async function apply(path, data = {}) {
     if (current.id !== id) return;
     const followed = viewedPly === ply;
     current = state;
+    if (undo) {
+      // 悔棋后的同一步可能走出不同分支，丢弃原分支的局面和分析。
+      frames.length = state.ply + 1;
+      for (const step of analyses.keys()) {
+        if (step >= state.ply) analyses.delete(step);
+      }
+    }
     frames[state.ply] = state;
     if (followed) {
       viewedPly = state.ply;
@@ -1118,7 +1257,8 @@ async function apply(path, data = {}) {
     }
     if (state.done) playing = false;
   } catch (exception) {
-    error("走子失败。 " + exception.message);
+    const displayError = el("move-report").open ? reportError : error;
+    displayError((undo ? "悔棋失败。 " : "走子失败。 ") + exception.message);
     playing = false;
     return;
   } finally {
@@ -1127,6 +1267,138 @@ async function apply(path, data = {}) {
   }
   analyze();
   schedule();
+  return true;
+}
+
+function setupError(message = "") {
+  el("setup-error").hidden = !message;
+  el("setup-error").textContent = message;
+}
+
+function renderStartButton() {
+  const waitingForFormation =
+    el("setup-mode").value === "external" &&
+    (formationRequest !== null || formation === null);
+  el("start").disabled = startingGame || waitingForFormation;
+}
+
+function renderFormation() {
+  const grid = el("formation-grid");
+  grid.hidden = formation === null;
+  el("sample-formation").disabled = formationRequest !== null;
+  el("paste-formation").disabled = formationRequest !== null;
+  renderStartButton();
+  if (!formation) return;
+
+  const seat = Number(el("seat").value);
+  grid.style.setProperty("--formation-color", seatColors[seat]);
+  grid.setAttribute("aria-label", seats[seat] + "方阵型，从前排到后排");
+  const deployment = config.deployment_cells[seat];
+  [...grid.children].forEach((button, localCell) => {
+    const cell = 30 * seat + localCell;
+    const type = config.board.terrain[cell];
+    const index = deployment.indexOf(cell);
+    const kind = formation[index];
+    const label = index < 0 ? terrain[type] : names[kind];
+    button.disabled = index < 0 || formationRequest !== null;
+    button.dataset.hq = type === 2;
+    button.textContent = label;
+    button.title = coordinates(cell) + " · " + terrain[type];
+    button.setAttribute("aria-label", button.title + " · " + label);
+    button.setAttribute("aria-pressed", String(index >= 0 && index === formationSource));
+  });
+}
+
+function buildFormation() {
+  for (let local = 0; local < 30; local++) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      const seat = Number(el("seat").value);
+      const index = config.deployment_cells[seat].indexOf(30 * seat + local);
+      if (formationSource < 0) {
+        formationSource = index;
+      } else {
+        [formation[formationSource], formation[index]] = [formation[index], formation[formationSource]];
+        formationSource = -1;
+        setupError();
+      }
+      renderFormation();
+    });
+    el("formation-grid").append(button);
+  }
+}
+
+async function sampleFormation() {
+  if (formationRequest) return;
+  const token = Symbol();
+  formationRequest = token;
+  formationSource = -1;
+  setupError();
+  el("formation-status").textContent = "正在抽取阵型…";
+  renderFormation();
+  try {
+    const result = await request("/api/layouts", { seat: Number(el("seat").value) });
+    if (formationRequest !== token) return;
+    formation = result.layout;
+    el("formation-status").textContent = "已抽取本席阵型。上方为前排。";
+  } catch (exception) {
+    if (formationRequest !== token) return;
+    el("formation-status").textContent =
+      "抽取阵型失败。 " +
+      exception.message +
+      (formation ? " 可以重抽，或使用已显示的阵型。" : " 可以重抽，或粘贴本席阵型。");
+  } finally {
+    if (formationRequest === token) {
+      formationRequest = null;
+      renderFormation();
+    }
+  }
+}
+
+function pasteFormation() {
+  try {
+    const value = JSON.parse(el("formation-json").value);
+    const seat = Number(el("seat").value);
+    const counts = Array(config.kind_counts.length).fill(0);
+    if (!Array.isArray(value) || value.length !== config.deployment_cells[seat].length) {
+      throw new Error("请填入本席的 25 个棋种编号。");
+    }
+    for (const kind of value) {
+      if (!Number.isInteger(kind) || kind < 0 || kind >= counts.length) {
+        throw new Error("棋种编号必须是 0 至 " + (counts.length - 1) + " 的整数。");
+      }
+      counts[kind]++;
+    }
+    if (!counts.every((count, kind) => count === config.kind_counts[kind])) {
+      throw new Error("棋种数量与本席库存不符。");
+    }
+    formation = value;
+    formationSource = -1;
+    setupError();
+    el("formation-status").textContent = "已应用阵型。上方为前排。";
+    renderFormation();
+  } catch (exception) {
+    setupError("无法应用阵型。 " + exception.message);
+  }
+}
+
+function renderSetupMode() {
+  const mode = el("setup-mode").value;
+  const external = mode === "external";
+  el("seat-label").hidden = mode !== "human" && !external;
+  el("manual-setup").hidden = !external;
+  el("temperature-label").hidden = external;
+  const seatTeam = Number(el("seat").value) % 2;
+  el("north-south-label").hidden = external && seatTeam !== 0;
+  el("east-west-label").hidden = external && seatTeam !== 1;
+  el("north-south-caption").textContent = external ? "本席模型" : "北南队模型";
+  el("east-west-caption").textContent = external ? "本席模型" : "东西队模型";
+  el("quiet-urgency-help").textContent =
+    "1.0 使用实际步数。数值越大，模型感到和棋越近。" +
+    (external ? "线上终局按实际结果录入。" : "裁判仍按连续 70 步无交战判和。");
+  if (external && el("formation-editor").open && formation === null) sampleFormation();
+  renderStartButton();
 }
 
 function openSetup(mode) {
@@ -1134,8 +1406,21 @@ function openSetup(mode) {
   playing = false;
   clearTimeout(timer);
   el("setup-mode").value = mode;
-  el("seat-label").hidden = mode !== "human";
   el("setup-quiet-alpha").value = current?.quiet_urgency_alpha ?? 1;
+  if (current?.mode === "external") {
+    el("seat").value = current.seat;
+    el("first-seat").value = current.first;
+    el("direction").value = current.direction;
+  }
+  formation = formationRequest = null;
+  formationSource = -1;
+  el("formation-editor").open = mode === "external";
+  el("formation-paste").open = false;
+  el("formation-json").value = "";
+  el("formation-status").textContent = "";
+  setupError();
+  renderFormation();
+  renderSetupMode();
   el("setup").showModal();
   renderSetupQuiet();
   renderControlsIfReady();
@@ -1153,7 +1438,7 @@ async function createGame(options) {
   viewedPly = state.ply;
   resetSelection();
   analyses.clear();
-  hints = state.mode === "human" && moveOverlay;
+  hints = state.mode === "external" || (state.mode === "human" && moveOverlay);
   playing = false;
   el("more-moves").open = false;
   render();
@@ -1187,13 +1472,42 @@ async function loadScenario(id, model) {
 
 el("watch-mode").addEventListener("click", () => openSetup("watch"));
 el("human-mode").addEventListener("click", () => openSetup("human"));
+el("manual-mode").addEventListener("click", () => openSetup("external"));
 el("scenario-mode").addEventListener("click", openScenarioPicker);
 el("new-game").addEventListener("click", () => openSetup(current?.mode || "watch"));
 el("setup-mode").addEventListener("change", () => {
-  el("seat-label").hidden = el("setup-mode").value !== "human";
+  if (el("setup-mode").value === "external") el("formation-editor").open = true;
+  renderSetupMode();
+});
+el("seat").addEventListener("change", () => {
+  formation = formationRequest = null;
+  formationSource = -1;
+  el("formation-json").value = "";
+  el("formation-status").textContent = "";
+  renderFormation();
+  if (el("setup-mode").value !== "external") return;
+  setupError();
+  el("formation-editor").open = true;
+  renderSetupMode();
 });
 el("close-setup").addEventListener("click", () => el("setup").close());
-el("setup").addEventListener("close", schedule);
+el("setup").addEventListener("close", () => {
+  formationRequest = null;
+  schedule();
+});
+el("formation-editor").addEventListener("toggle", () => {
+  if (
+    el("setup").open &&
+    el("setup-mode").value === "external" &&
+    el("formation-editor").open &&
+    formation === null
+  ) {
+    sampleFormation();
+  }
+  renderStartButton();
+});
+el("sample-formation").addEventListener("click", sampleFormation);
+el("paste-formation").addEventListener("click", pasteFormation);
 el("close-scenario-picker").addEventListener("click", () => el("scenario-picker").close());
 el("scenario-picker").addEventListener("close", schedule);
 el("scenario-target").addEventListener("click", () => {
@@ -1223,25 +1537,69 @@ el("scenario-form").addEventListener("submit", async (event) => {
 el("setup-quiet-alpha").addEventListener("input", renderSetupQuiet);
 el("setup-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  renderStartButton();
   const start = el("start");
   if (start.disabled) return;
-  start.disabled = true;
+  startingGame = true;
+  renderStartButton();
   error();
+  setupError();
   try {
-    await createGame({
-      mode: el("setup-mode").value,
+    const mode = el("setup-mode").value;
+    const options = {
+      mode,
       seat: Number(el("seat").value),
       north_south: el("north-south").value,
       east_west: el("east-west").value,
-      temperature: Number(el("temperature").value),
+      temperature: mode === "external" ? 1 : Number(el("temperature").value),
       quiet_urgency_alpha: el("setup-quiet-alpha").valueAsNumber,
-    });
+    };
+    if (mode === "external") {
+      options.first = Number(el("first-seat").value);
+      options.direction = Number(el("direction").value);
+      if (formation) options.layout = formation;
+    }
+    await createGame(options);
     el("setup").close();
   } catch (exception) {
-    el("setup").close();
-    error("无法开始对局。 " + exception.message);
+    setupError("无法开始对局。 " + exception.message);
   } finally {
-    start.disabled = false;
+    startingGame = false;
+    renderStartButton();
+  }
+});
+el("cancel-move-report").addEventListener("click", () => el("move-report").close());
+el("move-report").addEventListener("cancel", (event) => {
+  if (busy) event.preventDefault();
+});
+el("report-outcome").addEventListener("change", renderReportBattle);
+el("report-capture").addEventListener("change", renderReportBattle);
+el("move-report-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (busy || !canMove() || current.mode !== "external") return;
+  const submit = el("submit-move-report");
+  const cancel = el("cancel-move-report");
+  submit.disabled = cancel.disabled = true;
+  const flagCells = [-1, -1, -1, -1];
+  for (const select of el("report-flags").querySelectorAll("select")) {
+    flagCells[Number(select.dataset.seat)] = Number(select.value);
+  }
+  let noMoveEliminated = 0;
+  for (const input of el("report-eliminations").querySelectorAll("input:checked")) {
+    noMoveEliminated |= 1 << Number(input.value);
+  }
+  const payload = {
+    action: reportedAction,
+    outcome: el("report-outcome").disabled ? 0 : Number(el("report-outcome").value),
+    flag_cells: flagCells,
+    flag_captured: el("report-capture").checked,
+    no_move_eliminated: noMoveEliminated,
+  };
+  if (el("report-winner").value !== "") payload.winner = Number(el("report-winner").value);
+  try {
+    if (await apply("move", payload)) el("move-report").close();
+  } finally {
+    submit.disabled = cancel.disabled = false;
   }
 });
 window.addEventListener("resize", () => {
@@ -1250,7 +1608,7 @@ window.addEventListener("resize", () => {
 el("move-overlay").addEventListener("change", (event) => {
   moveOverlay = event.target.checked;
   if (!moveOverlay) preview = pinned = null;
-  if (moveOverlay && current.mode === "human") hints = true;
+  if (moveOverlay && current.mode !== "watch") hints = true;
   if (moveOverlay && analyses.get(viewedPly)?.error) analyses.delete(viewedPly);
   renderControls();
   renderAnalysis();
@@ -1288,9 +1646,10 @@ el("play").addEventListener("click", () => {
 });
 el("previous").addEventListener("click", () => seek(viewedPly - 1));
 el("next").addEventListener("click", () => {
-  if (!review && isLive()) apply("advance");
+  if (!review && current?.mode === "watch" && isLive()) apply("advance");
   else seek(viewedPly + 1);
 });
+el("undo").addEventListener("click", () => apply("undo"));
 el("return-live").addEventListener("click", () => seek(current.ply));
 el("timeline").addEventListener("input", (event) => seek(Number(event.target.value)));
 el("speed").addEventListener("change", schedule);
@@ -1299,6 +1658,16 @@ async function init() {
   try {
     config = await request("/api/config");
     buildBoard(config.board);
+    if (
+      config.external_play === true &&
+      Array.isArray(config.deployment_cells) &&
+      Array.isArray(config.kind_counts)
+    ) {
+      const manualOption = el("setup-mode").querySelector('[value="external"]');
+      manualOption.hidden = manualOption.disabled = false;
+      el("manual-mode").hidden = false;
+      buildFormation();
+    }
     el("layout-label").textContent = config.layouts;
     for (const side of ["north-south", "east-west", "scenario-model"]) {
       for (const model of config.models) {

@@ -8,6 +8,8 @@ from torch.nn import functional as F
 
 from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, SEATS, board
 
+DEFAULT_ATARAXOS_HISTORY = 64
+
 
 # 轻量图网络：格点消息传递、公开历史与队伍价值。
 def _adjacency():
@@ -161,16 +163,27 @@ class AtaraxosMoveNet(nn.Module):
   Optional per-cell kind support is derived by the engine for this seat only.
   """
 
-  def __init__(self, *, width=384, history_length=32, depth=8, heads=8):
+  def __init__(
+    self,
+    *,
+    width=384,
+    history_length=DEFAULT_ATARAXOS_HISTORY,
+    depth=8,
+    heads=8,
+    use_capture_counts=False,
+  ):
     super().__init__()
     if width < 8 or heads < 1 or width % heads or depth < 1:
       raise ValueError("require depth and heads >= 1 and width >= 8 divisible by heads")
     if not 0 <= history_length <= MAX_HISTORY:
       raise ValueError("invalid history length")
+    if type(use_capture_counts) is not bool:
+      raise ValueError("use_capture_counts must be a boolean")
     self.width = width
     self.history_length = history_length
     self.depth = depth
     self.heads = heads
+    self.use_capture_counts = use_capture_counts
     self.register_buffer("cell_ids", torch.arange(CELLS), persistent=False)
     self.register_buffer("kind_bits", 1 << torch.arange(KINDS), persistent=False)
     self.register_buffer(
@@ -200,6 +213,10 @@ class AtaraxosMoveNet(nn.Module):
     self.query = nn.Linear(width, width)
     self.key = nn.Linear(width, width)
     self.outcome = nn.Linear(width, 3)
+    if use_capture_counts:
+      self.capture_count_projection = nn.Linear(1, width, bias=False)
+      # 热启动时保留原模型的初始输出，同时允许新权重学习吃子计数的作用。
+      nn.init.zeros_(self.capture_count_projection.weight)
 
   # 身份候选集是本席可推断的约束；队友私有等级不进入输入。
   def _board_features(self, cells, events, piece_support):
@@ -243,15 +260,21 @@ class AtaraxosMoveNet(nn.Module):
     first = F.one_hot(state[:, 11].long(), SEATS)
     dtype = self.cell_projection.weight.dtype
     value = self.value_token_projection(torch.cat((phase, alive, first), dim=-1).to(dtype))
-    tokens = torch.cat((value[:, None], self.cell_projection(board.to(dtype))), dim=1)
+    board_tokens = self.cell_projection(board.to(dtype))
+    if self.use_capture_counts:
+      counts = observation.get("capture_counts")
+      if counts is None:
+        raise RuntimeError("Ataraxos model requires a Junqi observation with capture_counts")
+      if counts.shape != cells.shape[:2] or counts.dtype != torch.uint8:
+        raise ValueError("capture_counts must be uint8 with one value per board cell")
+      board_tokens = board_tokens + self.capture_count_projection(counts.unsqueeze(-1).to(dtype))
+    tokens = torch.cat((value[:, None], board_tokens), dim=1)
     tokens = tokens + self.position
     for layer in self.layers:
       tokens = layer(tokens)
     return self.norm(tokens)
 
-  # 三分类价值头的顺序固定为负、和、胜。
-  def forward_distribution(self, observation, legal_ids):
-    """Return legal action logits and raw outcome logits in loss/draw/win order."""
+  def _forward_with_value_features(self, observation, legal_ids):
     tokens = self._encode(observation)
     cells = tokens[:, 1:]
     products = self.query(cells) @ self.key(cells).transpose(-2, -1)
@@ -262,7 +285,14 @@ class AtaraxosMoveNet(nn.Module):
     # A finished environment contributes the same finite dummy as PolicyValueNet.
     first_column = torch.arange(legal_ids.shape[1], device=legal_ids.device) == 0
     logits = logits.masked_fill(~valid.any(dim=1, keepdim=True) & first_column, 0.0)
-    return logits, self.outcome(tokens[:, 0])
+    features = tokens[:, 0]
+    return logits, self.outcome(features), features
+
+  # 三分类价值头的顺序固定为负、和、胜。
+  def forward_distribution(self, observation, legal_ids):
+    """Return legal action logits and raw outcome logits in loss/draw/win order."""
+    logits, outcome, _ = self._forward_with_value_features(observation, legal_ids)
+    return logits, outcome
 
   def forward(self, observation, legal_ids, *, return_outcome_logits=False):
     logits, outcome = self.forward_distribution(observation, legal_ids)
@@ -270,6 +300,21 @@ class AtaraxosMoveNet(nn.Module):
       return logits, outcome
     probabilities = outcome.softmax(dim=-1)
     return logits, probabilities[:, 2] - probabilities[:, 0]
+
+
+class _AtaraxosQuietDrawNet(AtaraxosMoveNet):
+  """Expose the training-only auxiliary head through the DDP forward pass."""
+
+  def forward(
+    self, observation, legal_ids, *, return_outcome_logits=False, return_quiet_draw_value=False
+  ):
+    if not return_quiet_draw_value:
+      return super().forward(observation, legal_ids, return_outcome_logits=return_outcome_logits)
+    logits, outcome, features = self._forward_with_value_features(observation, legal_ids)
+    cap = observation["quiet_draw_cap"].to(features.dtype)
+    # 辅助头学习预估扣分，保持胜和负头及共享编码器的梯度契约。
+    quiet = self.quiet_draw_value(torch.cat((features.detach(), cap[:, None]), dim=1))
+    return logits, outcome, quiet.squeeze(-1)
 
 
 # 因果布阵：同一组层用于整段训练和 K/V 缓存增量解码。

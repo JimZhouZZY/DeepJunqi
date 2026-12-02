@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -17,6 +18,13 @@ namespace junqi {
 namespace {
 
 constexpr char kRuleset[] = "four-dark-v1";
+
+bool exact_boolean(py::handle value, std::string_view field) {
+  if (!PyBool_Check(value.ptr())) {
+    throw py::type_error(std::string(field) + " must be a boolean");
+  }
+  return value.ptr() == Py_True;
+}
 
 template <typename T> T exact_integer(py::handle value) {
   if (PyBool_Check(value.ptr()) || !PyIndex_Check(value.ptr())) {
@@ -116,6 +124,15 @@ void check_history_limit(std::size_t limit) {
   }
 }
 
+void copy_remaining_inventory(const Game &game, Seat viewer, bool canonical,
+                              std::uint8_t *output) {
+  const auto &inventory = game.remaining_inventory(viewer);
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    const auto owner = canonical ? (seat + viewer) % kSeats : seat;
+    output = std::copy(inventory[owner].begin(), inventory[owner].end(), output);
+  }
+}
+
 py::dict encode_observation(const Game &game, Seat viewer, std::size_t limit, bool canonical) {
   const auto value = observe(game, viewer, limit, canonical);
   py::array_t<std::int16_t> cells(
@@ -126,11 +143,15 @@ py::dict encode_observation(const Game &game, Seat viewer, std::size_t limit, bo
   if (limit > 0) {
     std::copy(value.history.begin(), value.history.end(), history.mutable_data());
   }
+  py::array_t<std::uint8_t> inventory({py::ssize_t(kSeats), py::ssize_t(kKindCount)});
+  copy_remaining_inventory(game, viewer, canonical, inventory.mutable_data());
   py::dict result;
   result["cells"] = std::move(cells);
   result["history"] = std::move(history);
   result["global"] = copy_vector<std::int32_t>(value.global);
   result["piece_support"] = copy_vector<std::uint16_t>(value.piece_support);
+  result["capture_counts"] = copy_vector<std::uint8_t>(value.capture_counts);
+  result["remaining_inventory"] = std::move(inventory);
   return result;
 }
 
@@ -144,21 +165,29 @@ py::dict observe_batch(const Batch &batch, std::size_t limit, bool canonical) {
     {size, static_cast<py::ssize_t>(limit), static_cast<py::ssize_t>(kEventFeatures)});
   py::array_t<std::int32_t> global({size, static_cast<py::ssize_t>(kGlobalFeatures)});
   py::array_t<std::uint16_t> support({size, static_cast<py::ssize_t>(kCells)});
+  py::array_t<std::uint8_t> capture_counts({size, static_cast<py::ssize_t>(kCells)});
+  py::array_t<std::uint8_t> inventory({size, py::ssize_t(kSeats), py::ssize_t(kKindCount)});
   for (py::ssize_t index = 0; index < size; ++index) {
     const auto &game = batch.games()[index];
-    const auto value = observe(game, observer(game), limit, canonical);
+    const auto viewer = observer(game);
+    const auto value = observe(game, viewer, limit, canonical);
     std::copy(value.cells.begin(), value.cells.end(), cells.mutable_data(index));
     if (limit > 0) {
       std::copy(value.history.begin(), value.history.end(), history.mutable_data(index));
     }
     std::copy(value.global.begin(), value.global.end(), global.mutable_data(index));
     std::copy(value.piece_support.begin(), value.piece_support.end(), support.mutable_data(index));
+    std::copy(value.capture_counts.begin(), value.capture_counts.end(),
+              capture_counts.mutable_data(index));
+    copy_remaining_inventory(game, viewer, canonical, inventory.mutable_data(index));
   }
   py::dict result;
   result["cells"] = std::move(cells);
   result["history"] = std::move(history);
   result["global"] = std::move(global);
   result["piece_support"] = std::move(support);
+  result["capture_counts"] = std::move(capture_counts);
+  result["remaining_inventory"] = std::move(inventory);
   return result;
 }
 
@@ -240,21 +269,41 @@ Kind check_kind(int kind) {
   return static_cast<Kind>(kind);
 }
 
+Layout parse_layout(py::sequence row) {
+  if (row.size() != kLayoutSize) {
+    throw std::invalid_argument("expected 25 pieces per layout");
+  }
+  Layout layout;
+  for (std::size_t index = 0; index < layout.size(); ++index) {
+    layout[index] = check_kind(exact_integer<int>(row[index]));
+  }
+  return layout;
+}
+
 Layouts parse_layouts(py::sequence values) {
   if (values.size() != kSeats) {
     throw std::invalid_argument("expected four layouts");
   }
   Layouts layouts;
   for (std::size_t seat = 0; seat < layouts.size(); ++seat) {
-    const auto row = values[seat].cast<py::sequence>();
-    if (row.size() != kLayoutSize) {
-      throw std::invalid_argument("expected 25 pieces per layout");
-    }
-    for (std::size_t index = 0; index < layouts[seat].size(); ++index) {
-      layouts[seat][index] = check_kind(exact_integer<int>(row[index]));
-    }
+    layouts[seat] = parse_layout(values[seat].cast<py::sequence>());
   }
   return layouts;
+}
+
+std::array<Cell, kSeats> parse_flag_cells(py::sequence values) {
+  if (values.size() != kSeats) {
+    throw std::invalid_argument("expected one reported flag location per seat");
+  }
+  std::array<Cell, kSeats> flags;
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    const int cell = exact_integer<int>(values[seat]);
+    if (cell < -1 || cell >= kCells) {
+      throw std::invalid_argument("invalid reported flag location");
+    }
+    flags[seat] = cell == -1 ? kNoCell : static_cast<Cell>(cell);
+  }
+  return flags;
 }
 
 py::array_t<std::uint8_t> encode_layouts(const Layouts &layouts) {
@@ -332,6 +381,7 @@ py::dict snapshot(const Game &game) {
   }
   auto result = game_status(game);
   result["board"] = std::move(board);
+  result["capture_counts"] = copy_vector<std::uint8_t>(state.capture_counts);
   result["alive"] = state.alive;
   std::array<int, kSeats> flags;
   std::transform(state.revealed_flags.begin(), state.revealed_flags.end(), flags.begin(),
@@ -347,6 +397,9 @@ py::dict snapshot(const Game &game) {
 }
 
 py::dict record(const Game &game) {
+  if (game.is_reported()) {
+    throw std::invalid_argument("external games require their public report log to replay");
+  }
   std::vector<ActionId> actions;
   actions.reserve(game.history().size());
   for (const auto &event : game.history()) {
@@ -354,9 +407,14 @@ py::dict record(const Game &game) {
   }
   py::dict result;
   result["ruleset"] = kRuleset;
+  result["immediate_no_move_elimination"] = game.immediate_no_move_elimination();
+  result["last_flag_draw"] = game.last_flag_draw();
   result["layouts"] = encode_layouts(game.layouts());
   result["first"] = game.first();
   result["actions"] = copy_vector<ActionId>(actions);
+  if (game.direction() != 1) {
+    result["direction"] = game.direction();
+  }
   return result;
 }
 
@@ -396,7 +454,7 @@ PYBIND11_MODULE(_junqi, module) {
   module.def(
     "position_info",
     [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> cells,
-       py::object support, py::object events) {
+       py::object support, py::object events, py::object remaining_inventory) {
       if (cells.ndim() != 2 || cells.shape(0) != kCells || cells.shape(1) != kCellFeatures) {
         throw py::value_error("cells must have shape (CELLS, 8)");
       }
@@ -418,12 +476,31 @@ PYBIND11_MODULE(_junqi, module) {
         }
         previous = {history.data(), static_cast<std::size_t>(history.size())};
       }
+      auto remaining = kFullInventory;
+      if (!remaining_inventory.is_none()) {
+        using InventoryArray = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+        const auto inventory = InventoryArray::ensure(remaining_inventory);
+        if (!inventory || inventory.ndim() != 2 || inventory.shape(0) != kSeats ||
+            inventory.shape(1) != kKindCount) {
+          throw py::value_error("remaining inventory must have shape (SEATS, KINDS)");
+        }
+        for (Seat seat = 0; seat < kSeats; ++seat) {
+          for (std::size_t kind = 0; kind < kKindCount; ++kind) {
+            const auto count = inventory.at(seat, kind);
+            if (count < 0 || count > kInventory[kind]) {
+              throw py::value_error("remaining inventory exceeds the initial counts");
+            }
+            remaining[seat][kind] = static_cast<std::uint8_t>(count);
+          }
+        }
+      }
       PublicPosition position;
       {
         py::gil_scoped_release release;
         const std::span<const std::int16_t, kCells * kCellFeatures> view(cells.data(),
                                                                          kCells * kCellFeatures);
-        position = public_position(view, position_probabilities(view, candidates), previous);
+        position = public_position(view, position_probabilities(view, candidates, remaining),
+                                   previous);
       }
       py::array_t<double> probabilities({kCells, int(kKindCount)});
       py::array_t<std::int16_t> owners(kCells), kinds(kCells);
@@ -448,7 +525,8 @@ PYBIND11_MODULE(_junqi, module) {
       result["own_positions"] = std::move(repeats);
       return result;
     },
-    py::arg("cells"), py::arg("piece_support") = py::none(), py::arg("history") = py::none());
+    py::arg("cells"), py::arg("piece_support") = py::none(), py::arg("history") = py::none(),
+    py::arg("remaining_inventory") = py::none());
   module.def(
     "position_moves",
     [](py::array_t<std::int16_t, py::array::c_style | py::array::forcecast> owners, Seat seat) {
@@ -525,9 +603,16 @@ PYBIND11_MODULE(_junqi, module) {
     .def(py::init([](std::uint64_t seed, Seat first) { return Game::random(seed, first); }),
          py::arg("seed") = 0, py::arg("first") = 0)
     .def(
-      "reset", [](Game &game, std::uint64_t seed, Seat first) { game = Game::random(seed, first); },
+      "reset",
+      [](Game &game, std::uint64_t seed, Seat first) {
+        if (game.is_reported()) {
+          throw std::invalid_argument("recreate an external game with the observer's layout");
+        }
+        game = Game::random(seed, first, game.direction());
+      },
       py::arg("seed"), py::arg("first") = 0)
     .def_property_readonly("turn", [](const Game &game) { return visible_seat(game.turn()); })
+    .def_property_readonly("direction", &Game::direction)
     .def_property_readonly("done", &Game::done)
     .def_property_readonly("winner", &Game::winner)
     .def_property_readonly("ply", &Game::ply)
@@ -619,8 +704,46 @@ PYBIND11_MODULE(_junqi, module) {
     py::arg("seed"));
   module.def(
     "_game_from_layouts",
-    [](py::sequence layouts, Seat first) { return Game(parse_layouts(layouts), first); },
-    py::arg("layouts"), py::arg("first") = 0);
+    [](py::sequence layouts, Seat first, py::handle immediate_no_move_elimination,
+       py::handle direction, py::handle last_flag_draw) {
+      return Game(parse_layouts(layouts), first,
+                  exact_boolean(immediate_no_move_elimination, "immediate_no_move_elimination"),
+                  exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"));
+    },
+    py::arg("layouts"), py::arg("first") = 0, py::arg("immediate_no_move_elimination") = true,
+    py::kw_only(), py::arg("direction") = 1, py::arg("last_flag_draw") = true);
+  module.def(
+    "_reported_game",
+    [](py::sequence layout, Seat viewer, Seat first, py::handle direction) {
+      return Game::reported_game(parse_layout(layout), viewer, first,
+                                 exact_integer<int>(direction));
+    },
+    py::arg("layout"), py::arg("viewer"), py::arg("first") = 0, py::arg("direction") = 1);
+  module.def(
+    "_reported_actions",
+    [](const Game &game) { return copy_vector<ActionId>(game.reported_actions()); },
+    py::arg("game"));
+  module.def(
+    "_report_step",
+    [](Game &game, py::handle action, py::handle outcome_value, py::sequence flag_cells,
+       py::handle flag_captured, py::handle retired_value, py::handle winner_value) {
+      const int outcome = exact_integer<int>(outcome_value);
+      const int retired = exact_integer<int>(retired_value);
+      if (outcome < 0 || outcome > static_cast<int>(Outcome::BothRemoved) || retired < 0 ||
+          retired >= (1 << kSeats)) {
+        throw std::invalid_argument("invalid reported outcome or retired-seat mask");
+      }
+      const auto captured = exact_boolean(flag_captured, "flag_captured");
+      std::optional<int> winner;
+      if (!winner_value.is_none()) {
+        winner = exact_integer<int>(winner_value);
+      }
+      game.report_step(exact_integer<ActionId>(action), static_cast<Outcome>(outcome),
+                       parse_flag_cells(flag_cells), captured, static_cast<std::uint8_t>(retired),
+                       winner);
+    },
+    py::arg("game"), py::arg("action"), py::arg("outcome"), py::arg("flag_cells"),
+    py::arg("flag_captured"), py::arg("no_move_eliminated"), py::arg("winner") = py::none());
   module.def(
     "_reset_layouts",
     [](Batch &batch, py::sequence layouts) {
@@ -650,15 +773,20 @@ PYBIND11_MODULE(_junqi, module) {
     py::arg("batch"), py::arg("index"));
   module.def(
     "_replay",
-    [](py::sequence layouts, Seat first, py::iterable actions, std::string_view ruleset) {
+    [](py::sequence layouts, Seat first, py::iterable actions, std::string_view ruleset,
+       py::handle immediate_no_move_elimination, py::handle direction, py::handle last_flag_draw) {
       if (ruleset != kRuleset) {
         throw std::invalid_argument("unsupported replay ruleset");
       }
-      Game game(parse_layouts(layouts), first);
+      Game game(parse_layouts(layouts), first,
+                exact_boolean(immediate_no_move_elimination, "immediate_no_move_elimination"),
+                exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"));
       for (auto action : actions) {
         game.step(exact_integer<ActionId>(action));
       }
       return game;
     },
-    py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset);
+    py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset,
+    py::arg("immediate_no_move_elimination") = false, py::kw_only(), py::arg("direction") = 1,
+    py::arg("last_flag_draw") = false);
 }

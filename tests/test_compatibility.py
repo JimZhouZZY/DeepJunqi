@@ -52,7 +52,8 @@ assert not {'torch', 'junqi.networks', 'junqi.move_train', 'junqi.setup_train'} 
     expected = json.loads(path.read_text(encoding="utf-8"))
     for cls in (PolicyValueNet, AtaraxosMoveNet, AtaraxosSetupNet):
       with self.subTest(network=cls.__name__):
-        model = cls()
+        # 既有 Ataraxos 权重通过显式配置保留 32 步的参数形状。
+        model = cls(history_length=32) if cls is AtaraxosMoveNet else cls()
         schema = [
           (key, list(value.shape), str(value.dtype)) for key, value in model.state_dict().items()
         ]

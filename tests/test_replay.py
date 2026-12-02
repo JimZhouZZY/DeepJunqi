@@ -18,6 +18,66 @@ def json_record(game):
 
 
 class ReplayTests(unittest.TestCase):
+  def test_legacy_fixture_keeps_its_original_elimination_frame(self):
+    path = Path(__file__).with_name("fixtures") / "flag-capture-inventory.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    legacy = build_replay(record)
+    immediate = build_replay({**record, "immediate_no_move_elimination": True})
+    # 第 427 步后东席已经无步；旧棋谱须保留其轮到之前仍在盘面的历史。
+    before_turn = legacy["frames"][427]
+    after_move = immediate["frames"][427]
+    self.assertTrue(before_turn["alive"][1])
+    self.assertEqual(before_turn["elimination_reasons"][1], "NONE")
+    self.assertFalse(after_move["alive"][1])
+    self.assertEqual(after_move["elimination_reasons"][1], "NO_LEGAL_MOVE")
+
+  def test_record_and_replay_preserve_elimination_timing(self):
+    layouts = judge.record(Game(27))["layouts"]
+    for immediate, last_flag_draw, direction in ((False, True, -1), (True, False, 1)):
+      with self.subTest(immediate=immediate, last_flag_draw=last_flag_draw, direction=direction):
+        game = judge.game_from_layouts(
+          layouts,
+          first=2,
+          immediate_no_move_elimination=immediate,
+          last_flag_draw=last_flag_draw,
+          direction=direction,
+        )
+        game.step(int(game.legal_actions()[0]))
+        record = json_record(game)
+        self.assertIs(record["immediate_no_move_elimination"], immediate)
+        self.assertIs(record["last_flag_draw"], last_flag_draw)
+        restored = judge.replay(**record)
+        self.assertIs(judge.record(restored)["immediate_no_move_elimination"], immediate)
+        self.assertIs(judge.record(restored)["last_flag_draw"], last_flag_draw)
+        self.assertEqual(restored.direction, direction)
+        np.testing.assert_array_equal(restored.observe()["cells"], game.observe()["cells"])
+        exported = build_replay(record)
+        self.assertIs(exported["immediate_no_move_elimination"], immediate)
+        self.assertIs(exported["last_flag_draw"], last_flag_draw)
+        self.assertEqual(exported["direction"], direction)
+        self.assertEqual(exported["frames"][-1]["turn"], game.turn)
+
+    legacy = json_record(judge.game_from_layouts(layouts, immediate_no_move_elimination=False))
+    del legacy["immediate_no_move_elimination"]
+    del legacy["last_flag_draw"]
+    self.assertIs(judge.record(judge.replay(**legacy))["immediate_no_move_elimination"], False)
+    self.assertIs(build_replay(legacy)["immediate_no_move_elimination"], False)
+    self.assertIs(judge.record(judge.replay(**legacy))["last_flag_draw"], False)
+    self.assertIs(build_replay(legacy)["last_flag_draw"], False)
+    self.assertIs(
+      judge.record(judge.game_from_layouts(layouts))["immediate_no_move_elimination"], True
+    )
+    for field in ("immediate_no_move_elimination", "last_flag_draw"):
+      for invalid in (None, 0, 1, "false"):
+        with self.subTest(field=field, invalid=invalid):
+          bad_record = {**legacy, field: invalid}
+          with self.assertRaisesRegex(TypeError, f"{field} must be a boolean"):
+            judge.replay(**bad_record)
+          with self.assertRaisesRegex(TypeError, f"{field} must be a boolean"):
+            judge.game_from_layouts(layouts, **{field: invalid})
+          with self.assertRaisesRegex(ValueError, f"{field} must be a boolean"):
+            build_replay(bad_record)
+
   def test_frames_match_referee_and_all_seat_views(self):
     game = Game(27, first=3)
     live = [judge.snapshot(game)]
@@ -29,6 +89,7 @@ class ReplayTests(unittest.TestCase):
       live.append(judge.snapshot(game))
       views.append(self.views(game))
     record = json_record(game)
+    self.assertIs(record["immediate_no_move_elimination"], True)
     data = build_replay(record)
     self.assertEqual(len(data["frames"]), len(record["actions"]) + 1)
     self.assertIsNone(data["frames"][0]["event"])

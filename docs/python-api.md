@@ -31,9 +31,11 @@ Each output is owned by Python and survives later calls, resets, and destruction
 | `cells` | `int16` | `(CELLS, 8)` | terrain, owner, own piece kind, public piece kind, has moved, known engineer, x, y |
 | `history` | `int16` | `(history_limit, 10)` | actor, source, destination, outcome, four flag disclosures in seat order, eliminated-seat bitmask, winner |
 | `piece_support` | `uint16` | `(129,)` | possible kinds by cell, with bit `1 << Kind`, or zero for an empty cell |
+| `capture_counts` | `uint8` | `(129,)` | cumulative enemy pieces directly defeated by the piece on each cell, zero for an empty cell |
 | `global` | `int32` | `(12,)` | viewer, turn, ply, quiet plies, done, winner, four alive flags in seat order, unpadded event count, first seat |
+| `remaining_inventory` | `uint8` | `(4, 12)` | CPU-side upper bounds by seat and kind from the viewer's known casualties |
 
-Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The history limit is configurable from 0 to `MAX_HISTORY`.
+Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The observation limit is configurable from 0 to `MAX_HISTORY` (128). The judge's full replay retains all moves.
 
 `piece_support` records the observing seat's inferred kind candidates, independently of `history_limit`. An allied seat's private ranks are unavailable to the observer. Propagation and inventory handling are described in [身份推断与策略输入](#身份推断与策略输入).
 
@@ -41,22 +43,22 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 策略可通过以下接口取得局面资料与规则查询结果，动作评分与选招由 Python 策略完成：
 
-- `position_info(cells, piece_support=None, history=None)`：接收当前行棋席位的 canonical 观测，返回独立的 `owners`、`kinds`、`tokens`、`probabilities` 和 `own_positions` 数组。概率结合候选身份与库存约束；历史位置仅从连续静默后缀重建。
+- `position_info(cells, piece_support=None, history=None, remaining_inventory=None)` 接收当前行棋席位的 canonical 观测。返回 `owners`、`kinds`、`tokens`、`probabilities` 和 `own_positions`。传入 `remaining_inventory` 时，边际概率使用该观察席已知战损扣减后的库存。旧观测可省略该参数。历史位置从连续静默后缀重建。
 - `position_moves(owners, seat)`：返回形状为 `(2, CELLS, CELLS)` 的可达矩阵，分别假设普通可动棋子和工兵从每个起点出发，用于局面副本上的规则查询。实际合法动作仍按本席棋种和回合筛选。
 - `combat_outcomes()`：返回 `(KINDS, KINDS)` 的原生战果表，行列分别对应进攻方和防守方棋种，取值为 `Outcome`。
 - `rail_paths()`：返回原生棋盘的普通铁路射线，形状为 `(CELLS, 射线数上限, 射线长度上限)`，不足部分以 `CELLS` 填充。
 
 ## 身份推断与策略输入
 
-原生引擎为每个观察席独立维护身份候选。开局从合法部署位置建立候选；走子排除不可移动的棋种，只有普通子力无法完成的合法路线才证明工兵身份；战斗则依据双方存亡结果及本席已知身份收紧候选。
+原生引擎为每个观察席独立维护身份候选。开局从合法部署位置建立候选。走子排除不可移动的棋种，只有普通子力无法完成的合法走法才证明工兵身份。轮到一席也意味着该席存在合法走法。如果从公开占位、道路、铁路和本观察席的候选只能定位唯一可出发的棋子，就从该棋子的候选中排除地雷和军旗。
 
-司令阵亡亮旗后，排除同席其他棋子的司令候选。确定身份的存活棋子与已确定身份的阵亡棋子共同占用库存，满额后从其余暗子中排除该棋种，并迭代传播新的确定身份。每个观察席只扣除自己能确定的阵亡身份，身份不明的战损保留为未知；当前实现不保存不确定阵亡棋子的候选，也不求解所有棋子的联合身份分配。
+战斗利用公开的存亡、夺旗和亮旗结果，以及本观察席知道的棋种收紧候选。确认夺旗时可确定被攻目标是军旗，如果双方同时阵亡，还可确定进攻方是炸弹。攻击未夺旗时，被攻目标可以排除军旗。
 
-战斗中没有亮旗也参与确定性推断：阵亡但未亮旗的棋子排除司令身份，因此司令与暗子同归于尽、仅一方亮旗时，可确定另一枚阵亡棋子是炸弹，并扣除相应库存。存活棋子不因本次未亮旗而排除司令。
+司令阵亡亮旗后，同席其他棋子的司令候选消失。战斗中阵亡但未亮旗的棋子也可排除司令，所以两枚暗子同归于尽而仅一方亮旗时，可确定另一枚阵亡棋子是炸弹。
 
-活跃席的军旗只有一个候选位置时，将该位置的本席候选确定为军旗；这不会产生公开亮旗事件，也不改写公开棋种字段。其他棋种可能已经身份不明地阵亡，不能仅凭存活候选数量反推其确定身份。
+库存传播迭代处理确定棋种与实际出现的两种候选组合。每个观察席按自己能确定的阵亡身份扣减库存。若存活棋子已确定占满一种棋的库存，就从其他棋子候选中移除该棋种。若若干棋子只可能是同样两种棋，且刚好填满这两种棋的剩余容量，也可从其他棋子的候选中移除这两种棋。例如两枚棋子都只能是军长或司令时，它们占尽了各一枚的库存。活跃席仅有一个军旗候选位置时，可确定该位置的军旗候选。公开棋种字段仍按裁判公开事件编码。
 
-候选集跟随存活棋子移动，不依赖策略的历史窗口。分支复制候选与已知战损，重放按相同事件恢复，重置从新布阵重新建立。
+候选集跟随存活棋子移动，更新独立于策略的历史窗口。分支复制候选与已知战损，重放按相同事件恢复，重置从新布阵重新建立。身份未定的战损计为未知。跨步回推未决碰子关系和全局联合身份分配超出这套有界传播的范围。
 
 原生 `observation` 层的 `position_info` 将候选集、每席库存上界和军旗数量约束转成边际概率，并整理可见棋子和连续静默历史中的本席位置。`position_moves` 与 `combat_outcomes` 提供共用移动和战斗规则，`rail_paths` 提供原生棋盘的铁路射线。策略使用这些资料，在局面副本上计算期望收益和动作评分。
 
@@ -65,6 +67,28 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 `strong` 按进攻方存活、防守方存活、同归于尽及夺旗分支评估动作，结合条件身份后验、回吃、两步保旗应对、五步目标路径与重复局面惩罚。对同一个应对动作，先对可能身份求期望，再选择应对动作。对家私有等级保持未知，同队只剩一席时提高保旗优先级；只有夺取敌队最后一面旗才直接视为必胜。
 
 策略自行声明所需历史长度，`strong` 使用 32 步公开历史。教师、对手和学习网络可以读取各自需要的历史窗口；持续身份候选始终独立保留。
+
+## 走棋网络的历史输入
+
+一次落子计为一步。新 Ataraxos 模型默认读取 64 步。四席都在场时，相当于每席最近约 16 次行动。开局事件不足时从前面补 `-1`，因此最新事件始终右对齐。CPU 观测和 CUDA 环形缓冲均以 128 为上限，裁判的整局棋谱仍可用于复盘。
+
+| 输入 | 编码与使用 |
+| --- | --- |
+| 当前棋盘 | 每格 51 个通道，依次为 4 种地形、5 种占位归属（含空格）、13 种本席棋种状态、13 种公开棋种状态、2 个移动与工兵标记、2 个坐标和 12 个棋种候选位。两组棋种状态均包含未知。 |
+| 近期走法 | 每步贡献两张棋盘平面。位移平面在起点填 `-1`、终点填 `+1`，其余为零。碰子结果平面在终点填公开战果编号除以 3。默认 64 步共增加 128 个通道，每格总计 179 个。 |
+| 累计击败数 | `capture_counts` 为每格一个公开整数。启用此输入的 Ataraxos 将原始计数单独投影后加到棋盘 token。 |
+| 全局状态 | 总步数除以 1024、静默步数除以 70、4 个在场位和 4 维开局席独热编码。将这 10 个标量投影成价值 token。 |
+| 合法动作 | 裁判返回 `129 × 起点 + 终点` 的编号。模型用起点和终点表征的点积给合法动作评分，价值头预测本队负、和、胜。 |
+
+无论选择 64 步还是显式选择 128 步，网络都使用 129 个棋盘 token 和 1 个价值 token。每格的输入先投影到 384 维，再通过 8 层、8 个注意力头的 Transformer。原始事件还包含出手席、亮旗、淘汰和胜负字段。其中的起点、终点和战果直接进入上述历史平面，亮旗和退场也会改变当前棋盘、候选和在场位。
+
+早于窗口的走法可继续影响 `piece_support`、已走过、已知工兵和累计击败数。四席都能看到盘上每枚棋子的累计击败数。计数随棋子移动。进攻或防守时每直接击败一枚敌棋且自身存活，计数加一。双方同归于尽时两枚棋子一并移除。存活棋子夺旗时只为军旗计一次，同席随退场清除的棋子不计入。
+
+逐子的完整路线、累计折返次数、局面重复次数及未决战斗关系尚未成为行棋输入。`remaining_inventory` 是 CPU 侧供 `strong` 等概率接口消费的元数据。
+
+训练可通过 `--history-limit 128` 显式使用上限。已有权重保持各自保存的历史长度。长窗口模型与 32 步模型同局时，批量裁判构造足够长的历史，每个策略读取自己的末尾窗口。冻结对手继续按原窗口读取新裁判生成的候选集与棋盘。
+
+从头训练 Ataraxos 默认启用累计击败数。旧 Ataraxos 权重仍读取原有通道。以旧权重启动需要累计击败数的新训练时，使用 `--warm-start PATH --capture-counts`。新投影从零开始，初始评分与旧模型一致，随后参与训练。完整断点恢复沿用检查点保存的网络配置。
 
 ## Actions
 
@@ -82,9 +106,9 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 | --- | --- |
 | `done` / `winner` | 是否终局及获胜队伍，与现有属性一致。 |
 | `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。 |
-| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：轮到该席但无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
+| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：该席在局面结算时无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
 
-一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段；棋谱输入格式保持不变。
+一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段。
 
 `Game.check_action(action, canonical=False)` 返回 `legal`、`code`、`action`、`src`、`dst`，查询不推进棋局。`src` 和 `dst` 与传入动作使用相同坐标；动作编号超出编码范围时两者均为 `-1`。`Batch.check_actions(actions, canonical=False)` 返回逐环境诊断列表，每项另含 `environment` 索引。
 
@@ -120,5 +144,5 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 
 - `judge.snapshot(game)` and `judge.snapshot_at(batch, index)` export true position data for debugging and auxiliary training targets. The two `board` columns are seat and piece kind. Bit strings for moved pieces and known engineers use cell 0 at the rightmost position.
 - `judge.observe_for(game, seat, history_limit=40, canonical=False)` exports the observation for an explicit seat.
-- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, and absolute move IDs. `judge.replay(**record)` reconstructs the game. These records contain private setups.
+- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the booleans `immediate_no_move_elimination` and `last_flag_draw`. Counterclockwise games also save `direction=-1`. `judge.replay(**record)` reconstructs the game with the saved rule options. A missing rule option defaults to false on replay, and a missing direction defaults to clockwise. These records contain private setups.
 - `judge.fork(batch, indices)` makes independent branches of selected current positions with their histories. Repeated indices give separate copies. The branches contain the referee's true positions.
