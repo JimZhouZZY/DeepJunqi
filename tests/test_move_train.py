@@ -13,8 +13,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, RULESET, SEATS, checkpoint, judge, move_train
-from junqi.agent import four_dark_policy_inputs, make_move_network, subset_legal
+from junqi import CELLS, RULESET, checkpoint, move_train
+from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
   ataraxos_returns,
@@ -26,104 +26,6 @@ from junqi.move_train import (
 
 
 class TrainingTests(unittest.TestCase):
-  def test_fresh_and_resumed_direction_defaults(self):
-    command = ["--output-dir", "unused"]
-    legacy = {
-      "config": {},
-      "model_config": {"width": Config.width, "history_length": Config.history_limit},
-    }
-    default = move_train.parse_args(command)
-    self.assertEqual(resolved_config(default, None).direction, -1)
-    self.assertEqual(resolved_config(default, None, warm=legacy).direction, -1)
-    self.assertEqual(resolved_config(default, legacy).direction, 1)
-    clockwise = move_train.parse_args([*command, "--direction", "1"])
-    self.assertEqual(resolved_config(clockwise, None).direction, 1)
-    self.assertEqual(resolved_config(clockwise, legacy).direction, 1)
-    saved = {**legacy, "config": {"direction": -1}}
-    self.assertEqual(resolved_config(default, saved).direction, -1)
-    with self.assertRaisesRegex(ValueError, "resume would change direction"):
-      resolved_config(clockwise, saved)
-    switch = move_train.parse_args([*command, "--retune-batches", "--direction", "-1"])
-    self.assertEqual(resolved_config(switch, legacy).direction, -1)
-
-  def test_cpu_ccw_rollout_matches_games_on_original_openings(self):
-    from types import SimpleNamespace
-
-    layouts = np.stack([judge.random_layouts(20 + seat) for seat in range(SEATS)])
-    originals = layouts.copy()
-    games = [
-      judge.game_from_layouts(layout, first=i, direction=-1) for i, layout in enumerate(layouts)
-    ]
-    decisions = []
-
-    def teacher(obs, ids, offsets, rng):
-      selected = []
-      active = [(i, game) for i, game in enumerate(games) if not game.done]
-      for row, (index, game) in enumerate(active):
-        expected, model_actions, original_actions = four_dark_policy_inputs(game, 4)
-        for field, values in expected.items():
-          np.testing.assert_array_equal(obs[field][row], values)
-        np.testing.assert_array_equal(ids[offsets[row] : offsets[row + 1]], model_actions)
-        choice = int(rng.integers(len(model_actions)))
-        selected.append(model_actions[choice])
-        decisions.append((index, game.turn))
-        game.step(int(original_actions[choice]), canonical=True)
-      return np.asarray(selected, dtype=np.int32)
-
-    rollout, _ = move_train.collect(
-      torch.nn.Identity(),
-      Config(envs=SEATS, history_limit=4, greedy_fraction=0),
-      np.random.default_rng(73),
-      torch.device("cpu"),
-      imitation=True,
-      setup=SimpleNamespace(sample_layouts=lambda rng, count: layouts),
-      teacher=teacher,
-    )
-    self.assertTrue(all(game.done for game in games))
-    environment, seat = np.asarray(decisions).T
-    expected = team_targets(np.array([game.winner for game in games]), environment, seat)
-    np.testing.assert_array_equal(rollout.targets, expected)
-    np.testing.assert_array_equal(layouts, originals)
-
-  def test_cuda_collection_uploads_ccw_equivalent_openings(self):
-    from types import SimpleNamespace
-
-    layouts = np.stack([judge.random_layouts(50 + seat) for seat in range(SEATS)])
-    originals = layouts.copy()
-
-    class ReachedCudaJudge(Exception):
-      pass
-
-    def check_openings(uploaded, first, **options):
-      np.testing.assert_array_equal(first, np.arange(SEATS))
-      for seat, layout in enumerate(uploaded):
-        ccw = judge.game_from_layouts(originals[seat], first=seat, direction=-1)
-        cw = judge.game_from_layouts(layout, first=seat)
-        expected, expected_actions, _ = four_dark_policy_inputs(ccw, 4)
-        for key, value in cw.observe(history_limit=4, canonical=True).items():
-          np.testing.assert_array_equal(value, expected[key])
-        np.testing.assert_array_equal(cw.legal_actions(canonical=True), expected_actions)
-      raise ReachedCudaJudge
-
-    config = Config(
-      envs=SEATS,
-      architecture="ataraxos",
-      greedy_fraction=0,
-      quiet_draw_penalty=0.5,
-      quiet_draw_penalty_basis="remaining-pieces",
-    )
-    with patch.object(move_train, "CudaBatch", side_effect=check_openings):
-      with self.assertRaises(ReachedCudaJudge):
-        move_train.collect_gpu(
-          torch.nn.Identity(),
-          config,
-          np.random.default_rng(7),
-          "cuda",
-          None,
-          SimpleNamespace(sample_layouts=lambda rng, count: layouts),
-        )
-    np.testing.assert_array_equal(layouts, originals)
-
   def test_ataraxos_fresh_history_default_and_explicit_limit(self):
     command = ["move_train", "--output-dir", "unused", "--architecture", "ataraxos"]
     for overrides, expected in (([], 64), (["--history-limit", "128"], 128)):

@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import KINDS, LAYOUT_SIZE, SEATS, Kind, deployment_mask, judge
+from . import KINDS, LAYOUT_SIZE, Kind, deployment_mask, judge
 from .agent import (
   AtaraxosSetupPolicy,
   SetupPolicy,
@@ -24,7 +24,6 @@ from .agent import (
   load_setup_policy,
   make_policy,
   masked_probabilities,
-  reflect_four_dark_openings,
   setup_geometry,
 )
 from .arena import play_batch, play_leg
@@ -46,9 +45,8 @@ def _reinforce_step(policy, sampled, masks, scores, lr, initial):
 
 
 # 神经和表格布阵共用换边采样；抽到的阵型随所属队伍一起换边。
-def _sample_games(
-  candidate, opponent, policy, opponent_setup, pairs, batch_size, rng, *, direction
-):
+def _sample_games(candidate, opponent, policy, opponent_setup, pairs, batch_size, rng):
+
   layouts, draws, masks = policy._draw(rng, pairs * 2)
   layouts = layouts.reshape(pairs, 2, LAYOUT_SIZE)
   seeds = rng.integers(np.iinfo(np.int64).max, size=pairs)
@@ -65,13 +63,9 @@ def _sample_games(
     leg[:, ::2] = layouts[begin:end]
     if opponents is not None:
       leg[:, 1::2] = opponents[begin:end]
-    first = np.arange(len(leg)) % SEATS
     for side in range(2):
-      starting_layouts = np.roll(leg, side, axis=1)
-      if direction == -1:
-        starting_layouts = reflect_four_dark_openings(starting_layouts, first)
       outcomes[begin:end, side], lengths = play_leg(
-        candidate, opponent, starting_layouts, side, rng
+        candidate, opponent, np.roll(leg, side, axis=1), side, rng
       )
       plies += int(lengths.sum())
   return draws, masks, outcomes, plies
@@ -189,9 +183,6 @@ def train_tabular(argv=None):
   parser.add_argument("--pairs", type=int, default=128)
   parser.add_argument("--batch-size", type=int, default=128)
   parser.add_argument("--seed", type=int, default=20261115)
-  parser.add_argument(
-    "--direction", type=int, choices=(-1, 1), default=-1, help="-1 counterclockwise, 1 clockwise"
-  )
   parser.add_argument("--lr", type=float, default=2.0)
   args = parser.parse_args(argv)
   if args.iterations < 0 or args.pairs < 1 or args.batch_size < 1 or not 0 < args.lr < np.inf:
@@ -217,7 +208,6 @@ def train_tabular(argv=None):
       args.pairs,
       args.batch_size,
       rng,
-      direction=args.direction,
     )
     score = (outcomes.mean(axis=1) + 1) / 2
     _reinforce_step(policy, sampled, masks, score, args.lr, initial)
@@ -261,12 +251,6 @@ def train_neural(argv=None):
   parser.add_argument("--minibatch", type=int, help="setup optimization batch")
   parser.add_argument("--epochs", type=int)
   parser.add_argument("--seed", type=int)
-  parser.add_argument(
-    "--direction",
-    type=int,
-    choices=(-1, 1),
-    help="-1 counterclockwise (new-run default), 1 clockwise. Inherited on resume.",
-  )
   parser.add_argument("--lr", type=float)
   parser.add_argument("--width", type=int)
   parser.add_argument("--depth", type=int)
@@ -284,7 +268,6 @@ def train_neural(argv=None):
     minibatch=64,
     epochs=5,
     seed=20261115,
-    direction=-1,
     lr=5e-5,
     teacher_setup=None,
     imitation_layouts=0,
@@ -296,7 +279,6 @@ def train_neural(argv=None):
     if saved:
       model_config.update(saved["model_config"])
     if args.resume:
-      config["direction"] = 1
       config.update(saved["config"])
     for settings in (model_config, config):
       for key in settings:
@@ -305,8 +287,6 @@ def train_neural(argv=None):
           if (args.resume or (args.initial and key in model_config)) and override != settings[key]:
             raise ValueError(f"checkpoint would change {key}")
           settings[key] = override
-    if type(config["direction"]) is not int or config["direction"] not in (-1, 1):
-      raise ValueError("direction must be -1 (counterclockwise) or 1 (clockwise)")
     if min(config[key] for key in ("pairs", "batch_size", "minibatch", "epochs")) < 1:
       raise ValueError("pairs, batch sizes and epochs must be positive")
     if (
@@ -393,7 +373,6 @@ def train_neural(argv=None):
         config["pairs"],
         config["batch_size"],
         rng,
-        direction=config["direction"],
       )
       metrics = _optimize(
         policy,

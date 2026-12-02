@@ -178,8 +178,6 @@ python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --outp
 
 固定行棋权重后，可通过换边对局训练布阵策略。默认使用 Transformer，`--architecture tabular` 可选择表格策略。后续行棋训练通过 `--setup-policy` 读取布阵权重或阵型池。
 
-新的四暗行棋和布阵训练默认逆时针，`--direction 1` 可选择顺时针。完整续训沿用断点的方向，缺少方向字段的旧断点按顺时针恢复。
-
 ```sh
 python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
