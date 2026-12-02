@@ -1,5 +1,4 @@
 #include "step.cuh"
-
 #include "../rollout.cuh"
 
 #include <cstddef>
@@ -13,22 +12,26 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
     return;
   DeviceGame &game = games[index];
   const DeviceBoard &board = *topology;
-  // 首次启动前，主机已将整批对局的状态缓冲清零。
+  // The host zero-initializes the state allocation before the first launch.
   game.first = first[index];
   game.winner = -1;
   for (int cell = 0; cell < cells; ++cell) {
     game.owner[cell] = no_cell;
     game.kind[cell] = 12;
+    game.capture_counts[cell] = 0;
   }
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
     game.revealed_flags[seat] = no_cell;
-    for (int viewer = 0; viewer < seats; ++viewer)
-      for (int kind = 0; kind < step_detail::unknown; ++kind)
-        game.remaining[viewer][seat][kind] = step_detail::inventory_count(kind);
-    for (int slot = 0; slot < 25; ++slot) {
+    game.movable_witness[seat] = no_cell;
+    for (int viewer = 0; viewer < seats; ++viewer) {
+      for (int kind = 0; kind < kind_count; ++kind) {
+        game.remaining[viewer][seat][kind] = board.inventory[kind];
+      }
+    }
+    for (int slot = 0; slot < layout_size; ++slot) {
       const int cell = board.deployment[seat][slot];
-      const int kind = layouts[(index * seats + seat) * 25 + slot];
+      const int kind = layouts[(index * seats + seat) * layout_size + slot];
       game.owner[cell] = seat;
       game.kind[cell] = kind;
       const auto visible = placement_support(board, cell);
@@ -37,10 +40,11 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
       }
     }
   }
-  for (int owner = 0; owner < seats; ++owner)
-    step_detail::propagate_support(game, owner);
   DeviceEvent opening{};
-  advance_turn(game, board, game.first, opening);
+  step_detail::eliminate_no_legal_moves(game, board, opening);
+  if (!step_detail::finish_if_eliminated(game)) {
+    advance_turn(game, board, game.first);
+  }
 }
 
 } // namespace
@@ -51,6 +55,9 @@ extern "C" std::size_t junqi_cuda_state_size() {
 extern "C" std::size_t junqi_cuda_board_size() {
   return sizeof(DeviceBoard);
 }
+extern "C" int junqi_cuda_history_capacity() {
+  return history_capacity;
+}
 
 extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topology,
                                      const unsigned char *layouts, const unsigned char *first,
@@ -59,13 +66,26 @@ extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topol
   return cudaGetLastError();
 }
 
+extern "C" int junqi_cuda_read_with_capture_counts(
+  const DeviceGame *games, const DeviceBoard *topology, int count, int limit, int width, int viewer,
+  short *features, short *history, int *global, int *support, int *legal, int *counts, int *errors,
+  cudaStream_t stream, unsigned char *capture_counts) {
+  if (limit < 0 || limit > history_capacity) {
+    return cudaErrorInvalidValue;
+  }
+  read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
+                                                history, global, support, legal, counts, errors,
+                                                capture_counts);
+  return cudaGetLastError();
+}
+
 extern "C" int junqi_cuda_read(const DeviceGame *games, const DeviceBoard *topology, int count,
                                int limit, int width, int viewer, short *features, short *history,
                                int *global, int *support, int *legal, int *counts, int *errors,
                                cudaStream_t stream) {
-  read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
-                                                history, global, support, legal, counts, errors);
-  return cudaGetLastError();
+  return junqi_cuda_read_with_capture_counts(games, topology, count, limit, width, viewer, features,
+                                             history, global, support, legal, counts, errors,
+                                             stream, nullptr);
 }
 
 extern "C" int junqi_cuda_step(DeviceGame *games, const DeviceBoard *topology, int count,

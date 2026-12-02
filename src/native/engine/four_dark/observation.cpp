@@ -24,7 +24,7 @@ void check_public_cells(std::span<const std::int16_t, kCells * kCellFeatures> ce
 // 从本席候选集建立边际概率，和具体策略、动作及棋子价值无关。
 PublicProbabilities
 position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cells,
-                       std::span<const std::uint16_t> support) {
+                       std::span<const std::uint16_t> support, const SeatInventory &remaining) {
   check_public_cells(cells);
   if (!support.empty() && support.size() != kCells) {
     throw std::invalid_argument("piece support must have one mask per cell");
@@ -72,11 +72,12 @@ position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cel
         rows.push_back(cell);
       }
     }
-    constrain_inventory(masks, rows);
+    const auto &inventory = remaining[seat];
+    constrain_inventory(masks, rows, inventory);
     for (Cell cell : rows) {
       double mass = 0.;
       for (std::size_t kind = 0; kind < kKindCount; ++kind) {
-        probabilities[cell][kind] = masks[cell] & (1U << kind) ? kInventory[kind] : 0.;
+        probabilities[cell][kind] = masks[cell] & (1U << kind) ? inventory[kind] : 0.;
         mass += probabilities[cell][kind];
       }
       for (double &probability : probabilities[cell]) {
@@ -92,7 +93,7 @@ position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cel
         }
       }
       for (std::size_t kind = 0; kind < kKindCount; ++kind) {
-        scale[kind] = std::min(1., kInventory[kind] / std::max(totals[kind], 1e-12));
+        scale[kind] = std::min(1., inventory[kind] / std::max(totals[kind], 1e-12));
       }
       constexpr auto flag = static_cast<std::size_t>(Kind::Flag);
       double flag_mass = 0.;
@@ -116,7 +117,7 @@ position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cel
       }
       double excess = -1.;
       for (std::size_t kind = 0; kind < kKindCount; ++kind) {
-        excess = std::max(excess, totals[kind] - kInventory[kind]);
+        excess = std::max(excess, totals[kind] - inventory[kind]);
       }
       if (excess < 1e-8 && (flag_mass == 0. || std::abs(totals[flag] - 1.) < 1e-8)) {
         break;
@@ -196,7 +197,8 @@ PlayerView player_view(const Game &game, Seat viewer) {
     visible.has_moved = state.moved[cell];
     visible.known_engineer = state.known_engineer[cell];
     visible.piece_support = support[cell];
-    if (owner == viewer) {
+    visible.capture_count = state.capture_counts[cell];
+    if (owner == viewer && kind != Kind::Unknown) {
       visible.own_kind = static_cast<int>(kind);
     }
     if (state.revealed_flags[owner] == cell) {
@@ -240,6 +242,7 @@ Observation observe(const PlayerView &view, std::size_t history_limit, bool cano
     };
     std::copy(row.begin(), row.end(), result.cells.begin() + index * kCellFeatures);
     result.piece_support[index] = visible.piece_support;
+    result.capture_counts[index] = visible.capture_count;
   }
 
   const auto count = std::min(history_limit, view.events.size());

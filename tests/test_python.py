@@ -9,7 +9,7 @@ from junqi import judge
 
 
 def compare_observations(test, actual, expected):
-  for key in ("cells", "history", "global", "piece_support"):
+  for key in ("cells", "history", "global", "piece_support", "capture_counts"):
     np.testing.assert_array_equal(actual[key], expected[key])
 
 
@@ -135,10 +135,13 @@ class JunqiTests(unittest.TestCase):
     self.assertEqual(observation["history"].shape, (3, 10))
     self.assertEqual(observation["global"].shape, (12,))
     self.assertEqual(observation["piece_support"].shape, (junqi.CELLS,))
+    self.assertEqual(observation["capture_counts"].shape, (junqi.CELLS,))
     self.assertEqual(observation["cells"].dtype, np.int16)
     self.assertEqual(observation["history"].dtype, np.int16)
     self.assertEqual(observation["global"].dtype, np.int32)
     self.assertEqual(observation["piece_support"].dtype, np.uint16)
+    self.assertEqual(observation["capture_counts"].dtype, np.uint8)
+    self.assertFalse(observation["capture_counts"].any())
     self.assertTrue(np.all(observation["history"] == -1))
     self.assertEqual(observation["global"][0], 2)
     self.assertEqual(np.count_nonzero(observation["cells"][:, 2] >= 0), junqi.LAYOUT_SIZE)
@@ -164,6 +167,50 @@ class JunqiTests(unittest.TestCase):
     self.assertFalse(hasattr(game, "observe_for"))
     self.assertFalse(hasattr(junqi, "snapshot"))
     self.assertFalse(hasattr(junqi, "record"))
+
+  def test_capture_counts_keep_credit_older_than_the_observed_history(self):
+    layouts = judge.random_layouts(3)
+    game = judge.game_from_layouts(layouts)
+    batch = junqi.Batch(1)
+    judge.reset_layouts(batch, [layouts])
+    rng = np.random.default_rng(29)
+    expected = np.zeros(junqi.CELLS, dtype=np.uint8)
+    last_capture = np.zeros(junqi.CELLS, dtype=np.int32)
+    for ply in range(1, 494):
+      action = int(rng.choice(game.legal_actions()))
+      game.step(action)
+      batch.step([action])
+      view = game.observe(history_limit=1)
+      _, src, dst, outcome = view["history"][0, :4]
+      if outcome == 0:  # Quiet
+        expected[dst] = expected[src]
+        last_capture[dst] = last_capture[src]
+      elif outcome == 1:  # Attacker wins
+        expected[dst] = expected[src] + 1
+        last_capture[dst] = ply
+      elif outcome == 2:  # Defender wins
+        expected[dst] += 1
+        last_capture[dst] = ply
+      expected[view["cells"][:, 1] < 0] = 0
+      if np.any((expected > 0) & (ply - last_capture >= 64)):
+        break
+    else:
+      self.fail("no surviving capture predates the observed history")
+
+    replay = judge.replay(**judge.record(game))
+    np.testing.assert_array_equal(judge.snapshot(replay)["capture_counts"], expected)
+    for viewer, rotation in enumerate(junqi.board()["rotations"][(-np.arange(junqi.SEATS)) % 4]):
+      absolute = judge.observe_for(game, viewer, history_limit=64)
+      canonical = judge.observe_for(game, viewer, history_limit=64, canonical=True)
+      np.testing.assert_array_equal(absolute["capture_counts"], expected)
+      np.testing.assert_array_equal(canonical["capture_counts"][rotation], expected)
+    counts = batch.observe(history_limit=64)["capture_counts"]
+    self.assertEqual(counts.dtype, np.uint8)
+    np.testing.assert_array_equal(counts, expected[None])
+    np.testing.assert_array_equal(judge.fork(batch, [0]).observe()["capture_counts"], counts)
+    np.testing.assert_array_equal(judge.snapshot_at(batch, 0)["capture_counts"], expected)
+    batch.reset(seed=3)
+    self.assertFalse(batch.observe()["capture_counts"].any())
 
   def test_absolute_and_canonical_paths_match(self):
     game = junqi.Game(seed=92, first=3)

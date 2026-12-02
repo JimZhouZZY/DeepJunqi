@@ -10,7 +10,7 @@ from threading import Thread
 
 import numpy as np
 
-from junqi import SEATS, Game, judge, transform_action
+from junqi import CELLS, LAYOUT_SIZE, SEATS, Game, Outcome, judge, transform_action
 from junqi.agent import make_policy
 from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
 
@@ -51,6 +51,37 @@ class ScenarioTests(unittest.TestCase):
       [("model-1", "测试策略", self.policy)], scenarios=[Scenario.from_record(self.record)]
     )
 
+  def test_scenario_preserves_recorded_elimination_timing(self):
+    for immediate, last_flag_draw, direction in ((False, True, -1), (True, False, 1)):
+      with self.subTest(immediate=immediate, last_flag_draw=last_flag_draw, direction=direction):
+        record = {
+          **self.record,
+          "immediate_no_move_elimination": immediate,
+          "last_flag_draw": last_flag_draw,
+          "direction": direction,
+          "actions": [self.absolute],
+        }
+        scenario = Scenario.from_record(record)
+        self.assertIs(scenario.immediate_no_move_elimination, immediate)
+        for ply in range(len(record["actions"]) + 1):
+          game = scenario.game_at(ply)
+          self.assertIs(judge.record(game)["immediate_no_move_elimination"], immediate)
+          self.assertIs(judge.record(game)["last_flag_draw"], last_flag_draw)
+          self.assertEqual(game.direction, direction)
+        self.assertEqual(scenario.game_at(1).turn, (self.first + direction) % SEATS)
+    legacy = {
+      key: value
+      for key, value in self.record.items()
+      if key not in ("immediate_no_move_elimination", "last_flag_draw")
+    }
+    self.assertIs(Scenario.from_record(legacy).immediate_no_move_elimination, False)
+    self.assertIs(Scenario.from_record(legacy).last_flag_draw, False)
+    for field in ("immediate_no_move_elimination", "last_flag_draw"):
+      for invalid in (None, 0, 1, "false"):
+        with self.subTest(field=field, invalid=invalid):
+          with self.assertRaisesRegex(ValueError, f"{field} must be a boolean"):
+            Scenario.from_record({**self.record, field: invalid})
+
   def test_frames_and_analysis_use_replayed_information_state(self):
     self.assertEqual(self.app.config["scenarios"][0]["id"], "opening")
     catalog = self.app.scenario_frames("opening")
@@ -63,6 +94,8 @@ class ScenarioTests(unittest.TestCase):
         layouts=self.record["layouts"],
         first=self.first,
         actions=self.record["actions"][:index],
+        immediate_no_move_elimination=self.record["immediate_no_move_elimination"],
+        last_flag_draw=self.record["last_flag_draw"],
       )
       self.assertEqual(frame["legal"], [])
       self.assertEqual(frame["terminal_reason"], game.status()["terminal_reason"])
@@ -323,11 +356,261 @@ class WebTests(unittest.TestCase):
           response = connection.getresponse()
           self.assertEqual(response.status, 415)
           response.read()
+          connection.request(
+            "POST", "/api/layouts", body="{}", headers={"Content-Type": "application/json"}
+          )
+          response = connection.getresponse()
+          self.assertEqual(response.status, 200)
+          layouts = json.loads(response.read())["layouts"]
+          self.assertEqual(len(layouts), SEATS)
+          self.assertEqual(judge.game_from_layouts(layouts).ply, 0)
+          connection.request(
+            "POST", "/api/layouts", body='{"seat": 2}', headers={"Content-Type": "application/json"}
+          )
+          response = connection.getresponse()
+          self.assertEqual(response.status, 200)
+          own_layout = json.loads(response.read())
+          self.assertEqual(set(own_layout), {"layout"})
+          self.assertEqual(len(own_layout["layout"]), LAYOUT_SIZE)
+          options = {
+            "mode": "external",
+            "seat": 2,
+            "first": 1,
+            "direction": -1,
+            "north_south": "model-1",
+            "east_west": "model-1",
+            **own_layout,
+          }
+          connection.request(
+            "POST",
+            "/api/games",
+            body=json.dumps(options),
+            headers={"Content-Type": "application/json"},
+          )
+          response = connection.getresponse()
+          self.assertEqual(response.status, 200)
+          opening = json.loads(response.read())
+          self.assertEqual(
+            (opening["mode"], opening["turn"], opening["direction"]), ("external", 1, -1)
+          )
+          connection.request("GET", f"/api/games/{opening['id']}")
+          response = connection.getresponse()
+          self.assertEqual(response.status, 200)
+          self.assertEqual(json.loads(response.read()), opening)
+          connection.request(
+            "POST",
+            f"/api/games/{opening['id']}/analysis",
+            body='{"ply": 0}',
+            headers={"Content-Type": "application/json"},
+          )
+          response = connection.getresponse()
+          self.assertEqual(response.status, 403)
+          response.read()
         finally:
           connection.close()
       finally:
         server.shutdown()
         serving.join()
+
+
+class ExternalTests(unittest.TestCase):
+  def setUp(self):
+    self.policy = RankedPolicy()
+    self.app = Workbench([("model-1", "测试策略", self.policy)])
+    self.seat = 2
+
+  def create(self, layout, first, direction=1):
+    return self.app.create(
+      {
+        "mode": "external",
+        "seat": self.seat,
+        "north_south": "model-1",
+        "east_west": "model-1",
+        "layout": layout,
+        "first": first,
+        "direction": direction,
+      }
+    )
+
+  def quiet_report(self, state):
+    action = next(a for a in state["legal"] if state["cells"][a % CELLS][1] == -1)
+    return {
+      "ply": state["ply"],
+      "action": action,
+      "outcome": int(Outcome.QUIET),
+      "flag_cells": [-1] * SEATS,
+      "flag_captured": False,
+      "no_move_eliminated": 0,
+    }
+
+  def test_layout_and_analysis_keep_the_same_private_viewer(self):
+    layouts = judge.random_layouts(73).tolist()
+    opening = self.create(layouts[self.seat], self.seat, direction=-1)
+    game_id = opening["id"]
+    self.assertEqual((opening["mode"], opening["seat"], opening["first"]), ("external", 2, 2))
+    self.assertEqual((opening["direction"], opening["turn"]), (-1, 2))
+    cells = np.asarray(opening["cells"])
+    own_cells = self.app.config["deployment_cells"][self.seat]
+    self.assertEqual(cells[own_cells, 2].tolist(), layouts[self.seat])
+    self.assertTrue(np.all(cells[cells[:, 1] != self.seat, 2] == -1))
+    self.assertNotIn("perspectives", opening)
+    self.assertNotIn("layouts", opening)
+    reference = judge.game_from_layouts(layouts, first=self.seat, direction=-1)
+    self.assertEqual(set(opening["legal"]), set(reference.legal_actions()))
+
+    analysis = self.app.update(game_id, "analysis", {"ply": 0})
+    self.assertEqual(analysis["seat"], self.seat)
+    self.assertTrue(analysis["moves"])
+    self.assertTrue(all(move["action"] in opening["legal"] for move in analysis["moves"]))
+    own_turn = self.policy.view["cells"][:, 1] == 0
+    self.assertTrue(np.all(self.policy.view["cells"][~own_turn, 2] == -1))
+    with self.assertRaises(RequestError):
+      self.app.update(game_id, "advance", {"ply": 0})
+
+    report = self.quiet_report(opening)
+    state = self.app.update(game_id, "move", report)
+    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (1, 1, 1))
+    self.assertTrue(state["legal"])
+    self.assertNotIn("perspectives", state)
+    self.assertEqual(state["history"][0][:4], [self.seat, *divmod(report["action"], CELLS), 0])
+    with self.assertRaises(RequestError) as forbidden:
+      self.app.update(game_id, "analysis", {"ply": 1})
+    self.assertEqual(forbidden.exception.status, 403)
+    with self.assertRaises(RequestError) as stale:
+      self.app.update(game_id, "undo", {"ply": 0})
+    self.assertEqual(stale.exception.status, 409)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
+
+  def test_invalid_report_is_atomic_and_terminal_report_can_be_undone(self):
+    opening = self.create(judge.random_layouts(73)[self.seat].tolist(), self.seat)
+    game_id = opening["id"]
+    report = self.quiet_report(opening)
+    for invalid in (
+      {"action": 0},
+      {"outcome": True},
+      {"outcome": 4},
+      {"outcome": int(Outcome.ATTACKER_WINS)},
+      {"flag_cells": [-1] * (SEATS - 1)},
+      {"flag_cells": [0, -1, -1, -1]},
+      {"flag_captured": True},
+      {"no_move_eliminated": 1 << SEATS},
+      {"winner": 2},
+    ):
+      with self.subTest(invalid=invalid):
+        with self.assertRaises(RequestError):
+          self.app.update(game_id, "move", {**report, **invalid})
+        self.assertEqual(self.app.get(game_id).state(), opening)
+
+    for winner in (-1, 1):
+      with self.subTest(winner=winner):
+        terminal = self.app.update(game_id, "move", {**report, "winner": winner})
+        self.assertTrue(terminal["done"])
+        self.assertEqual(terminal["winner"], winner)
+        self.assertEqual(terminal["legal"], [])
+        self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
+    self.assertFalse(self.app.update(game_id, "move", report)["done"])
+
+  def test_external_opening_rejects_full_layouts_and_invalid_fields(self):
+    layouts = judge.random_layouts(73).tolist()
+    options = {
+      "mode": "external",
+      "seat": self.seat,
+      "first": 0,
+      "direction": 1,
+      "north_south": "model-1",
+      "east_west": "model-1",
+    }
+    for invalid in (
+      {"mode": "manual"},
+      {"layouts": layouts},
+      {"layout": [0] * LAYOUT_SIZE},
+      {"layout": layouts[self.seat][:-1]},
+      {"layout": [float(layouts[self.seat][0]), *layouts[self.seat][1:]]},
+      {"first": True},
+      {"first": SEATS},
+      {"direction": False},
+      {"direction": 0},
+    ):
+      with self.subTest(invalid=list(invalid)), self.assertRaises(RequestError):
+        self.app.create({**options, **invalid})
+    self.assertFalse(self.app.sessions)
+    automatic = self.app.create(options)
+    kinds = np.asarray(automatic["cells"])[:, 2]
+    self.assertEqual(np.count_nonzero(kinds >= 0), LAYOUT_SIZE)
+
+  def test_quiet_limit_waits_for_official_result(self):
+    layouts = judge.random_layouts(73).tolist()
+    reference = judge.game_from_layouts(layouts, first=0)
+    state = self.create(layouts[self.seat], first=0)
+    game_id = state["id"]
+    for _ in range(70):
+      previous = state
+      action = next(a for a in reference.legal_actions() if state["cells"][a % CELLS][1] == -1)
+      report = {**self.quiet_report(state), "action": int(action)}
+      reference.step(int(action))
+      state = self.app.update(game_id, "move", report)
+    self.assertTrue(reference.done)
+    self.assertEqual(state["quiet"], 70)
+    self.assertFalse(state["done"])
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 70}), previous)
+    terminal = self.app.update(game_id, "move", {**report, "winner": -1})
+    self.assertTrue(terminal["done"])
+    self.assertEqual(terminal["winner"], -1)
+
+  def test_public_referee_reports_reproduce_fixed_viewer_and_legal_moves(self):
+    fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
+    record = json.loads(fixture.read_text(encoding="utf-8"))
+    reference = judge.game_from_layouts(record["layouts"], first=record["first"])
+    state = self.create(record["layouts"][self.seat], record["first"])
+    game_id = state["id"]
+    outcomes = set()
+    flag_events = 0
+    for ply, action in enumerate(record["actions"]):
+      previous = state
+      if reference.turn == self.seat:
+        self.assertEqual(set(state["legal"]), set(reference.legal_actions()))
+      if ply == len(record["actions"]) - 1:
+        self.assertEqual(reference.turn, self.seat)
+        self.app.update(game_id, "analysis", {"ply": ply})
+        expected = reference.observe(history_limit=self.policy.history_length, canonical=True)
+        np.testing.assert_array_equal(self.policy.view["history"], expected["history"])
+      self.assertIn(action, state["legal"], f"public move missing at ply {ply}")
+      reference.step(action)
+      view = judge.observe_for(reference, self.seat, history_limit=1)
+      event = view["history"][0].tolist()
+      outcomes.add(event[3])
+      reasons = reference.status()["elimination_reasons"]
+      removed_seats = [seat for seat in range(SEATS) if event[8] >> seat & 1]
+      report = {
+        "ply": ply,
+        "action": action,
+        "outcome": event[3],
+        "flag_cells": event[4:8],
+        "flag_captured": any(reasons[seat] == "FLAG_CAPTURED" for seat in removed_seats),
+        "no_move_eliminated": sum(
+          1 << seat for seat in removed_seats if reasons[seat] == "NO_LEGAL_MOVE"
+        ),
+      }
+      if reference.done:
+        report["winner"] = reference.winner
+      state = self.app.update(game_id, "move", report)
+      with self.subTest(ply=ply + 1):
+        self.assertEqual((state["turn"], state["quiet"]), (reference.turn, int(view["global"][3])))
+        self.assertEqual(state["history"], [event])
+        self.assertEqual(state["cells"], view["cells"].tolist())
+        self.assertNotIn("perspectives", state)
+        # Unknown ranks never cross the API boundary. Compare them only as a test
+        # oracle so a recorded move cannot silently rule out a real identity.
+        pieces = judge.snapshot(reference)["board"]
+        for mask, (owner, kind) in zip(state["support"], pieces):
+          if owner >= 0:
+            self.assertTrue(mask & (1 << int(kind)))
+        if report["flag_captured"] or max(event[4:8]) >= 0:
+          flag_events += 1
+          self.assertEqual(self.app.update(game_id, "undo", {"ply": ply + 1}), previous)
+          self.assertEqual(self.app.update(game_id, "move", report), state)
+    self.assertEqual(outcomes, set(Outcome))
+    self.assertGreaterEqual(flag_events, 2)
 
 
 if __name__ == "__main__":

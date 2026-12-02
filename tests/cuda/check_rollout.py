@@ -10,13 +10,15 @@ import numpy as np
 import torch
 
 from junqi import NO_ACTION, RULESET, SEATS, judge, transform_action
+from junqi.judge import DEFAULT_LEGAL_WIDTH
+from junqi.judge import HISTORY_CAPACITY as HISTORY_RING
 
-HISTORY_RING = 64
 OBSERVATION_DTYPES = {
   "cells": torch.int16,
   "history": torch.int16,
   "global": torch.int32,
   "piece_support": torch.int32,
+  "capture_counts": torch.uint8,
 }
 
 
@@ -114,6 +116,8 @@ def compare_position(device_batch, cases, games, tick, history_limit, legal_widt
       f"{view_label} legal_ids", actual_legal, legal, torch.int32, device, tick, cases, games
     )
     for key, dtype in OBSERVATION_DTYPES.items():
+      if key == "capture_counts" and key not in observation:
+        continue
       expected = np.stack([view[key] for view in cpu_views])
       compare_tensor(
         f"{view_label} {key}", observation[key], expected, dtype, device, tick, cases, games
@@ -243,6 +247,7 @@ def run_parity(args, device, batch_type):
     "mixed_terminal_ticks": mixed_terminal_ticks,
     "position_checks": position_checks,
     "observation_checks": (SEATS + 1) * position_checks,
+    "compared_capture_counts": "capture_counts" in device_batch.observation,
     "hidden_information_pairs": 1,
     "move_outcomes": dict(
       zip(("quiet", "attacker_wins", "defender_wins", "both_removed"), outcomes.tolist())
@@ -267,7 +272,7 @@ def main():
   parser.add_argument("--games", type=int, default=16, help="number of seeded random games")
   parser.add_argument("--seed", type=int, default=20261117)
   parser.add_argument("--history-limit", type=int, default=HISTORY_RING)
-  parser.add_argument("--legal-width", type=int, default=512)
+  parser.add_argument("--legal-width", type=int, default=DEFAULT_LEGAL_WIDTH)
   parser.add_argument("--max-ticks", type=int, default=8_000)
   parser.add_argument("--scenarios", type=Path, help="optional referee replay JSON file")
   args = parser.parse_args()

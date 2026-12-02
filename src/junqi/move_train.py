@@ -16,7 +16,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from . import CELLS, NO_ACTION, SEATS, Batch, judge
+from . import CELLS, LAYOUT_SIZE, MAX_HISTORY, NO_ACTION, SEATS, Batch, judge
 from .agent import (
   load_move_weights,
   make_move_network,
@@ -42,7 +42,10 @@ from .checkpoint import (
 )
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
-from .networks import AtaraxosMoveNet
+from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
+
+INITIAL_PIECES = SEATS * LAYOUT_SIZE
+QUIET_LIMIT = 70
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,7 @@ class Config:
   imitation_updates: int = 0
   teacher: str = "greedy"
   opponent: str = "greedy"
+  opponent_pool: tuple[str, ...] = ()
   minibatch: int = 256
   epochs: int = 2
   lr: float = 3e-4
@@ -70,8 +74,15 @@ class Config:
   architecture: str = "graph"
   transformer_depth: int = 8
   transformer_heads: int = 8
+  use_capture_counts: bool = False
   advantage_quantile: float = 0.75
   random_setup_fraction: float = 0.0
+  precision: str = "fp32"
+  cuda_judge_library: str = ""
+  fused_adam: bool = False
+  quiet_draw_penalty: float = 0.0
+  quiet_draw_collision_limit: int = 10
+  quiet_draw_penalty_basis: str = "collisions"
 
 
 class TimeBudgetReached(Exception):
@@ -157,7 +168,7 @@ class Rollout:
     )
 
   # 终局后拼接轨迹，为已经淘汰的席位也保留本队最终回报。
-  def finish(self, absolute_winner):
+  def finish(self, absolute_winner, quiet_draw_fraction=None):
     obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes = zip(
       *self.chunks
     )
@@ -172,13 +183,21 @@ class Rollout:
     self.outcome_probs = np.concatenate(outcomes) if outcomes[0] is not None else None
     if self.outcome_probs is not None:
       self.trajectories = env * SEATS + seat
+      self.frame_lengths = [len(frame) for frame in environments]
+    if quiet_draw_fraction is not None:
+      self.quiet_draw_fraction = quiet_draw_fraction[env]
+      self.quiet_draw_prediction = self.outcome_probs[:, 3].copy()
+      self.outcome_probs = self.outcome_probs[:, :3].copy()
     self.chunks.clear()
 
   def __len__(self):
     return len(self.indices)
 
   def inputs(self, rows, device):
-    obs = tensor_observation(subset_observation(self.obs, rows), device)
+    selected = subset_observation(self.obs, rows)
+    obs = tensor_observation(selected, device)
+    if "quiet_draw_cap" in selected:
+      obs["quiet_draw_cap"] = torch.from_numpy(selected["quiet_draw_cap"]).to(device)
     ids, offsets = subset_legal(self.ids, self.offsets, rows)
     legal = torch.from_numpy(pad_legal(ids, offsets)).to(device)
     return obs, legal
@@ -239,8 +258,19 @@ class RolloutProfile:
     }
 
 
-def _sample_rollout(logits, legal_tensor, legal, outcome_logits, track_behavior, profile=None):
+def _sample_rollout(
+  logits,
+  legal_tensor,
+  legal,
+  outcome_logits,
+  track_behavior,
+  quiet_draw_prediction=None,
+  *,
+  profile=None,
+):
   outcome = F.softmax(outcome_logits, dim=1) if outcome_logits is not None else None
+  if quiet_draw_prediction is not None:
+    outcome = torch.cat((outcome, quiet_draw_prediction[:, None]), dim=1)
   moves, local, log_prob = sample_actions(logits, legal_tensor)
   behavior = F.log_softmax(logits, dim=1) if track_behavior else None
   if not logits.is_cuda:
@@ -278,6 +308,173 @@ def _sample_rollout(logits, legal_tensor, legal, outcome_logits, track_behavior,
   return selected, indices, logprobs, behavior, outcome_probs
 
 
+def assign_opponents(config, rng):
+  opponents = rng.permutation(config.envs)[: round(config.envs * config.greedy_fraction)]
+  slots = np.arange(len(opponents))
+  teams = np.full(config.envs, -1)
+  teams[opponents] = (slots + rng.integers(2)) % 2
+  pool_slots = np.full(config.envs, -1)
+  if config.opponent_pool:
+    pool_slots[opponents] = (slots // 2) % len(config.opponent_pool)
+  return opponents, teams, pool_slots
+
+
+def training_forward(model, observation, legal, config, **kwargs):
+  if config.precision == "fp32":
+    return model(observation, legal, **kwargs)
+  with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    outputs = model(observation, legal, **kwargs)
+  return tuple(output.float() for output in outputs)
+
+
+def _quiet_draw_mask(state):
+  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为 70，也属于退场和棋。
+  return (
+    (state[:, 4] != 0)
+    & (state[:, 5] < 0)
+    & (state[:, 3] == QUIET_LIMIT)
+    & state[:, 6:10].any(axis=1)
+  )
+
+
+_TRANSFER_ROWS = 65536
+
+
+@dataclass
+class _Frame:
+  observation: dict[str, torch.Tensor]
+  legal: torch.Tensor
+  lengths: np.ndarray
+  environment: np.ndarray
+  indices: torch.Tensor
+  logprobs: torch.Tensor
+  behavior: torch.Tensor | None
+  outcomes: torch.Tensor
+
+
+def _transfer_frames(frames, rollout, first):
+  # 各帧独立保存当步张量，裁判可复用观测缓冲；积满一批后再传回主机。
+  observation = {
+    key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
+    for key in frames[0].observation
+  }
+  legal = torch.cat([frame.legal.flatten() for frame in frames]).cpu().numpy()
+  valid = legal >= 0
+  ids = legal[valid]
+  lengths = np.concatenate([frame.lengths for frame in frames])
+  offsets = np.concatenate(([0], np.cumsum(lengths)))
+  environment = np.concatenate([frame.environment for frame in frames])
+  seats = (first[environment] - observation["global"][:, 11]) % SEATS
+  indices = torch.cat([frame.indices for frame in frames]).cpu().numpy()
+  logprobs = torch.cat([frame.logprobs for frame in frames]).cpu().numpy()
+  outcomes = torch.cat([frame.outcomes for frame in frames]).cpu().numpy()
+  behavior = None
+  if frames[0].behavior is not None:
+    behavior = torch.cat([frame.behavior.flatten() for frame in frames]).cpu().numpy()[valid]
+  rollout.add(observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes)
+  frames.clear()
+
+
+def collect_gpu(model, config, rng, device, deadline, setup):
+  if (
+    setup is None
+    or config.random_setup_fraction
+    or config.greedy_fraction
+    or config.imitation_updates
+    or config.architecture != "ataraxos"
+    or config.quiet_draw_penalty_basis != "remaining-pieces"
+    or not config.quiet_draw_penalty
+  ):
+    raise ValueError("GPU collection requires human setups and pure Ataraxos self-play")
+  # 与 CPU 采样器按相同顺序消耗阵型和对手分配的随机数。
+  rng.integers(2**63, dtype=np.int64)
+  layouts = setup.sample_layouts(rng, config.envs)
+  assign_opponents(config, rng)
+  first = np.arange(config.envs) % SEATS
+  batch = CudaBatch(
+    layouts,
+    first,
+    history_limit=config.history_limit,
+    device=device,
+    library=config.cuda_judge_library,
+  )
+  rollout = Rollout()
+  collisions = torch.zeros(config.envs, dtype=torch.int32, device=device)
+  moves = torch.empty_like(collisions)
+  frames = []
+  frame_lengths = []
+  pending_rows = 0
+  model.eval()
+
+  with torch.inference_mode():
+    while True:
+      check_deadline(deadline)
+      observed, legal, counts = batch.read()
+      if config.use_capture_counts and "capture_counts" not in observed:
+        raise RuntimeError("Ataraxos training requires the rebuilt CUDA judge with capture_counts")
+      metadata = torch.stack((counts, observed["global"][:, 4])).cpu().numpy()
+      active = np.flatnonzero(metadata[1] == 0)
+      if not len(active):
+        break
+      lengths = metadata[0, active]
+      width = max(1, int(lengths.max()))
+      active_gpu = torch.as_tensor(active, device=device)
+      inputs = {
+        key: value.index_select(0, active_gpu)
+        for key, value in observed.items()
+        if config.use_capture_counts or key != "capture_counts"
+      }
+      cells = inputs["cells"]
+      inputs["quiet_draw_cap"] = (cells[:, :, 1] >= 0).sum(1).float() / INITIAL_PIECES
+      legal_gpu = legal[:, :width].index_select(0, active_gpu)
+      logits, outcome_logits, quiet = training_forward(
+        model, inputs, legal_gpu, config, return_quiet_draw_value=True
+      )
+      quiet = quiet.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+      selected, indices, logprobs = sample_actions(logits, legal_gpu)
+      behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
+      outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
+
+      moves.fill_(NO_ACTION).index_copy_(0, active_gpu, selected)
+      rows = torch.arange(len(active), device=device)
+      collision = cells[rows, selected % CELLS, 1] >= 0
+      collisions.index_add_(0, active_gpu, collision.to(torch.int32))
+      batch.step(moves)
+      frames.append(
+        _Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes)
+      )
+      frame_lengths.append(len(active))
+      pending_rows += len(active)
+      if pending_rows >= _TRANSFER_ROWS:
+        _transfer_frames(frames, rollout, first)
+        pending_rows = 0
+
+    batch.check()
+    if frames:
+      _transfer_frames(frames, rollout, first)
+    state = observed["global"].cpu().numpy()
+    pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
+    collisions = collisions.cpu().numpy()
+
+  relative_winner = state[:, 5]
+  winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
+  quiet_draw = _quiet_draw_mask(state)
+  quiet_fraction = (pieces.astype(np.float32) / INITIAL_PIECES) * quiet_draw
+  rollout.finish(winner, quiet_fraction)
+  rollout.frame_lengths = frame_lengths
+  return rollout, {
+    "games": config.envs,
+    "plies": sum(frame_lengths),
+    "samples": len(rollout),
+    "draws": int(np.count_nonzero(winner < 0)),
+    "collisions": int(collisions.sum()),
+    "quiet_draws": int(np.count_nonzero(quiet_draw)),
+    "zero_collision_quiet_draws": int(np.count_nonzero(quiet_draw & (collisions == 0))),
+    "penalized_quiet_draws": int(np.count_nonzero(quiet_fraction > 0)),
+    "quiet_draw_remaining_pieces": int(pieces[quiet_draw].sum()),
+  }
+
+
 def collect(
   model,
   config,
@@ -289,8 +486,12 @@ def collect(
   setup=None,
   teacher=None,
   profile=None,
+  opponent_pool=(),
 ):
   """Freeze one policy for one batch of complete games, with no mid-episode resets."""
+  if config.cuda_judge_library:
+    return collect_gpu(model, config, rng, device, deadline, setup)
+
   opponent = opponent if opponent is not None else make_policy(config.opponent, device=device)
   if imitation and teacher is None:
     teacher = make_policy(config.teacher, device=device)
@@ -305,10 +506,12 @@ def collect(
     judge.reset_layouts(batch, layouts)
   first = np.arange(config.envs) % SEATS
   # -1 means both teams use the learner. Otherwise only the other team learns.
-  opponent_team = np.full(config.envs, -1)
-  opponents = rng.permutation(config.envs)[: round(config.envs * config.greedy_fraction)]
-  opponent_team[opponents] = (np.arange(len(opponents)) + rng.integers(2)) % 2
+  opponents, opponent_team, pool_slots = assign_opponents(config, rng)
+  policies = opponent_pool or (opponent,)
   rollout = Rollout()
+  collisions = np.zeros(config.envs, dtype=np.int32) if config.quiet_draw_penalty else None
+  environments = np.arange(config.envs)
+  use_remaining_pieces = config.quiet_draw_penalty_basis == "remaining-pieces"
   plies = 0
   actions = np.empty(config.envs, dtype=np.int32)
   model.eval()
@@ -316,8 +519,10 @@ def collect(
     profile.mark("setup_reset")
 
   with torch.inference_mode():
-    other = teacher if imitation else opponent
-    history_limit = max(config.history_limit, getattr(other, "history_length", 0))
+    others = (teacher,) if imitation else policies
+    history_limit = max(
+      config.history_limit, *(getattr(other, "history_length", 0) for other in others)
+    )
     while True:
       check_deadline(deadline)
       if profile is not None:
@@ -327,8 +532,20 @@ def collect(
         profile.mark("observe")
       if config.architecture == "ataraxos" and "piece_support" not in obs:
         raise RuntimeError("Ataraxos training requires the rebuilt Junqi engine with piece_support")
+      if config.use_capture_counts and "capture_counts" not in obs:
+        raise RuntimeError(
+          "Ataraxos training requires the rebuilt Junqi engine with capture_counts"
+        )
       global_features = obs["global"]
       active = global_features[:, 4] == 0
+      if collisions is not None:
+        if use_remaining_pieces:
+          pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
+          cap = pieces.astype(np.float32) / INITIAL_PIECES
+        else:
+          limit = config.quiet_draw_collision_limit
+          cap = (np.maximum(limit - collisions, 0) / limit).astype(np.float32)
+        obs["quiet_draw_cap"] = cap
       if not active.any():
         relative_winner = global_features[:, 5]
         winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
@@ -344,14 +561,17 @@ def collect(
         profile.mark("legal_generation")
       actions.fill(NO_ACTION)
 
-      if len(opponent_rows):
-        opponent_obs = subset_observation(obs, opponent_rows)
+      for index, policy in enumerate(policies) if len(opponent_rows) else ():
+        rows = opponent_rows[pool_slots[opponent_rows] == index] if opponent_pool else opponent_rows
+        if not len(rows):
+          continue
+        opponent_obs = subset_observation(obs, rows)
         if profile is not None:
           profile.mark("observation_packing")
-        opponent_ids, opponent_offsets = subset_legal(ids, offsets, opponent_rows)
+        opponent_ids, opponent_offsets = subset_legal(ids, offsets, rows)
         if profile is not None:
           profile.mark("legal_packing")
-        actions[opponent_rows] = opponent(opponent_obs, opponent_ids, opponent_offsets, rng)
+        actions[rows] = policy(opponent_obs, opponent_ids, opponent_offsets, rng)
         if profile is not None:
           profile.mark("teacher_or_opponent")
 
@@ -390,28 +610,51 @@ def collect(
           if profile is not None:
             profile.mark("teacher_or_opponent")
         else:
-          host_inputs = tensor_observation(learner_obs, "cpu")
+          host_inputs = tensor_observation(
+            learner_obs, "cpu", include_capture_counts=config.use_capture_counts
+          )
           host_legal = torch.from_numpy(legal)
           if profile is not None:
             profile.mark("observation_packing")
           inputs = {key: value.to(device, non_blocking=True) for key, value in host_inputs.items()}
           legal_tensor = host_legal.to(device, non_blocking=True)
+          if collisions is not None:
+            inputs["quiet_draw_cap"] = torch.from_numpy(learner_obs["quiet_draw_cap"]).to(device)
           if profile is not None:
             profile.mark(
               "h2d" if device.type == "cuda" else "observation_packing",
               synchronize=True,
             )
           outcome_logits = None
-          if config.architecture == "ataraxos":
-            logits, outcome_logits = model(inputs, legal_tensor, return_outcome_logits=True)
+          quiet_prediction = None
+          if collisions is not None:
+            logits, outcome_logits, quiet_value = training_forward(
+              model, inputs, legal_tensor, config, return_quiet_draw_value=True
+            )
+            quiet_prediction = quiet_value.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+          elif config.architecture == "ataraxos":
+            logits, outcome_logits = training_forward(
+              model, inputs, legal_tensor, config, return_outcome_logits=True
+            )
           else:
-            logits, _ = model(inputs, legal_tensor)
+            logits, _ = training_forward(model, inputs, legal_tensor, config)
           if profile is not None:
             profile.mark("learner_forward", synchronize=True)
           selected, indices, logprobs, behavior, outcome_probs = _sample_rollout(
-            logits, legal_tensor, legal, outcome_logits, config.target_kl > 0, profile
+            logits,
+            legal_tensor,
+            legal,
+            outcome_logits,
+            config.target_kl > 0,
+            quiet_prediction,
+            profile=profile,
           )
         actions[learner_rows] = selected
+        if not config.use_capture_counts and "capture_counts" in learner_obs:
+          # 教师或冻结对手仍读取完整观测，旧学员只保留自身训练所需的字段。
+          learner_obs = {
+            key: value for key, value in learner_obs.items() if key != "capture_counts"
+          }
         rollout.add(
           learner_obs,
           learner_ids,
@@ -427,6 +670,9 @@ def collect(
           profile.mark("record")
       if profile is not None:
         profile.mark("other")
+      if collisions is not None:
+        occupied = obs["cells"][environments, actions % CELLS, 1] >= 0
+        collisions += active & (actions >= 0) & occupied
       batch.step(actions, canonical=True)
       if profile is not None:
         profile.mark("batch_step")
@@ -437,7 +683,11 @@ def collect(
 
   if profile is not None:
     profile.mark("other")
-  rollout.finish(winner)
+  quiet_fraction = None
+  if collisions is not None:
+    quiet_draw = _quiet_draw_mask(global_features)
+    quiet_fraction = cap * quiet_draw
+  rollout.finish(winner, quiet_fraction)
   if profile is not None:
     profile.mark("record")
   stats = {
@@ -446,14 +696,42 @@ def collect(
     "samples": len(rollout),
     "draws": int(np.count_nonzero(winner < 0)),
   }
+  if collisions is not None:
+    stats.update(
+      collisions=int(collisions.sum()),
+      quiet_draws=int(np.count_nonzero(quiet_draw)),
+      zero_collision_quiet_draws=int(np.count_nonzero(quiet_draw & (collisions == 0))),
+      penalized_quiet_draws=int(np.count_nonzero(quiet_fraction > 0)),
+    )
+    if use_remaining_pieces:
+      stats["quiet_draw_remaining_pieces"] = int(pieces[quiet_draw].sum())
+    else:
+      limit = config.quiet_draw_collision_limit
+      stats["quiet_draw_deficit"] = int(np.maximum(limit - collisions[quiet_draw], 0).sum())
   if len(opponents) and not imitation:
     versus_opponent = winner[opponents]
-    stats["opponent"] = config.opponent
+    stats["opponent"] = "pool" if opponent_pool else config.opponent
     stats["opponent_games"] = len(opponents)
     stats["opponent_wins"] = int(
       np.count_nonzero((versus_opponent >= 0) & (versus_opponent != opponent_team[opponents]))
     )
     stats["opponent_draws"] = int(np.count_nonzero(versus_opponent < 0))
+    if opponent_pool:
+      stats["opponent_pool"] = list(config.opponent_pool)
+      for index in range(len(opponent_pool)):
+        rows = pool_slots == index
+        results = winner[rows]
+        games = len(results)
+        wins = int(np.count_nonzero((results >= 0) & (results != opponent_team[rows])))
+        draws = int(np.count_nonzero(results < 0))
+        stats.update(
+          {
+            f"opponent_{index}_games": games,
+            f"opponent_{index}_wins": wins,
+            f"opponent_{index}_draws": draws,
+            f"opponent_{index}_losses": games - wins - draws,
+          }
+        )
   if profile is not None:
     profile.mark("other")
   return rollout, stats
@@ -485,28 +763,44 @@ def estimate_advantages(model, rollout, minibatch, device, workers):
   return (advantages - mean) / max(std, 1e-6)
 
 
-def ataraxos_returns(rollout):
+def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
   """Bootstrap from the next decision of the same seat, or the terminal team outcome."""
-  terminal = np.eye(3, dtype=np.float32)[rollout.targets.astype(np.intp) + 1]
-  value_target = np.empty_like(terminal)
-  advantages = np.empty(len(terminal), dtype=np.float32)
+  value_target = np.eye(3, dtype=np.float32)[rollout.targets.astype(np.intp) + 1]
   size = int(rollout.trajectories.max()) + 1
   next_index = np.full(size, -1, dtype=np.intp)
-  scalar_return = np.empty_like(advantages)
   predicted = rollout.outcome_probs[:, 2] - rollout.outcome_probs[:, 0]
-  # 回溯同一席位的下一次决策，不能把相邻对手的决策当作后继状态。
-  for row in range(len(terminal) - 1, -1, -1):
-    trajectory = rollout.trajectories[row]
-    successor = next_index[trajectory]
-    if successor < 0:
-      value_target[row] = terminal[row]
-      scalar_return[row] = rollout.targets[row]
-    else:
-      value_target[row] = 0.2 * rollout.outcome_probs[successor] + 0.8 * value_target[successor]
-      scalar_return[row] = 0.5 * (predicted[successor] + scalar_return[successor])
-    advantages[row] = scalar_return[row] - predicted[row]
-    next_index[trajectory] = row
-  return advantages, value_target
+  scalar_return = rollout.targets.copy()
+  quiet_target = None
+  if quiet_draw_penalty:
+    predicted -= quiet_draw_penalty * rollout.quiet_draw_prediction
+    scalar_return -= quiet_draw_penalty * rollout.quiet_draw_fraction
+    quiet_target = rollout.quiet_draw_fraction.copy()
+    # 保持 NumPy 1 和 2 各自与标量递推一致的运算精度。
+    quiet_dtype = (np.float32(0) * 0.2).dtype
+  # 每帧内每局至多有一个决策，按帧反向处理仍只查询同席位的后继状态。
+  end = len(scalar_return)
+  frames = getattr(rollout, "frame_lengths", None)
+  if frames is None:
+    frames = np.ones(end, dtype=np.intp)
+  for length in reversed(frames):
+    start = end - length
+    trajectories = rollout.trajectories[start:end]
+    successor = next_index[trajectories]
+    has_successor = successor >= 0
+    rows = np.flatnonzero(has_successor) + start
+    successor = successor[has_successor]
+    value_target[rows] = 0.2 * rollout.outcome_probs[successor] + 0.8 * value_target[successor]
+    scalar_return[rows] = 0.5 * (predicted[successor] + scalar_return[successor])
+    if quiet_target is not None:
+      forecast = rollout.quiet_draw_prediction[successor].astype(quiet_dtype, copy=False)
+      future = quiet_target[successor].astype(quiet_dtype, copy=False)
+      quiet_target[rows] = 0.2 * forecast + 0.8 * future
+    next_index[trajectories] = np.arange(start, end)
+    end = start
+  advantages = scalar_return - predicted
+  if quiet_target is None:
+    return advantages, value_target
+  return advantages, value_target, quiet_target
 
 
 def ataraxos_training_rows(advantages, quantile, workers):
@@ -560,7 +854,9 @@ def optimize(
     group["lr"] = lr
   if not imitation:
     if categorical:
-      advantages, value_target = ataraxos_returns(rollout)
+      returns = ataraxos_returns(rollout, config.quiet_draw_penalty)
+      advantages, value_target = returns[:2]
+      quiet_target = returns[2] if config.quiet_draw_penalty else None
       rows_for_training = ataraxos_training_rows(advantages, config.advantage_quantile, workers)
     else:
       advantages = estimate_advantages(model, rollout, config.minibatch, device, workers)
@@ -581,7 +877,13 @@ def optimize(
       obs, legal = rollout.inputs(rows, device)
       actions = torch.from_numpy(rollout.indices[rows]).long().to(device)
       if categorical:
-        logits, values = learner(obs, legal, return_outcome_logits=True)
+        if config.quiet_draw_penalty:
+          logits, values, quiet_value = training_forward(
+            learner, obs, legal, config, return_quiet_draw_value=True
+          )
+          quiet_loss = F.mse_loss(quiet_value, torch.from_numpy(quiet_target[rows]).to(device))
+        else:
+          logits, values = training_forward(learner, obs, legal, config, return_outcome_logits=True)
         if imitation:
           target = F.one_hot(torch.from_numpy(rollout.targets[rows]).long().to(device) + 1, 3)
         else:
@@ -589,7 +891,7 @@ def optimize(
         value_loss = -(target * F.log_softmax(values, dim=1)).sum(dim=1).mean()
       else:
         target = torch.from_numpy(rollout.targets[rows]).to(device)
-        logits, values = learner(obs, legal)
+        logits, values = training_forward(learner, obs, legal, config)
         value_loss = F.mse_loss(values, target)
       logprobs = F.log_softmax(logits, dim=-1)
       selected = logprobs.gather(1, actions[:, None]).squeeze(1)
@@ -621,6 +923,8 @@ def optimize(
           loss = loss + 0.0 * value_loss
       else:
         loss = loss + (1.0 if categorical else 0.5) * value_loss + config.target_kl * kl_behavior
+        if config.quiet_draw_penalty:
+          loss = loss + quiet_loss
         if damping > 0:
           log_prior = source_uniform_log_prior(legal, probs.dtype)
           loss = loss + damping * (probs * (finite_logprobs - log_prior)).sum(1).mean()
@@ -654,10 +958,46 @@ def optimize(
 
 
 def validate_config(config, args):
+  device = torch.device(getattr(args, "device", "cpu"))
+  if config.precision not in ("fp32", "bf16"):
+    raise ValueError("precision must be fp32 or bf16")
+  if config.precision == "bf16" and (
+    config.architecture != "ataraxos"
+    or device.type != "cuda"
+    or not torch.cuda.is_bf16_supported(including_emulation=False)
+  ):
+    raise ValueError("bf16 requires Ataraxos on a CUDA GPU with native BF16 support")
+  if config.fused_adam and device.type != "cuda":
+    raise ValueError("fused Adam requires CUDA")
+  if type(config.use_capture_counts) is not bool:
+    raise ValueError("use_capture_counts must be a boolean")
+  if config.use_capture_counts and config.architecture != "ataraxos":
+    raise ValueError("capture counts require the Ataraxos move network")
+  if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces"):
+    raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
+  if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
+    raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
+  if config.quiet_draw_penalty and (config.architecture != "ataraxos" or config.imitation_updates):
+    raise ValueError("quiet-draw penalty requires Ataraxos PPO without imitation")
+  if config.cuda_judge_library and (
+    device.type != "cuda"
+    or not config.setup_policy
+    or config.random_setup_fraction
+    or config.greedy_fraction
+    or config.imitation_updates
+    or config.architecture != "ataraxos"
+    or config.quiet_draw_penalty_basis != "remaining-pieces"
+    or not config.quiet_draw_penalty
+  ):
+    raise ValueError("CUDA judge requires human setups and pure Ataraxos self-play")
+  if config.cuda_judge_library and not Path(config.cuda_judge_library).is_file():
+    raise ValueError(f"CUDA judge library not found: {config.cuda_judge_library}")
+  if config.cuda_judge_library and getattr(args, "profile_rollout_updates", 0):
+    raise ValueError("rollout stage profiling currently requires the CPU judge")
   if config.envs < 1 or config.width < 8 or config.history_limit < 0:
     raise ValueError("envs, width and history-limit must be at least 1, 8 and 0 respectively")
-  if config.history_limit > 256:
-    raise ValueError("history-limit is capped at 256 for the short-run trainer")
+  if config.history_limit > MAX_HISTORY:
+    raise ValueError(f"history-limit is capped at {MAX_HISTORY}")
   if config.architecture not in ("graph", "ataraxos"):
     raise ValueError("architecture must be graph or ataraxos")
   if config.architecture == "ataraxos" and (
@@ -679,6 +1019,15 @@ def validate_config(config, args):
     raise ValueError(f"unknown opponent or checkpoint: {config.opponent}")
   if config.setup_policy and not Path(config.setup_policy).is_file():
     raise ValueError(f"setup policy checkpoint not found: {config.setup_policy}")
+  if config.opponent_pool:
+    if config.opponent != Config.opponent:
+      raise ValueError("use either --opponent or --opponent-pool")
+    paths = [Path(path).resolve() for path in config.opponent_pool]
+    if len(set(paths)) != len(paths) or any(not path.is_file() for path in paths):
+      raise ValueError("opponent pool must contain distinct existing checkpoints")
+    games = round(config.envs * config.greedy_fraction)
+    if not games or games % (2 * len(paths)):
+      raise ValueError("frozen games per worker must divide evenly across pool members and teams")
   if config.minibatch < 1 or config.epochs < 1 or config.seed < 0:
     raise ValueError("minibatch and epochs must be positive, and seed nonnegative")
   if (
@@ -722,7 +1071,7 @@ def resolved_config(args, saved, warm=None):
   if saved is None and source_architecture == "ataraxos":
     settings.update(
       width=384,
-      history_limit=32,
+      history_limit=DEFAULT_ATARAXOS_HISTORY,
       minibatch=64,
       epochs=1,
       lr=1e-4,
@@ -730,9 +1079,12 @@ def resolved_config(args, saved, warm=None):
       entropy=0.0,
       target_kl=0.1,
       damping=0.05,
+      use_capture_counts=True,
     )
   if saved is not None:
     settings.update(saved["config"])
+    if settings["use_capture_counts"] != saved["model_config"].get("use_capture_counts", False):
+      raise ValueError("resume has inconsistent capture-count configuration")
   elif warm is not None:
     model = warm["model_config"]
     settings.update(
@@ -741,12 +1093,20 @@ def resolved_config(args, saved, warm=None):
       architecture=model.get("architecture", "graph"),
       transformer_depth=model.get("depth", 8),
       transformer_heads=model.get("heads", 8),
+      use_capture_counts=model.get("use_capture_counts", False),
     )
   for field in fields(Config):
     override = getattr(args, field.name, None)
     if override is None:
       continue
-    if saved is not None and override != settings[field.name]:
+    if field.name == "opponent_pool":
+      override = tuple(override)
+    retuned = getattr(args, "retune_batches", False) and field.name in (
+      "envs",
+      "minibatch",
+      "cuda_judge_library",
+    )
+    if saved is not None and override != settings[field.name] and not retuned:
       raise ValueError(f"resume would change {field.name}")
     settings[field.name] = override
   fork_opponent = getattr(args, "fork_opponent", None)
@@ -754,10 +1114,16 @@ def resolved_config(args, saved, warm=None):
     if saved is None or saved["update"] < settings["imitation_updates"]:
       raise ValueError("fork-opponent requires a checkpoint at or after the end of imitation")
     settings["opponent"] = fork_opponent
+    settings["opponent_pool"] = ()
   config = Config(**settings)
   validate_config(config, args)
-  if warm is not None and move_config(config) != warm["model_config"]:
-    raise ValueError("warm-start architecture must match the source checkpoint")
+  if warm is not None:
+    source_model = dict(warm["model_config"])
+    target_model = move_config(config)
+    source_counts = source_model.pop("use_capture_counts", False)
+    target_model.pop("use_capture_counts", None)
+    if source_model != target_model or (source_counts and not config.use_capture_counts):
+      raise ValueError("warm-start architecture must match the source checkpoint")
   return config
 
 
@@ -809,9 +1175,29 @@ def run_workers(args, workers):
   )
   rng = np.random.default_rng(seed)
   torch.manual_seed(seed)
-  model = make_move_network(**move_config(config)).to(device)
-  if saved is not None or warm is not None:
-    model.load_state_dict((saved if saved is not None else warm)["model"])
+  network = move_config(config)
+  if config.quiet_draw_penalty:
+    network.pop("architecture")
+    model = _AtaraxosQuietDrawNet(**network).to(device)
+  else:
+    model = make_move_network(**network).to(device)
+  if saved is not None:
+    model.load_state_dict(saved["model"])
+  elif warm is not None:
+    weights = warm["model"]
+    if config.use_capture_counts and not warm["model_config"].get("use_capture_counts", False):
+      # 保留旧网络所有参数，只为新增投影补上模型构造时的零权重。
+      projection = "capture_count_projection.weight"
+      if projection in weights:
+        raise ValueError("warm-start checkpoint has inconsistent capture-count weights")
+      weights = {**weights, projection: model.capture_count_projection.weight.detach()}
+    model.load_state_dict(weights)
+  if config.quiet_draw_penalty:
+    model.quiet_draw_value = torch.nn.Linear(config.width + 1, 1, device=device)
+    torch.nn.init.zeros_(model.quiet_draw_value.weight)
+    torch.nn.init.zeros_(model.quiet_draw_value.bias)
+    if saved is not None:
+      model.quiet_draw_value.load_state_dict(saved["quiet_draw_value"])
   learner = (
     DistributedDataParallel(
       model,
@@ -823,10 +1209,11 @@ def run_workers(args, workers):
     if workers.size > 1
     else model
   )
-  optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+  optimizer = torch.optim.Adam(model.parameters(), lr=config.lr, fused=config.fused_adam or None)
   update, plies = 0, 0
   # 教师和对手均使用统一接口，由策略自身声明历史长度。
   opponent = make_policy(config.opponent, device=device)
+  opponent_pool = tuple(make_policy(path, device=device) for path in config.opponent_pool)
   teacher = make_policy(config.teacher, device=device) if config.imitation_updates else None
   setup = None
   if config.setup_policy:
@@ -916,6 +1303,7 @@ def run_workers(args, workers):
           setup,
           teacher,
           profile,
+          opponent_pool,
         )
       except TimeBudgetReached:
         expired = 1
@@ -944,6 +1332,7 @@ def run_workers(args, workers):
           setup,
           teacher,
           profile,
+          opponent_pool,
         )
         sampled = time.monotonic()
         # A complete update must be checkpointable even if optimization
@@ -964,6 +1353,17 @@ def run_workers(args, workers):
     stats.update(
       zip(keys, workers.reduce([stats[key] for key in keys], dist.ReduceOp.SUM, torch.int64))
     )
+    if config.quiet_draw_penalty:
+      if config.quiet_draw_penalty_basis == "remaining-pieces":
+        fraction = stats["quiet_draw_remaining_pieces"] / INITIAL_PIECES
+      else:
+        stats["quiet_draw_collision_limit"] = config.quiet_draw_collision_limit
+        fraction = stats["quiet_draw_deficit"] / config.quiet_draw_collision_limit
+      stats.update(
+        quiet_draw_penalty=config.quiet_draw_penalty,
+        quiet_draw_penalty_basis=config.quiet_draw_penalty_basis,
+        quiet_draw_penalty_sum=config.quiet_draw_penalty * fraction,
+      )
     plies += stats["plies"]
     update = index
     snapshot = output / f"checkpoint_{index:04d}.pt" if index % args.checkpoint_every == 0 else None
@@ -1017,6 +1417,11 @@ def parse_args(argv=None):
     help="change only the PPO opponent in a new run from --resume",
   )
   parser.add_argument("--device", default="cpu")
+  parser.add_argument(
+    "--retune-batches",
+    action="store_true",
+    help="allow changing rollout batch, PPO minibatch and judge on resume",
+  )
   parser.add_argument("--threads", type=int, default=2)
   parser.add_argument(
     "--updates", type=int, default=8, help="additional complete-game updates, 0 for unlimited"
@@ -1051,11 +1456,36 @@ def parse_args(argv=None):
   )
   defaults = Config()
   for field in fields(Config):
+    if field.name == "opponent_pool":
+      parser.add_argument(
+        "--opponent-pool",
+        nargs="+",
+        metavar="CHECKPOINT",
+        help="evenly assign frozen games across checkpoints and teams",
+      )
+      continue
+    if field.name == "fused_adam":
+      parser.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=None)
+      continue
+    if field.name == "use_capture_counts":
+      parser.add_argument(
+        "--capture-counts",
+        dest=field.name,
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="use per-piece capture counts (default on for new Ataraxos training)",
+      )
+      continue
     default = getattr(defaults, field.name)
+    default_help = (
+      f"{default} (graph) or {DEFAULT_ATARAXOS_HISTORY} (Ataraxos, up to {MAX_HISTORY})"
+      if field.name == "history_limit"
+      else default
+    )
     parser.add_argument(
       f"--{field.name.replace('_', '-')}",
       type=type(default),
-      help=f"fresh-run default {default}; inherited on resume",
+      help=f"fresh-run default {default_help}. Inherited on resume.",
     )
   return parser.parse_args(argv)
 

@@ -81,11 +81,20 @@ def build_replay(record):
   ruleset = record.get("ruleset", RULESET)
   if ruleset != RULESET:
     raise ValueError(f"unsupported ruleset: {ruleset!r}")
+  immediate = record.get("immediate_no_move_elimination", False)
+  if type(immediate) is not bool:
+    raise ValueError("immediate_no_move_elimination must be a boolean")
+  last_flag_draw = record.get("last_flag_draw", False)
+  if type(last_flag_draw) is not bool:
+    raise ValueError("last_flag_draw must be a boolean")
   actions = record["actions"]
   if not isinstance(actions, list):
     raise ValueError("actions must be a list of absolute action IDs")
   if type(record["first"]) is not int or not 0 <= record["first"] < SEATS:
     raise ValueError("first must be a seat ID from 0 to 3")
+  direction = record.get("direction", 1)
+  if type(direction) is not int or direction not in (-1, 1):
+    raise ValueError("direction must be 1 or -1")
   metadata = record.get("metadata", {})
   if not isinstance(metadata, dict):
     raise ValueError("metadata must be an object")
@@ -96,7 +105,13 @@ def build_replay(record):
   if type(start) is not int or not 0 <= start <= len(actions):
     raise ValueError("metadata.initial_ply is outside the replay")
 
-  game = judge.game_from_layouts(record["layouts"], record["first"])
+  game = judge.game_from_layouts(
+    record["layouts"],
+    record["first"],
+    immediate_no_move_elimination=immediate,
+    direction=direction,
+    last_flag_draw=last_flag_draw,
+  )
   frames = [_frame(game)]
   for ply, action in enumerate(actions, 1):
     if type(action) is not int:
@@ -113,6 +128,9 @@ def build_replay(record):
     "subtitle": _text(metadata, "subtitle", "四暗 · 对家组队"),
     "teams": teams,
     "ruleset": ruleset,
+    "immediate_no_move_elimination": immediate,
+    "direction": direction,
+    "last_flag_draw": last_flag_draw,
     "initial_ply": start,
     "highlights": annotations(metadata, len(actions)),
     "board": {key: topology[key].tolist() for key in _BOARD_FIELDS},

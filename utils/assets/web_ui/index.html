@@ -21,6 +21,7 @@
           <div class="segmented" role="group" aria-label="对局模式">
             <button id="human-mode" type="button" aria-pressed="false">人机对弈</button>
             <button id="watch-mode" type="button" aria-pressed="true">模型互弈</button>
+            <button id="manual-mode" type="button" aria-pressed="false" hidden>手动录入</button>
             <button id="scenario-mode" type="button" aria-pressed="false" hidden>局面复盘</button>
           </div>
           <button class="primary" id="new-game" type="button" disabled>
@@ -90,6 +91,7 @@
                 <button id="next" type="button" disabled>
                   下一步 <span aria-hidden="true">→</span>
                 </button>
+                <button id="undo" type="button" hidden disabled>悔棋</button>
               </div>
               <label id="speed-label" class="speed muted"
                 >速度
@@ -133,7 +135,7 @@
               <span id="layout-label" class="muted"></span>
             </div>
             <div class="team-row">
-              <div class="team">
+              <div class="team" id="team-a-display">
                 <span
                   ><span class="seat-dots" aria-hidden="true"
                     ><i class="dot" data-seat="0"></i><i class="dot" data-seat="2"></i
@@ -141,7 +143,7 @@
                   北南</span
                 ><strong id="team-a">—</strong>
               </div>
-              <div class="team">
+              <div class="team" id="team-b-display">
                 <span
                   ><span class="seat-dots" aria-hidden="true"
                     ><i class="dot" data-seat="1"></i><i class="dot" data-seat="3"></i
@@ -227,6 +229,7 @@
           <select id="setup-mode">
             <option value="human">人机对弈</option>
             <option value="watch">模型互弈</option>
+            <option value="external" hidden disabled>手动录入</option>
           </select></label
         >
         <label id="seat-label"
@@ -238,15 +241,15 @@
             <option value="3">西方</option>
           </select></label
         >
-        <label
-          >北南队模型
-          <select id="north-south" required></select
-        ></label>
-        <label
-          >东西队模型
-          <select id="east-west" required></select
-        ></label>
-        <label
+        <label id="north-south-label">
+          <span id="north-south-caption">北南队模型</span>
+          <select id="north-south" required></select>
+        </label>
+        <label id="east-west-label">
+          <span id="east-west-caption">东西队模型</span>
+          <select id="east-west" required></select>
+        </label>
+        <label id="temperature-label"
           >模型出招
           <select id="temperature">
             <option value="1">按策略概率采样</option>
@@ -254,6 +257,41 @@
             <option value="0">只走最高概率</option>
           </select></label
         >
+        <section id="manual-setup" class="manual-setup" hidden aria-label="手动录入设置">
+          <div class="manual-order">
+            <label
+              >首手
+              <select id="first-seat">
+                <option value="0">北方</option>
+                <option value="1">东方</option>
+                <option value="2" selected>南方</option>
+                <option value="3">西方</option>
+              </select>
+            </label>
+            <label
+              >行棋顺序
+              <select id="direction">
+                <option value="1">顺时针</option>
+                <option value="-1">逆时针</option>
+              </select>
+            </label>
+          </div>
+          <details id="formation-editor">
+            <summary>编辑本席阵型</summary>
+            <p class="muted formation-help">
+              请核对本席与线上阵型。依次点选两枚棋子交换位置。军旗在大本营，地雷在后两排，炸弹避开前排。
+            </p>
+            <button id="sample-formation" type="button">重抽本席</button>
+            <p id="formation-status" class="muted" role="status"></p>
+            <div id="formation-grid" class="formation-grid" role="group" aria-label="前排到后排" hidden></div>
+            <details id="formation-paste">
+              <summary>粘贴阵型 JSON</summary>
+              <label class="muted" for="formation-json">按本席布阵顺序填入 25 个棋种编号。</label>
+              <textarea id="formation-json" rows="3" spellcheck="false" placeholder="[0, 1, …]"></textarea>
+              <button id="paste-formation" type="button" disabled>应用阵型</button>
+            </details>
+          </details>
+        </section>
         <div class="quiet-observation">
           <label for="setup-quiet-alpha">静默和棋观测 α</label>
           <div class="quiet-slider">
@@ -285,7 +323,50 @@
           </div>
           <p id="quiet-example" class="quiet-example muted numbers"></p>
         </div>
+        <p class="error" id="setup-error" role="alert" hidden></p>
         <button class="primary start" id="start" type="submit">开始对局</button>
+      </form>
+    </dialog>
+    <dialog id="move-report" aria-labelledby="move-report-title">
+      <form id="move-report-form" class="setup-form">
+        <div class="section-head">
+          <h2 id="move-report-title">记录线上走子</h2>
+          <button id="cancel-move-report" type="button" class="text-button">取消</button>
+        </div>
+        <p id="report-route" class="report-route"></p>
+        <p id="report-quiet" class="muted" hidden>未交战</p>
+        <label id="report-outcome-label">
+          碰子结果
+          <select id="report-outcome" required>
+            <option value="" disabled selected>选择线上战果</option>
+            <option value="1">进攻方存活</option>
+            <option value="2">防守方存活</option>
+            <option value="3">双方同归于尽</option>
+          </select>
+        </label>
+        <div class="report-details" id="report-collision" hidden>
+          <label id="report-capture-label" hidden>
+            <input id="report-capture" type="checkbox" /> 夺取防守方军旗
+          </label>
+          <div id="report-flags" class="report-flags"></div>
+        </div>
+        <details id="report-extra">
+          <summary>无棋可走退场或终局</summary>
+          <fieldset class="report-eliminations" id="report-eliminations">
+            <legend>无合法走法的退场席位</legend>
+          </fieldset>
+          <label class="report-winner">
+            线上终局
+            <select id="report-winner">
+              <option value="">按已录入结果推断</option>
+              <option value="-1">和棋</option>
+              <option value="0">北南队胜</option>
+              <option value="1">东西队胜</option>
+            </select>
+          </label>
+        </details>
+        <p id="report-error" class="error" role="alert" hidden></p>
+        <button class="primary start" id="submit-move-report" type="submit">确认记录</button>
       </form>
     </dialog>
     <dialog id="scenario-picker" aria-labelledby="scenario-picker-title">

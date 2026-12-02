@@ -7,6 +7,7 @@
 namespace {
 
 constexpr int threads = 128;
+static_assert(history_capacity <= threads);
 
 __device__ int relative_seat(int seat, int viewer) {
   return seat < seats ? (seat + seats - viewer) % seats : -1;
@@ -20,11 +21,16 @@ __device__ int relative_cell(int cell, const unsigned char *rotation) {
   return cell == no_cell ? -1 : rotation[cell];
 }
 
-__device__ void observe_cell(const DeviceGame &game, const DeviceBoard &board, int viewer, int cell,
-                             short *features, int *support) {
+template <class State>
+__device__ void observe_cell(const State &game, const DeviceBoard &board, int viewer, int cell,
+                             short *features, int *support, unsigned char *capture_counts) {
   const int absolute = board.rotation[viewer][cell];
   const int owner = game.owner[absolute];
   const bool empty = owner == no_cell;
+  if constexpr (seats == 4) {
+    if (capture_counts)
+      capture_counts[cell] = game.capture_counts[absolute];
+  }
   short *row = features + cell * 8;
   row[0] = board.terrain[cell];
   row[1] = relative_seat(owner, viewer);
@@ -67,7 +73,8 @@ __device__ void observe_event(const DeviceGame &game, const unsigned char *rotat
 // 观测按指定 viewer 旋转；合法动作始终按当前行动席旋转。
 __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topology, int limit,
                                int width, int requested_viewer, short *features, short *history,
-                               int *global, int *support, int *legal, int *counts, int *errors) {
+                               int *global, int *support, int *legal, int *counts, int *errors,
+                               unsigned char *capture_counts = nullptr) {
   using Scan = cub::BlockScan<int, threads>;
   __shared__ Scan::TempStorage scratch;
 
@@ -81,7 +88,8 @@ __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topol
   const auto *rotation = board.rotation[(seats - viewer) % seats];
 
   for (int cell = lane; cell < cells; cell += threads) {
-    observe_cell(game, board, viewer, cell, features + index * cells * 8, support + index * cells);
+    observe_cell(game, board, viewer, cell, features + index * cells * 8, support + index * cells,
+                 capture_counts ? capture_counts + index * cells : nullptr);
   }
   if (lane == 0) {
     int *state = global + index * 12;
@@ -160,7 +168,8 @@ __global__ void step_positions(DeviceGame *games, const DeviceBoard *topology, c
     atomicOr(errors, 2);
     return;
   }
-  apply_move(game, board, src, dst);
+  if (!apply_move(game, board, src, dst))
+    atomicOr(errors, 4);
 }
 
 } // namespace

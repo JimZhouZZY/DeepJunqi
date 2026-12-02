@@ -56,7 +56,7 @@ def select_rows(observation, ids, offsets, rows):
   return subset_observation(observation, rows), selected_ids, selected_offsets
 
 
-def tensor_observation(observation, device):
+def tensor_observation(observation, device, *, include_capture_counts=True):
   """Copy numeric observation arrays to the model device without expanding dtypes."""
   import torch
 
@@ -67,6 +67,8 @@ def tensor_observation(observation, device):
     tensors["piece_support"] = torch.as_tensor(
       np.asarray(observation["piece_support"], dtype=np.int32), device=device
     )
+  if include_capture_counts and "capture_counts" in observation:
+    tensors["capture_counts"] = torch.as_tensor(observation["capture_counts"], device=device)
   return tensors
 
 
@@ -121,6 +123,7 @@ class CheckpointPolicy:
     self.model, checkpoint, _ = load_move_model(path, self.device)
     self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
     self.model.requires_grad_(False)
+    self.requires_capture_counts = getattr(self.model, "use_capture_counts", False)
     self.generator = None if self.greedy else torch.Generator(device=self.device)
     model_history = self.model.history_length
     self.history_length = max(model_history, SEATS) if reversal_penalty else model_history
@@ -134,6 +137,8 @@ class CheckpointPolicy:
 
     if self.requires_piece_support and "piece_support" not in observation:
       raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
+    if self.requires_capture_counts and "capture_counts" not in observation:
+      raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with capture_counts")
     history = observation["history"]
     # 输入窗口按权重配置裁剪或左填充，时间顺序与真实事件计数保持一致。
     available = history.shape[1]
@@ -155,7 +160,9 @@ class CheckpointPolicy:
         )
     padded = pad_legal(ids, offsets)
     legal = torch.as_tensor(padded, device=self.device)
-    inputs = tensor_observation(policy_observation, self.device)
+    inputs = tensor_observation(
+      policy_observation, self.device, include_capture_counts=self.requires_capture_counts
+    )
     if distribution and self.requires_piece_support:
       logits, value = self.model(inputs, legal, return_outcome_logits=True)
     else:

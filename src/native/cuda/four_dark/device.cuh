@@ -3,7 +3,7 @@
 inline constexpr int cells = 129;
 inline constexpr int seats = 4;
 inline constexpr int kinds = 12;
-inline constexpr int history_capacity = 64;
+inline constexpr int history_capacity = 128;
 inline constexpr int no_cell = 255;
 
 namespace legal_detail {
@@ -13,8 +13,15 @@ inline constexpr int headquarters = 2;
 
 #include "../board.cuh"
 
+inline constexpr int layout_size = 25;
+inline constexpr int kind_count = kinds;
+struct DeviceBoard : BoardTopology {
+  unsigned char inventory[kinds];
+};
+
 struct DeviceGame {
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];
+  unsigned char capture_counts[cells], movable_witness[seats];
   unsigned short support[seats][cells];
   unsigned char remaining[seats][seats][kinds];
   unsigned char alive[seats], revealed_flags[seats], turn, first, done;

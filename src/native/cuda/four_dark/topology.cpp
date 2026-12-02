@@ -1,5 +1,5 @@
 #include "device.cuh"
-#include "engine/four_dark/board.hpp"
+#include "engine/four_dark/engine.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -8,6 +8,7 @@ namespace {
 
 static_assert(cells == junqi::kCells && seats == junqi::kSeats);
 static_assert(no_cell == junqi::kNoCell);
+static_assert(layout_size == junqi::kLayoutSize && kind_count == junqi::kKindCount);
 
 template <std::size_t Capacity>
 bool append_cells(unsigned char (&storage)[Capacity], int &used,
@@ -27,6 +28,7 @@ extern "C" int junqi_cuda_topology(DeviceBoard *output) {
     return 1;
   DeviceBoard result{};
   const auto &source = junqi::Board::get();
+  std::ranges::copy(junqi::kInventory, result.inventory);
   int road_count = 0;
   int rail_count = 0;
   int ray_count = 0;

@@ -6,7 +6,7 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 **双暗军棋**使用 12 行 5 列的棋盘，红黑双方各布置 25 枚棋子，轮流行动。夺得军旗或使对方无棋可走即胜。同一局面第三次出现、连续 200 个半回合无交战或对局达到 1000 个半回合时判和。[双暗规则与接口](docs/two-dark.md)
 
-**四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，同队两席均退场即负。连续 70 步无碰撞判和。[四暗规则](docs/rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
+**四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
 ## 项目架构
 
@@ -22,7 +22,7 @@ flowchart TD
   subgraph gpu["CUDA 批量裁判 · src/native/cuda"]
     gfour["four_dark/ · 四席组队"]
     gtwo["two_dark/ · 红黑对弈"]
-    shared["board.cuh 棋盘结构 · legal.cuh 合法走法<br/>support.cuh 身份约束 · rollout.cuh 观测与批量推进"]
+    shared["board.cuh 棋盘结构 · legal.cuh 合法走法<br/>rollout.cuh 观测与批量推进"]
     gfour & gtwo --> shared
   end
   api -->|four-dark-v1| four
@@ -30,19 +30,19 @@ flowchart TD
   api -->|CudaBatch| gfour & gtwo
 ```
 
-每个 CUDA 玩法目录内，`topology.cpp` 从本玩法的 CPU 棋盘导出拓扑，`device.cuh` 定义状态布局，`step.cuh` 结算回合，`rollout.cu` 提供初始化和批量调用入口。四暗正式训练使用 CPU 裁判；双暗正式训练使用 CUDA 裁判。
+每个 CUDA 玩法目录内，`topology.cpp` 从本玩法的 CPU 棋盘导出拓扑，`device.cuh` 定义状态布局，`step.cuh` 结算回合，`rollout.cu` 提供初始化和批量调用入口。四暗训练可选 CPU 裁判或 CUDA 整局采样，双暗训练用 CUDA 裁判分段采样。
 
 ```mermaid
 flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / replay.py / assets/ · 四暗对弈与复盘<br/>two_dark_page/ · 双暗手动对弈、阵型库、评测与看板"]
-    ops["import_layouts.py · 阵型导入<br/>monitor.py / titan/ · 训练监控"]
+    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>monitor.py / titan/ / eit/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
     joint["joint_train.py · 双暗联合训练"]
-    move["move_train.py · 行棋训练"]
+    move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
     agent["agent.py · 策略装配、输入适配与权重推理"]
     nets["networks.py · 行棋与布阵网络"]
@@ -157,6 +157,8 @@ python -m junqi.arena --ruleset four-dark-v1 play --north-south strong --east-we
 python -m utils.replay runs/demo/game.json -o runs/demo/game.html
 ```
 
+网页的「手动录入」支持指定自己的席位、阵型、先手和行棋方向，按实战结果逐手记录与悔棋。[工作台说明](docs/workbench.md)
+
 也可以直接打开仓库的示范棋谱，或用相同命令将其导出为 HTML。[示范棋谱](utils/assets/replays/ai-vs-random.json)
 
 ### 训练：行棋 & 布阵
@@ -168,7 +170,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train -
 python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
 ```
 
-`metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态。要使用 Ataraxos 行棋网络，选择 `--architecture ataraxos`。
+`metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态。要使用 Ataraxos 行棋网络，选择 `--architecture ataraxos`。四暗新训练默认读取 64 步历史和各棋子的累计吃子数。EIT 八卡配置、CUDA 采样、静默和棋奖励与冻结对手评测见[四暗 CUDA 训练](docs/cuda-rollout.md)。
 
 ```sh
 python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
@@ -186,7 +188,7 @@ python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --chec
 python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.pt --opponent random --device cpu --pairs 4 --seed 42 --diagnostics
 ```
 
-四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋与折返统计。候选和对手均可使用权重路径或内置策略名。
+四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋局数与最长静默段的中位数。候选和对手均可使用权重路径或内置策略名。
 
 ## Elo 联赛分
 
@@ -236,4 +238,4 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | [双人教师预训练](docs/two-dark-warmstart.md) | 固定布局实验的模仿及热启动命令 |
 | [双人手动对弈](docs/human-adapter.md) | 布阵、战果录入、模型建议与复盘 |
 | [Elo 评测方法](docs/elo.md) | 两种玩法的换边赛程、评分基准与复核 |
-| [CUDA 采样原型](docs/cuda-rollout.md) | 构建、CPU 裁判一致性验证与测速 |
+| [CUDA 采样与训练](docs/cuda-rollout.md) | 构建、裁判一致性验证、EIT 自博弈与冻结对手评测 |

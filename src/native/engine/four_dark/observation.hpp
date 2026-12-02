@@ -7,7 +7,7 @@ namespace junqi {
 inline constexpr std::size_t kCellFeatures = 8;
 inline constexpr std::size_t kEventFeatures = 10;
 inline constexpr std::size_t kGlobalFeatures = 12;
-inline constexpr std::size_t kMaxHistory = 4096;
+inline constexpr std::size_t kMaxHistory = 128;
 
 // PlayerView contains the facts that may be exposed to the policy for one seat.
 struct VisibleCell {
@@ -17,6 +17,7 @@ struct VisibleCell {
   bool has_moved{};
   bool known_engineer{};
   std::uint16_t piece_support{};
+  std::uint8_t capture_count{};
 };
 
 struct PlayerView {
@@ -40,6 +41,7 @@ struct Observation {
   std::vector<std::int16_t> history;
   std::array<std::int32_t, kGlobalFeatures> global;
   PieceSupport piece_support;
+  CaptureCounts capture_counts;
   bool operator==(const Observation &) const = default;
 };
 
@@ -57,7 +59,8 @@ struct PublicPosition {
 
 PublicProbabilities
 position_probabilities(std::span<const std::int16_t, kCells * kCellFeatures> cells,
-                       std::span<const std::uint16_t> support = {});
+                       std::span<const std::uint16_t> support = {},
+                       const SeatInventory &remaining = kFullInventory);
 PublicPosition public_position(std::span<const std::int16_t, kCells * kCellFeatures> cells,
                                const PublicProbabilities &probabilities,
                                std::span<const std::int16_t> history);

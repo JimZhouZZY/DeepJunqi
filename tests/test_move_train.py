@@ -13,8 +13,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, checkpoint, move_train
-from junqi.agent import subset_legal
+from junqi import CELLS, RULESET, checkpoint, move_train
+from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
   ataraxos_returns,
@@ -26,6 +26,16 @@ from junqi.move_train import (
 
 
 class TrainingTests(unittest.TestCase):
+  def test_ataraxos_fresh_history_default_and_explicit_limit(self):
+    command = ["move_train", "--output-dir", "unused", "--architecture", "ataraxos"]
+    for overrides, expected in (([], 64), (["--history-limit", "128"], 128)):
+      with patch.object(sys, "argv", command + overrides):
+        config = resolved_config(move_train.parse_args(), saved=None)
+      self.assertEqual(config.history_limit, expected)
+      self.assertTrue(config.use_capture_counts)
+    with patch.object(sys, "argv", command + ["--no-capture-counts"]):
+      self.assertFalse(resolved_config(move_train.parse_args(), saved=None).use_capture_counts)
+
   def test_team_targets_are_from_acting_seat_even_if_eliminated(self):
     # Seat 2 could already be eliminated by game 0's final move. Its earlier
     # decisions have the same target as seat 0's, since their team won.
@@ -61,6 +71,139 @@ class TrainingTests(unittest.TestCase):
     np.testing.assert_allclose(
       value, [[0.02, 0.08, 0.9], [1, 0, 0], [0, 0, 1], [0, 0, 1]], atol=1e-6
     )
+
+  def test_simultaneous_elimination_at_quiet_limit_has_no_training_penalty(self):
+    state = np.zeros((3, 12), dtype=np.int32)
+    state[:, 3:6] = [70, 1, -1]
+    state[0, 6:10] = 1
+    state[2, 4] = 0
+    np.testing.assert_array_equal(move_train._quiet_draw_mask(state), [True, False, False])
+
+  def test_quiet_draw_returns_penalize_both_teams_without_changing_draw_label(self):
+    from types import SimpleNamespace
+
+    rollout = SimpleNamespace(
+      targets=np.zeros(4, dtype=np.float32),
+      trajectories=np.array([0, 1, 4, 0]),
+      frame_lengths=[1, 2, 1],
+      outcome_probs=np.tile(np.array([0.2, 0.6, 0.2], dtype=np.float32), (4, 1)),
+      quiet_draw_prediction=np.array([0.1, 0.3, 0.0, 0.2], dtype=np.float32),
+      quiet_draw_fraction=np.array([0.8, 0.8, 0.0, 0.8], dtype=np.float32),
+    )
+    advantage, value, quiet = ataraxos_returns(rollout, 0.5)
+    np.testing.assert_allclose(advantage, [-0.2, -0.25, 0, -0.3], atol=1e-6)
+    np.testing.assert_allclose(
+      value, [[0.04, 0.92, 0.04], [0, 1, 0], [0, 1, 0], [0, 1, 0]], atol=1e-6
+    )
+    np.testing.assert_allclose(quiet, [0.68, 0.8, 0, 0.8], atol=1e-6)
+
+  def test_quiet_draw_training_checkpoint_can_resume_and_load_as_policy(self):
+    from argparse import Namespace
+
+    from junqi.agent import make_policy
+
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      output = Path(tmp)
+      args = Namespace(
+        output_dir=output,
+        resume=None,
+        updates=1,
+        max_seconds=None,
+        checkpoint_every=1,
+        snapshot_weights_only=True,
+        device="cpu",
+        threads=1,
+        envs=2,
+        architecture="ataraxos",
+        width=8,
+        history_limit=4,
+        transformer_depth=1,
+        transformer_heads=2,
+        greedy_fraction=0.0,
+        quiet_draw_penalty=0.5,
+        quiet_draw_penalty_basis="remaining-pieces",
+        minibatch=128,
+        seed=23,
+      )
+      run(args)
+      latest = output / "latest.pt"
+      snapshot = output / "checkpoint_0001.pt"
+      saved = checkpoint.read_checkpoint(latest)
+      weights = checkpoint.read_checkpoint(snapshot)
+      self.assertIn("quiet_draw_value", saved)
+      self.assertNotIn("quiet_draw_value", weights)
+      self.assertFalse(any(key.startswith("quiet_draw_value.") for key in saved["model"]))
+      policy = make_policy(snapshot)
+      self.assertEqual(policy.history_length, 4)
+      self.assertTrue(policy.requires_capture_counts)
+      self.assertTrue(saved["model_config"]["use_capture_counts"])
+      self.assertTrue(torch.any(weights["model"]["capture_count_projection.weight"] != 0))
+      args.resume = latest
+      run(args)
+      self.assertEqual(checkpoint.read_checkpoint(latest)["update"], 2)
+      args.use_capture_counts = False
+      with self.assertRaisesRegex(ValueError, "resume would change use_capture_counts"):
+        run(args)
+      rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+      for row in rows:
+        self.assertEqual(row["games"], 2)
+        self.assertEqual(row["samples"], row["plies"])
+        self.assertAlmostEqual(
+          row["quiet_draw_penalty_sum"], row["quiet_draw_remaining_pieces"] / 200
+        )
+
+  def test_legacy_warm_start_only_upgrades_capture_counts_by_explicit_request(self):
+    from argparse import Namespace
+
+    model_config = dict(architecture="ataraxos", width=8, history_length=4, depth=1, heads=2)
+    network = make_move_network(**model_config)
+    legacy_weights = network.state_dict()
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      root = Path(tmp)
+      source = root / "legacy.pt"
+      checkpoint.atomic_save(
+        {
+          "version": checkpoint.CHECKPOINT_VERSION,
+          "ruleset": RULESET,
+          "update": 47,
+          "plies": 15000,
+          "model_config": model_config,
+          "model": legacy_weights,
+        },
+        source,
+      )
+      stop = root / "stop"
+      stop.touch()
+      for requested in (None, True):
+        output = root / ("upgraded" if requested else "legacy-warm")
+        args = Namespace(
+          output_dir=output,
+          resume=None,
+          warm_start=source,
+          use_capture_counts=requested,
+          updates=1,
+          max_seconds=None,
+          stop_file=stop,
+          checkpoint_every=1,
+          device="cpu",
+          threads=1,
+        )
+        run(args)
+        current = checkpoint.read_checkpoint(output / "latest.pt")
+        self.assertEqual(current["update"], 0)
+        self.assertEqual(current["optimizer"]["state"], {})
+        projection = "capture_count_projection.weight"
+        if requested:
+          self.assertTrue(current["model_config"]["use_capture_counts"])
+          self.assertTrue(torch.all(current["model"].pop(projection) == 0))
+          with self.assertRaisesRegex(ValueError, "warm-start architecture must match"):
+            args.use_capture_counts = False
+            resolved_config(args, None, warm=current)
+        else:
+          self.assertNotIn("use_capture_counts", current["model_config"])
+        self.assertEqual(current["model"].keys(), legacy_weights.keys())
+        for key, original in legacy_weights.items():
+          torch.testing.assert_close(current["model"][key], original, rtol=0, atol=0)
 
   @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
   def test_distributed_resume_reproduces_two_rank_updates(self):

@@ -13,6 +13,7 @@ inline constexpr int headquarters = 3;
 } // namespace legal_detail
 
 #include "../board.cuh"
+using DeviceBoard = BoardTopology;
 
 struct DeviceGame {
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];

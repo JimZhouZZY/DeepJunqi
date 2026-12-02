@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
+import junqi_four_dark
 import junqi_two_dark as two_dark
 import numpy as np
 from junqi_four_dark import (
@@ -123,7 +124,13 @@ __all__ = [
 ]
 
 
-HISTORY_CAPACITY = 64
+reported_game = junqi_four_dark._reported_game
+reported_actions = junqi_four_dark._reported_actions
+report_step = junqi_four_dark._report_step
+__all__ += ["reported_game", "reported_actions", "report_step"]
+
+HISTORY_CAPACITY = 128
+DEFAULT_LEGAL_WIDTH = 640
 _P = ctypes.c_void_p
 _I = ctypes.c_int
 
@@ -145,6 +152,15 @@ def load_rollout_library(path, prefix):
     function = getattr(lib, prefix + name)
     function.restype = result
     function.argtypes = args
+  if prefix == "junqi_cuda_":
+    if hasattr(lib, prefix + "read_with_capture_counts"):
+      reader = getattr(lib, prefix + "read_with_capture_counts")
+      reader.restype = _I
+      reader.argtypes = [*symbols["read"][1], _P]
+    if hasattr(lib, prefix + "history_capacity"):
+      query = getattr(lib, prefix + "history_capacity")
+      query.restype = _I
+      query.argtypes = []
   return lib
 
 
@@ -197,7 +213,7 @@ class CudaBatch:
     first=None,
     *,
     history_limit=32,
-    legal_width=512,
+    legal_width=None,
     device="cuda",
     library=None,
     ruleset=RULESET,
@@ -211,6 +227,8 @@ class CudaBatch:
 
     layouts, first = _batch_openings(layouts, first, dimensions)
     self.size = len(layouts)
+    if legal_width is None:
+      legal_width = 512 if two else DEFAULT_LEGAL_WIDTH
     if not 0 <= history_limit <= HISTORY_CAPACITY or not 1 <= legal_width <= cells * cells:
       raise ValueError("history limit out of range or invalid legal width")
     device = torch.device(device)
@@ -226,7 +244,12 @@ class CudaBatch:
     self.lib = load_rollout_library(
       library if library is not None else rollout_library_path(ruleset), prefix
     )
-    self._read = getattr(self.lib, prefix + "read")
+    # 早期共享库没有容量查询和吃子计数接口，历史环为 64 步。
+    query = getattr(self.lib, prefix + "history_capacity", None)
+    if history_limit > (query() if query else 64):
+      raise ValueError("history limit exceeds the loaded CUDA judge capacity")
+    count_reader = getattr(self.lib, prefix + "read_with_capture_counts", None)
+    self._read = count_reader or getattr(self.lib, prefix + "read")
     self._step = getattr(self.lib, prefix + "step")
 
     board = np.zeros(getattr(self.lib, prefix + "board_size")(), dtype=np.uint8)
@@ -242,6 +265,10 @@ class CudaBatch:
       "global": torch.empty((self.size, 12), dtype=torch.int32, device=self.device),
       "piece_support": torch.empty((self.size, cells), dtype=torch.int32, device=self.device),
     }
+    if count_reader is not None:
+      self.observation["capture_counts"] = torch.empty(
+        (self.size, cells), dtype=torch.uint8, device=self.device
+      )
     self.legal = torch.empty((self.size, legal_width), dtype=torch.int32, device=self.device)
     self.counts = torch.empty(self.size, dtype=torch.int32, device=self.device)
     device_layouts = self._upload(layouts)
@@ -297,6 +324,7 @@ class CudaBatch:
           self.counts.data_ptr(),
           self.errors.data_ptr(),
           stream,
+          *([obs["capture_counts"].data_ptr()] if "capture_counts" in obs else []),
         ),
         "observe and enumerate",
       )
@@ -338,6 +366,8 @@ class CudaBatch:
       raise RuntimeError("CUDA rollout legal buffer overflowed. Increase legal_width.")
     if errors & 2:
       raise RuntimeError("CUDA rollout received an illegal action.")
+    if self.ruleset == RULESET and errors & 4:
+      raise RuntimeError("CUDA rollout piece identities contradict the public evidence.")
     if errors:
       raise RuntimeError(f"CUDA rollout error {errors}")
 

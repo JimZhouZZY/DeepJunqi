@@ -1,7 +1,7 @@
 #pragma once
 
 // 席数和格数由各玩法的 device.cuh 给出，与 CPU 导出的内存布局保持一致。
-struct DeviceBoard {
+struct BoardTopology {
   unsigned char terrain[cells];
   short x[cells], y[cells];
   unsigned char rotation[seats][cells], deployment[seats][25];
