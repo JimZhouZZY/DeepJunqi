@@ -1740,15 +1740,11 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
   old_logprob_rows, outcome_prob_rows, behavior_rows = [], [], []
   trajectory_rows, terminal_relative_rows, rollout_groups = [], [], []
   total_steps = 0
-  pending_read = None
   rollout_limit = min(config.max_plies, 2 * config.train_every_per_player)
   with torch.inference_mode():
+    observation, legal, counts = batch.read()
+    started_active = observation["global"][:, 4] == 0
     for rollout_step in range(rollout_limit):
-      if pending_read is None:
-        observation, legal, counts = batch.read()
-      else:
-        observation, legal, counts = pending_read
-        pending_read = None
       active = observation["global"][:, 4] == 0
       if not bool(active.any()):
         break
@@ -1786,9 +1782,9 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
       actions = legal.gather(1, selected[:, None]).squeeze(1)
       actions = torch.where(active, actions, torch.full_like(actions, -1))
       batch.step(actions)
-      pending_read = batch.read()
+      observation, legal, counts = batch.read()
       total_steps += int(active.sum())
-  final_observation, final_legal, _ = pending_read if pending_read is not None else batch.read()
+  final_observation, final_legal = observation, legal
   batch.check()
   if observations:
     observations = {key: torch.cat([row[key] for row in observations]) for key in observations[0]}
@@ -1812,12 +1808,13 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
   final_global = final_observation["global"].clone()
   finished_games = final_global[:, 4] != 0
   terminal_games = finished_games & (final_global[:, 5] >= 0)
-  opponent_games = opponent_team >= 0
+  # 同一局可以跨越多个片段，只在它从进行中转为终局的片段计数。
+  opponent_games = (opponent_team >= 0) & started_active & finished_games
   opponent_relative = torch.remainder(
     opponent_team + torch.as_tensor(first, device=device, dtype=torch.int32), 2
   )
-  opponent_wins = opponent_games & terminal_games & (final_global[:, 5] == opponent_relative)
-  opponent_draws = opponent_games & finished_games & (final_global[:, 5] < 0)
+  opponent_wins = opponent_games & (final_global[:, 5] == opponent_relative)
+  opponent_draws = opponent_games & (final_global[:, 5] < 0)
   opponent_stats = {
     "opponent_games": int(opponent_games.sum()),
     "opponent_wins": int(opponent_wins.sum()),
