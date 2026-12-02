@@ -13,7 +13,7 @@
     "state_schema": "1328ecbaba2344fb15a7804ba1930dc33f3cb8157f16f931cf7528c607e7f9ab",
     "parameter_order": "354a152674d4f09d982dde01c4718742df7b1812e134ada66d3e0d801e3f3c12",
     "signatures": {
-      "__init__": "(self, *, width=384, history_length=64, depth=8, heads=8)",
+      "__init__": "(self, *, width=384, history_length=64, depth=8, heads=8, use_capture_counts=False)",
       "forward": "(self, observation, legal_ids, *, return_outcome_logits=False)",
       "forward_distribution": "(self, observation, legal_ids)"
     }

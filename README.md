@@ -38,7 +38,7 @@ flowchart TB
     gpu_collection["gpu_collection.py<br/>CUDA 自博弈、轨迹收集"]
     cuda["cuda_rollout.py<br/>CudaBatch、stream 与借用设备缓冲"]
     setup_train["setup_train.py<br/>神经网络和表格布阵训练"]
-    arena["arena.py<br/>单局与批量对弈、棋谱生成<br/>配对换边、置信区间与折返诊断"]
+    arena["arena.py<br/>单局与批量对弈、棋谱生成<br/>配对换边、置信区间与静默和棋"]
 
     api & judge --> bindings
     networks --> api

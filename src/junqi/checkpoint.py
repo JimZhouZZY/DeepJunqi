@@ -126,6 +126,8 @@ def move_config(config):
     settings.update(
       architecture="ataraxos", depth=config.transformer_depth, heads=config.transformer_heads
     )
+    if config.use_capture_counts:
+      settings["use_capture_counts"] = True
   return settings
 
 

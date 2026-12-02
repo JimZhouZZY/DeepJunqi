@@ -69,6 +69,7 @@ class Config:
   architecture: str = "graph"
   transformer_depth: int = 8
   transformer_heads: int = 8
+  use_capture_counts: bool = False
   advantage_quantile: float = 0.75
   random_setup_fraction: float = 0.0
   precision: str = "fp32"
@@ -380,6 +381,10 @@ def collect(
         profile.mark("observe")
       if config.architecture == "ataraxos" and "piece_support" not in obs:
         raise RuntimeError("Ataraxos training requires the rebuilt Junqi engine with piece_support")
+      if config.use_capture_counts and "capture_counts" not in obs:
+        raise RuntimeError(
+          "Ataraxos training requires the rebuilt Junqi engine with capture_counts"
+        )
       global_features = obs["global"]
       active = global_features[:, 4] == 0
       if collisions is not None:
@@ -454,7 +459,9 @@ def collect(
           if profile is not None:
             profile.mark("teacher_or_opponent")
         else:
-          host_inputs = tensor_observation(learner_obs, "cpu")
+          host_inputs = tensor_observation(
+            learner_obs, "cpu", include_capture_counts=config.use_capture_counts
+          )
           host_legal = torch.from_numpy(legal)
           if profile is not None:
             profile.mark("observation_packing")
@@ -492,6 +499,11 @@ def collect(
             profile=profile,
           )
         actions[learner_rows] = selected
+        if not config.use_capture_counts and "capture_counts" in learner_obs:
+          # 教师或冻结对手仍读取完整观测，旧学员只保留自身训练所需的字段。
+          learner_obs = {
+            key: value for key, value in learner_obs.items() if key != "capture_counts"
+          }
         rollout.add(
           learner_obs,
           learner_ids,
@@ -806,6 +818,10 @@ def validate_config(config, args):
     raise ValueError("bf16 requires Ataraxos on a CUDA GPU with native BF16 support")
   if config.fused_adam and device.type != "cuda":
     raise ValueError("fused Adam requires CUDA")
+  if type(config.use_capture_counts) is not bool:
+    raise ValueError("use_capture_counts must be a boolean")
+  if config.use_capture_counts and config.architecture != "ataraxos":
+    raise ValueError("capture counts require the Ataraxos move network")
   if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces"):
     raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
@@ -912,9 +928,12 @@ def resolved_config(args, saved, warm=None):
       entropy=0.0,
       target_kl=0.1,
       damping=0.05,
+      use_capture_counts=True,
     )
   if saved is not None:
     settings.update(saved["config"])
+    if settings["use_capture_counts"] != saved["model_config"].get("use_capture_counts", False):
+      raise ValueError("resume has inconsistent capture-count configuration")
   elif warm is not None:
     model = warm["model_config"]
     settings.update(
@@ -923,6 +942,7 @@ def resolved_config(args, saved, warm=None):
       architecture=model.get("architecture", "graph"),
       transformer_depth=model.get("depth", 8),
       transformer_heads=model.get("heads", 8),
+      use_capture_counts=model.get("use_capture_counts", False),
     )
   for field in fields(Config):
     override = getattr(args, field.name, None)
@@ -946,8 +966,13 @@ def resolved_config(args, saved, warm=None):
     settings["opponent_pool"] = ()
   config = Config(**settings)
   validate_config(config, args)
-  if warm is not None and move_config(config) != warm["model_config"]:
-    raise ValueError("warm-start architecture must match the source checkpoint")
+  if warm is not None:
+    source_model = dict(warm["model_config"])
+    target_model = move_config(config)
+    source_counts = source_model.pop("use_capture_counts", False)
+    target_model.pop("use_capture_counts", None)
+    if source_model != target_model or (source_counts and not config.use_capture_counts):
+      raise ValueError("warm-start architecture must match the source checkpoint")
   return config
 
 
@@ -1005,8 +1030,17 @@ def run_workers(args, workers):
     model = _AtaraxosQuietDrawNet(**network).to(device)
   else:
     model = make_move_network(**network).to(device)
-  if saved is not None or warm is not None:
-    model.load_state_dict((saved if saved is not None else warm)["model"])
+  if saved is not None:
+    model.load_state_dict(saved["model"])
+  elif warm is not None:
+    weights = warm["model"]
+    if config.use_capture_counts and not warm["model_config"].get("use_capture_counts", False):
+      # 保留旧网络所有参数，只为新增投影补上模型构造时的零权重。
+      projection = "capture_count_projection.weight"
+      if projection in weights:
+        raise ValueError("warm-start checkpoint has inconsistent capture-count weights")
+      weights = {**weights, projection: model.capture_count_projection.weight.detach()}
+    model.load_state_dict(weights)
   if config.quiet_draw_penalty:
     model.quiet_draw_value = torch.nn.Linear(config.width + 1, 1, device=device)
     torch.nn.init.zeros_(model.quiet_draw_value.weight)
@@ -1281,6 +1315,15 @@ def parse_args():
       continue
     if field.name == "fused_adam":
       parser.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=None)
+      continue
+    if field.name == "use_capture_counts":
+      parser.add_argument(
+        "--capture-counts",
+        dest=field.name,
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="use per-piece capture counts (default on for new Ataraxos training)",
+      )
       continue
     default = getattr(defaults, field.name)
     default_help = (

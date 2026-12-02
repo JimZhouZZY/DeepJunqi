@@ -17,6 +17,7 @@ OBSERVATION_DTYPES = {
   "history": torch.int16,
   "global": torch.int32,
   "piece_support": torch.int32,
+  "capture_counts": torch.uint8,
 }
 
 
@@ -114,6 +115,8 @@ def compare_position(device_batch, cases, games, tick, history_limit, legal_widt
       f"{view_label} legal_ids", actual_legal, legal, torch.int32, device, tick, cases, games
     )
     for key, dtype in OBSERVATION_DTYPES.items():
+      if key == "capture_counts" and key not in observation:
+        continue
       expected = np.stack([view[key] for view in cpu_views])
       compare_tensor(
         f"{view_label} {key}", observation[key], expected, dtype, device, tick, cases, games
@@ -243,6 +246,7 @@ def run_parity(args, device, batch_type):
     "mixed_terminal_ticks": mixed_terminal_ticks,
     "position_checks": position_checks,
     "observation_checks": (SEATS + 1) * position_checks,
+    "compared_capture_counts": "capture_counts" in device_batch.observation,
     "hidden_information_pairs": 1,
     "move_outcomes": dict(
       zip(("quiet", "attacker_wins", "defender_wins", "both_removed"), outcomes.tolist())

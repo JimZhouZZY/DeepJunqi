@@ -24,6 +24,7 @@ struct DeviceEvent {
 
 struct DeviceGame {
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];
+  unsigned char capture_counts[cells];
   unsigned short support[seats][cells];
   unsigned char remaining[seats][seats][kind_count];
   unsigned char movable_witness[seats];

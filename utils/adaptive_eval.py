@@ -1,11 +1,11 @@
-"""评测依次发布的行棋权重，达到胜率门槛后固定同版本网络作为对手。"""
+"""评测依次发布的行棋权重，达到得分门槛后固定同版本网络作为对手。"""
 
 import argparse
 import json
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from multiprocessing import get_context
 from pathlib import Path
 from time import perf_counter
@@ -20,6 +20,7 @@ from utils.elo import file_hash
 
 SHANGHAI = timezone(timedelta(hours=8))
 STABLE_SNAPSHOTS = 3
+SCORE_THRESHOLD = Fraction(4, 5)
 STRONG = "strong"
 
 
@@ -35,32 +36,62 @@ def _snapshot_update(path):
   return int(path.stem.removeprefix("checkpoint_"))
 
 
-def _consecutive_wins(reports):
+def _strong_score_streaks(reports):
   consecutive = 0
-  for row in reversed(reports):
-    # 胜负之外的和棋不计入胜场，恰好 90% 也不能晋级。
-    if row["opponent"] != STRONG or row["wins"] * 10 <= row["games"] * 9:
-      break
-    consecutive += 1
-  return consecutive
+  for row in reports:
+    # 用赛果计数比较，和棋计半分，恰好 80% 不达标。
+    score = Fraction(2 * row["wins"] + row["draws"], 2 * row["games"])
+    consecutive = consecutive + 1 if row["opponent"] == STRONG and score > SCORE_THRESHOLD else 0
+    yield consecutive
 
 
 def _freeze_opponent(reports, snapshots, directory):
-  # 用完整报告推导切换点，进程崩溃后重做此步骤也会得到同一个对手。
-  for row in reports:
-    if row["strong_win_streak"] == STABLE_SNAPSHOTS:
-      name = row["candidate"]
-      frozen = directory / "frozen" / Path(name).name
-      if not frozen.exists():
-        frozen.parent.mkdir(exist_ok=True)
-        source = snapshots / Path(name).name
-        if file_hash(source) != row["candidate_sha256"]:
-          raise ValueError(f"promotion source changed since evaluation: {source}")
-        os.link(source, frozen)
-      if file_hash(frozen) != row["candidate_sha256"]:
-        raise ValueError(f"frozen opponent does not match its evaluation: {frozen}")
-      return str(frozen), row["candidate_update"], row["candidate_sha256"]
-  return STRONG, None, None
+  selection = directory / "frozen_opponent.json"
+  if selection.is_file():
+    selected = _read(selection)
+    anchor = next(
+      (
+        row for row in reports
+        if row["candidate_update"] == selected["candidate_update"]
+        and row["candidate_sha256"] == selected["candidate_sha256"]
+        and row["evaluation_completed_at"]
+      ),
+      None,
+    )
+    if anchor is None:
+      raise ValueError(f"frozen opponent has no matching completed evaluation: {selection}")
+  else:
+    anchor = _strong_anchor(reports)
+  if anchor is None:
+    return STRONG, None, None
+
+  name = Path(anchor["candidate"]).name
+  digest = anchor["candidate_sha256"]
+  frozen = directory / "frozen" / name
+  if not frozen.exists():
+    frozen.parent.mkdir(exist_ok=True)
+    source = snapshots / name
+    if file_hash(source) != digest:
+      raise ValueError(f"promotion source changed since evaluation: {source}")
+    os.link(source, frozen)
+  if file_hash(frozen) != digest:
+    raise ValueError(f"frozen opponent does not match its evaluation: {frozen}")
+  return str(frozen), anchor["candidate_update"], digest
+
+
+def _strong_anchor(reports):
+  # 保留旧门槛已选定的对手。尚未切换的面板用已有完整赛果重算。
+  anchor = next((row for row in reports if row.get("strong_win_streak") == STABLE_SNAPSHOTS), None)
+  if anchor is None:
+    anchor = next(
+      (
+        row
+        for row, streak in zip(reports, _strong_score_streaks(reports))
+        if streak == STABLE_SNAPSHOTS
+      ),
+      None,
+    )
+  return anchor
 
 
 class _WindowedHeuristic:
@@ -121,7 +152,7 @@ def _play_shard(index, layouts, seed):
     "outcomes": outcomes,
     "plies": lengths,
     "max_quiet": max_quiet,
-    "diagnostics": asdict(diagnostics),
+    "diagnostics": {"quiet_limit_draws": diagnostics.quiet_limit_draws},
     "wall_seconds": perf_counter() - start,
   }
 
@@ -184,16 +215,7 @@ def _summarize(shards, args, rng):
       indices = rng.integers(args.pairs, size=(end - begin, args.pairs))
       samples[begin:end] = values[indices].mean(axis=1)
     intervals = np.quantile(samples, [0.025, 0.975], axis=0).T.tolist()
-  totals = {
-    key: sum(shard["diagnostics"][key] for shard in shards) for key in asdict(_Diagnostics())
-  }
-  totals.update(
-    candidate_quiet_reversal_rate=(
-      totals["candidate_quiet_reversals"] / max(1, totals["candidate_moves"])
-    ),
-    quiet_limit_draw_rate=totals["quiet_limit_draws"] / outcomes.size,
-    median_max_quiet_plies=float(np.median(max_quiet)),
-  )
+  quiet_limit_draws = sum(shard["diagnostics"]["quiet_limit_draws"] for shard in shards)
   rows = np.arange(args.pairs)
   starts = (rows % args.batch_size) % 2
   result = _result(outcomes)
@@ -207,7 +229,11 @@ def _summarize(shards, args, rng):
     plies=int(plies.sum()),
     mean_plies_per_game=float(plies.mean()),
     diagnostic_shard_seconds=sum(shard["wall_seconds"] for shard in shards),
-    diagnostics=totals,
+    diagnostics={
+      "quiet_limit_draws": quiet_limit_draws,
+      "quiet_limit_draw_rate": quiet_limit_draws / outcomes.size,
+      "median_max_quiet_plies": float(np.median(max_quiet)),
+    },
   )
 
 
@@ -225,15 +251,23 @@ def _validate_protocol(args):
     "shared_setup": str(args.setup),
     "shared_setup_sha256": file_hash(args.setup),
     "promotion": {
-      "strict_win_rate_threshold": 0.9,
+      "strict_score_threshold": float(SCORE_THRESHOLD),
       "consecutive_snapshots": STABLE_SNAPSHOTS,
     },
   }
   path = args.report_dir / "protocol.json"
   if not path.exists():
     write_json(path, protocol)
-  elif _read(path) != protocol:
-    raise ValueError(f"the requested evaluation protocol differs from {path}")
+  else:
+    previous = _read(path)
+    legacy = dict(
+      protocol,
+      promotion={"strict_win_rate_threshold": 0.9, "consecutive_snapshots": STABLE_SNAPSHOTS},
+    )
+    if previous == legacy:
+      write_json(path, protocol)
+    elif previous != protocol:
+      raise ValueError(f"the requested evaluation protocol differs from {path}")
   return protocol
 
 
@@ -256,7 +290,10 @@ def _run(args):
     checkpoint = args.run_dir / manifest["candidate"]
     if file_hash(checkpoint) != manifest["candidate_sha256"]:
       raise ValueError(f"pending checkpoint changed: {checkpoint}")
-    if opponent != manifest["opponent"] or opponent_hash != manifest["opponent_sha256"]:
+    # 切换前已开始的强启发评测仍按原对手打完，已有分片才能继续使用。
+    if manifest["opponent"] != STRONG and (
+      opponent != manifest["opponent"] or opponent_hash != manifest["opponent_sha256"]
+    ):
       raise ValueError("pending evaluation does not match the frozen opponent")
   else:
     snapshots = latest_snapshots(args.run_dir, 1)
@@ -294,7 +331,7 @@ def _run(args):
   shard_dir = args.report_dir / ".shards" / checkpoint.stem
   shards = _play_shards(args, checkpoint, manifest, shard_dir, layouts)
   report = dict(protocol, **manifest, **_summarize(shards, args, interval_rng))
-  report["strong_win_streak"] = _consecutive_wins([*reports, report])
+  report["strong_score_streak"] = list(_strong_score_streaks([*reports, report]))[-1]
   completed = datetime.now(SHANGHAI)
   report["evaluation_completed_at"] = completed.isoformat(timespec="seconds")
   report["wall_seconds"] = (

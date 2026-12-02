@@ -159,13 +159,9 @@ class EvaluationTests(unittest.TestCase):
       name = "no-history"
       history_length = 0
 
-      def __init__(self):
-        self.moves = 0
-
       def __call__(self, observation, ids, offsets, rng):
         if observation["history"].shape[1] != 0:
           raise AssertionError("diagnostics changed the policy's history")
-        self.moves += len(offsets) - 1
         row = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
         quiet = observation["cells"][row, ids % CELLS, 1] == -1
         keys = rng.random(len(ids)) + quiet
@@ -178,13 +174,7 @@ class EvaluationTests(unittest.TestCase):
     result = evaluate(plain, NoHistoryPolicy(), **kwargs)
     repeated = evaluate(measured, NoHistoryPolicy(), diagnostics=True, **kwargs)
     diagnostics = json.loads(json.dumps(repeated.pop("diagnostics")))
-    self.assertEqual(diagnostics["candidate_moves"], plain.moves)
-    self.assertEqual(diagnostics["candidate_moves"], measured.moves)
-    self.assertGreater(diagnostics["candidate_quiet_reversals"], 0)
-    self.assertEqual(
-      diagnostics["candidate_quiet_reversal_rate"],
-      diagnostics["candidate_quiet_reversals"] / measured.moves,
-    )
+    self.assertEqual(set(diagnostics), {"quiet_limit_draws", "median_max_quiet_plies"})
     self.assertGreater(diagnostics["quiet_limit_draws"], 0)
     self.assertLessEqual(diagnostics["quiet_limit_draws"], repeated["draws"])
     self.assertEqual(diagnostics["median_max_quiet_plies"], 70)

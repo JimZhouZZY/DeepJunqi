@@ -84,6 +84,8 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
     while True:
       trainer.check_deadline(deadline)
       observed, legal, counts = batch.read()
+      if config.use_capture_counts and "capture_counts" not in observed:
+        raise RuntimeError("Ataraxos training requires the rebuilt CUDA judge with capture_counts")
       metadata = torch.stack((counts, observed["global"][:, 4])).cpu().numpy()
       active = np.flatnonzero(metadata[1] == 0)
       if not len(active):
@@ -91,7 +93,11 @@ def collect_gpu(model, config, rng, device, deadline, setup, trainer):
       lengths = metadata[0, active]
       width = max(1, int(lengths.max()))
       active_gpu = torch.as_tensor(active, device=device)
-      inputs = {key: value.index_select(0, active_gpu) for key, value in observed.items()}
+      inputs = {
+        key: value.index_select(0, active_gpu)
+        for key, value in observed.items()
+        if config.use_capture_counts or key != "capture_counts"
+      }
       cells = inputs["cells"]
       inputs["quiet_draw_cap"] = (cells[:, :, 1] >= 0).sum(1).float() / trainer.INITIAL_PIECES
       legal_gpu = legal[:, :width].index_select(0, active_gpu)

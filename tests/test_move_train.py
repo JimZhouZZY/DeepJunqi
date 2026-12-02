@@ -13,8 +13,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, checkpoint, move_train
-from junqi.agent import subset_legal
+from junqi import CELLS, RULESET, checkpoint, move_train
+from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
   ataraxos_returns,
@@ -32,6 +32,9 @@ class TrainingTests(unittest.TestCase):
       with patch.object(sys, "argv", command + overrides):
         config = resolved_config(move_train.parse_args(), saved=None)
       self.assertEqual(config.history_limit, expected)
+      self.assertTrue(config.use_capture_counts)
+    with patch.object(sys, "argv", command + ["--no-capture-counts"]):
+      self.assertFalse(resolved_config(move_train.parse_args(), saved=None).use_capture_counts)
 
   def test_team_targets_are_from_acting_seat_even_if_eliminated(self):
     # Seat 2 could already be eliminated by game 0's final move. Its earlier
@@ -123,10 +126,17 @@ class TrainingTests(unittest.TestCase):
       self.assertIn("quiet_draw_value", saved)
       self.assertNotIn("quiet_draw_value", weights)
       self.assertFalse(any(key.startswith("quiet_draw_value.") for key in saved["model"]))
-      self.assertEqual(make_policy(snapshot).history_length, 4)
+      policy = make_policy(snapshot)
+      self.assertEqual(policy.history_length, 4)
+      self.assertTrue(policy.requires_capture_counts)
+      self.assertTrue(saved["model_config"]["use_capture_counts"])
+      self.assertTrue(torch.any(weights["model"]["capture_count_projection.weight"] != 0))
       args.resume = latest
       run(args)
       self.assertEqual(checkpoint.read_checkpoint(latest)["update"], 2)
+      args.use_capture_counts = False
+      with self.assertRaisesRegex(ValueError, "resume would change use_capture_counts"):
+        run(args)
       rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
       for row in rows:
         self.assertEqual(row["games"], 2)
@@ -134,6 +144,59 @@ class TrainingTests(unittest.TestCase):
         self.assertAlmostEqual(
           row["quiet_draw_penalty_sum"], row["quiet_draw_remaining_pieces"] / 200
         )
+
+  def test_legacy_warm_start_only_upgrades_capture_counts_by_explicit_request(self):
+    from argparse import Namespace
+
+    model_config = dict(architecture="ataraxos", width=8, history_length=4, depth=1, heads=2)
+    network = make_move_network(**model_config)
+    legacy_weights = network.state_dict()
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      root = Path(tmp)
+      source = root / "legacy.pt"
+      checkpoint.atomic_save(
+        {
+          "version": checkpoint.CHECKPOINT_VERSION,
+          "ruleset": RULESET,
+          "update": 47,
+          "plies": 15000,
+          "model_config": model_config,
+          "model": legacy_weights,
+        },
+        source,
+      )
+      stop = root / "stop"
+      stop.touch()
+      for requested in (None, True):
+        output = root / ("upgraded" if requested else "legacy-warm")
+        args = Namespace(
+          output_dir=output,
+          resume=None,
+          warm_start=source,
+          use_capture_counts=requested,
+          updates=1,
+          max_seconds=None,
+          stop_file=stop,
+          checkpoint_every=1,
+          device="cpu",
+          threads=1,
+        )
+        run(args)
+        current = checkpoint.read_checkpoint(output / "latest.pt")
+        self.assertEqual(current["update"], 0)
+        self.assertEqual(current["optimizer"]["state"], {})
+        projection = "capture_count_projection.weight"
+        if requested:
+          self.assertTrue(current["model_config"]["use_capture_counts"])
+          self.assertTrue(torch.all(current["model"].pop(projection) == 0))
+          with self.assertRaisesRegex(ValueError, "warm-start architecture must match"):
+            args.use_capture_counts = False
+            resolved_config(args, None, warm=current)
+        else:
+          self.assertNotIn("use_capture_counts", current["model_config"])
+        self.assertEqual(current["model"].keys(), legacy_weights.keys())
+        for key, original in legacy_weights.items():
+          torch.testing.assert_close(current["model"][key], original, rtol=0, atol=0)
 
   @unittest.skipUnless(torch.distributed.is_gloo_available(), "requires Gloo")
   def test_distributed_resume_reproduces_two_rank_updates(self):

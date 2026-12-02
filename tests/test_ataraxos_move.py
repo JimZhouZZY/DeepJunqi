@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from junqi import KINDS, NO_ACTION, Batch, Game
+from junqi import CELLS, KINDS, NO_ACTION, Batch, Game
 from junqi.agent import CheckpointPolicy, pad_legal, sample_actions, tensor_observation
 from junqi.networks import AtaraxosMoveNet
 
@@ -15,9 +15,7 @@ from junqi.networks import AtaraxosMoveNet
 class AtaraxosMoveTests(unittest.TestCase):
   def test_default_encoder_has_classic_scale(self):
     model = AtaraxosMoveNet()
-    self.assertEqual(
-      (model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 64)
-    )
+    self.assertEqual((model.width, model.depth, model.heads, model.history_length), (384, 8, 8, 64))
     self.assertEqual(model.cell_projection.in_features, 179)
     extended = AtaraxosMoveNet(width=16, depth=1, heads=2, history_length=128)
     self.assertEqual(extended.cell_projection.in_features, 307)
@@ -60,6 +58,55 @@ class AtaraxosMoveTests(unittest.TestCase):
     for parameter in model.parameters():
       self.assertIsNotNone(parameter.grad)
       self.assertTrue(parameter.grad.isfinite().all())
+
+  def test_capture_count_projection_is_opt_in_and_starts_at_zero(self):
+    torch.manual_seed(43)
+    architecture = dict(width=16, depth=1, heads=2, history_length=4)
+    legacy = AtaraxosMoveNet(**architecture).eval()
+    enhanced = AtaraxosMoveNet(**architecture, use_capture_counts=True).eval()
+    new_weight = "capture_count_projection.weight"
+    self.assertNotIn(new_weight, legacy.state_dict())
+    keep_old = enhanced.load_state_dict(legacy.state_dict(), strict=False)
+    self.assertEqual(keep_old.missing_keys, [new_weight])
+    self.assertEqual(keep_old.unexpected_keys, [])
+    self.assertEqual(enhanced.cell_projection.in_features, legacy.cell_projection.in_features)
+    self.assertIsNone(enhanced.capture_count_projection.bias)
+    self.assertTrue(torch.all(enhanced.capture_count_projection.weight == 0))
+
+    batch = Batch(2, seed=62)
+    raw = batch.observe(history_limit=4, canonical=True)
+    without_counts = {key: value for key, value in raw.items() if key != "capture_counts"}
+    ids, offsets = batch.legal_actions(canonical=True)
+    legal = torch.from_numpy(pad_legal(ids, offsets))
+    counts = np.zeros((2, CELLS), dtype=np.uint8)
+    counts[0, ids[0] // CELLS] = 3
+    with_counts = tensor_observation({**without_counts, "capture_counts": counts}, "cpu")
+    self.assertEqual(with_counts["capture_counts"].dtype, torch.uint8)
+    without_counts = tensor_observation(without_counts, "cpu")
+    legacy_output = legacy.forward_distribution(without_counts, legal)
+    for evaluated in (legacy.forward_distribution, enhanced.forward_distribution):
+      for value, reference in zip(evaluated(with_counts, legal), legacy_output, strict=True):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+    with self.assertRaisesRegex(RuntimeError, "requires .*capture_counts"):
+      enhanced.forward_distribution(without_counts, legal)
+    with self.assertRaisesRegex(ValueError, "capture_counts must be uint8"):
+      enhanced.forward_distribution(
+        {**with_counts, "capture_counts": with_counts["capture_counts"].float()}, legal
+      )
+
+    logits, outcomes = enhanced.forward_distribution(with_counts, legal)
+    loss = -logits[0].log_softmax(dim=-1)[0] + outcomes[0].square().sum()
+    optimizer = torch.optim.Adam(enhanced.parameters(), lr=1e-3)
+    loss.backward()
+    self.assertTrue(torch.any(enhanced.capture_count_projection.weight.grad != 0))
+    optimizer.step()
+    new_counts = torch.zeros_like(with_counts["capture_counts"])
+    no_captures = enhanced.forward_distribution(
+      {**with_counts, "capture_counts": new_counts}, legal
+    )
+    has_captures = enhanced.forward_distribution(with_counts, legal)
+    self.assertFalse(torch.equal(no_captures[0], has_captures[0]))
 
   def test_frozen_32_step_model_can_use_shared_128_step_observation(self):
     rng = np.random.default_rng(17)

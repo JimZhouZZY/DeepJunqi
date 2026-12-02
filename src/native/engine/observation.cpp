@@ -197,7 +197,8 @@ PlayerView player_view(const Game &game, Seat viewer) {
     visible.has_moved = state.moved[cell];
     visible.known_engineer = state.known_engineer[cell];
     visible.piece_support = support[cell];
-    if (owner == viewer) {
+    visible.capture_count = state.capture_counts[cell];
+    if (owner == viewer && kind != Kind::Unknown) {
       visible.own_kind = static_cast<int>(kind);
     }
     if (state.revealed_flags[owner] == cell) {
@@ -241,6 +242,7 @@ Observation observe(const PlayerView &view, std::size_t history_limit, bool cano
     };
     std::copy(row.begin(), row.end(), result.cells.begin() + index * kCellFeatures);
     result.piece_support[index] = visible.piece_support;
+    result.capture_counts[index] = visible.capture_count;
   }
 
   const auto count = std::min(history_limit, view.events.size());

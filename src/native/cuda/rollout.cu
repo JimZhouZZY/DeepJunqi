@@ -35,6 +35,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   for (int cell = 0; cell < cells; ++cell) {
     game.owner[cell] = no_cell;
     game.kind[cell] = 12;
+    game.capture_counts[cell] = 0;
   }
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
@@ -64,7 +65,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
 }
 
 __device__ void observe_cell(const DeviceGame &game, const DeviceBoard &board, int viewer, int cell,
-                             short *features, int *support) {
+                             short *features, int *support, unsigned char *capture_counts) {
   const int absolute = board.rotation[viewer][cell];
   const int owner = game.owner[absolute];
   const bool empty = owner == no_cell;
@@ -80,6 +81,9 @@ __device__ void observe_cell(const DeviceGame &game, const DeviceBoard &board, i
   row[6] = board.x[cell];
   row[7] = board.y[cell];
   support[cell] = empty ? 0 : game.support[viewer][absolute];
+  if (capture_counts != nullptr) {
+    capture_counts[cell] = empty ? 0 : game.capture_counts[absolute];
+  }
 }
 
 __device__ void observe_event(const DeviceGame &game, const unsigned char *rotation, int viewer,
@@ -108,7 +112,8 @@ __device__ void observe_event(const DeviceGame &game, const unsigned char *rotat
 // 观测按指定 viewer 旋转；合法动作始终按当前行动席旋转。
 __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topology, int limit,
                                int width, int requested_viewer, short *features, short *history,
-                               int *global, int *support, int *legal, int *counts, int *errors) {
+                               int *global, int *support, int *legal, int *counts, int *errors,
+                               unsigned char *capture_counts) {
   using Scan = cub::BlockScan<int, threads>;
   __shared__ Scan::TempStorage scratch;
 
@@ -120,11 +125,13 @@ __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topol
   const int viewer = requested_viewer < 0 ? acting : requested_viewer;
   const int count = game.ply < limit ? game.ply : limit;
   const auto *rotation = board.rotation[(seats - viewer) % seats];
+  auto *capture_row = capture_counts == nullptr ? nullptr : capture_counts + index * cells;
 
-  observe_cell(game, board, viewer, lane, features + index * cells * 8, support + index * cells);
+  observe_cell(game, board, viewer, lane, features + index * cells * 8, support + index * cells,
+               capture_row);
   if (lane == 0) {
     observe_cell(game, board, viewer, threads, features + index * cells * 8,
-                 support + index * cells);
+                 support + index * cells, capture_row);
     int *state = global + index * 12;
     state[0] = 0;
     state[1] = relative_seat(game.turn, viewer);
@@ -228,16 +235,26 @@ extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topol
   return cudaGetLastError();
 }
 
-extern "C" int junqi_cuda_read(const DeviceGame *games, const DeviceBoard *topology, int count,
-                               int limit, int width, int viewer, short *features, short *history,
-                               int *global, int *support, int *legal, int *counts, int *errors,
-                               cudaStream_t stream) {
+extern "C" int junqi_cuda_read_with_capture_counts(
+  const DeviceGame *games, const DeviceBoard *topology, int count, int limit, int width, int viewer,
+  short *features, short *history, int *global, int *support, int *legal, int *counts, int *errors,
+  cudaStream_t stream, unsigned char *capture_counts) {
   if (limit < 0 || limit > history_capacity) {
     return cudaErrorInvalidValue;
   }
   read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
-                                                history, global, support, legal, counts, errors);
+                                                history, global, support, legal, counts, errors,
+                                                capture_counts);
   return cudaGetLastError();
+}
+
+extern "C" int junqi_cuda_read(const DeviceGame *games, const DeviceBoard *topology, int count,
+                               int limit, int width, int viewer, short *features, short *history,
+                               int *global, int *support, int *legal, int *counts, int *errors,
+                               cudaStream_t stream) {
+  return junqi_cuda_read_with_capture_counts(games, topology, count, limit, width, viewer, features,
+                                             history, global, support, legal, counts, errors,
+                                             stream, nullptr);
 }
 
 extern "C" int junqi_cuda_step(DeviceGame *games, const DeviceBoard *topology, int count,

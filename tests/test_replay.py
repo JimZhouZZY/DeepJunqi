@@ -33,33 +33,50 @@ class ReplayTests(unittest.TestCase):
 
   def test_record_and_replay_preserve_elimination_timing(self):
     layouts = judge.record(Game(27))["layouts"]
-    for immediate in (False, True):
-      with self.subTest(immediate=immediate):
-        game = judge.game_from_layouts(layouts, first=2, immediate_no_move_elimination=immediate)
+    for immediate, last_flag_draw, direction in ((False, True, -1), (True, False, 1)):
+      with self.subTest(immediate=immediate, last_flag_draw=last_flag_draw, direction=direction):
+        game = judge.game_from_layouts(
+          layouts,
+          first=2,
+          immediate_no_move_elimination=immediate,
+          last_flag_draw=last_flag_draw,
+          direction=direction,
+        )
         game.step(int(game.legal_actions()[0]))
         record = json_record(game)
         self.assertIs(record["immediate_no_move_elimination"], immediate)
+        self.assertIs(record["last_flag_draw"], last_flag_draw)
         restored = judge.replay(**record)
         self.assertIs(judge.record(restored)["immediate_no_move_elimination"], immediate)
+        self.assertIs(judge.record(restored)["last_flag_draw"], last_flag_draw)
+        self.assertEqual(restored.direction, direction)
         np.testing.assert_array_equal(restored.observe()["cells"], game.observe()["cells"])
-        self.assertIs(build_replay(record)["immediate_no_move_elimination"], immediate)
+        exported = build_replay(record)
+        self.assertIs(exported["immediate_no_move_elimination"], immediate)
+        self.assertIs(exported["last_flag_draw"], last_flag_draw)
+        self.assertEqual(exported["direction"], direction)
+        self.assertEqual(exported["frames"][-1]["turn"], game.turn)
 
     legacy = json_record(judge.game_from_layouts(layouts, immediate_no_move_elimination=False))
     del legacy["immediate_no_move_elimination"]
+    del legacy["last_flag_draw"]
     self.assertIs(judge.record(judge.replay(**legacy))["immediate_no_move_elimination"], False)
     self.assertIs(build_replay(legacy)["immediate_no_move_elimination"], False)
+    self.assertIs(judge.record(judge.replay(**legacy))["last_flag_draw"], False)
+    self.assertIs(build_replay(legacy)["last_flag_draw"], False)
     self.assertIs(
       judge.record(judge.game_from_layouts(layouts))["immediate_no_move_elimination"], True
     )
-    for invalid in (None, 0, 1, "false"):
-      with self.subTest(invalid=invalid):
-        bad_record = {**legacy, "immediate_no_move_elimination": invalid}
-        with self.assertRaisesRegex(TypeError, "must be a boolean"):
-          judge.replay(**bad_record)
-        with self.assertRaisesRegex(TypeError, "must be a boolean"):
-          judge.game_from_layouts(layouts, immediate_no_move_elimination=invalid)
-        with self.assertRaisesRegex(ValueError, "must be a boolean"):
-          build_replay(bad_record)
+    for field in ("immediate_no_move_elimination", "last_flag_draw"):
+      for invalid in (None, 0, 1, "false"):
+        with self.subTest(field=field, invalid=invalid):
+          bad_record = {**legacy, field: invalid}
+          with self.assertRaisesRegex(TypeError, f"{field} must be a boolean"):
+            judge.replay(**bad_record)
+          with self.assertRaisesRegex(TypeError, f"{field} must be a boolean"):
+            judge.game_from_layouts(layouts, **{field: invalid})
+          with self.assertRaisesRegex(ValueError, f"{field} must be a boolean"):
+            build_replay(bad_record)
 
   def test_frames_match_referee_and_all_seat_views(self):
     game = Game(27, first=3)

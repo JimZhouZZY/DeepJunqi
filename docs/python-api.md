@@ -31,6 +31,7 @@ Each output is owned by Python and survives later calls, resets, and destruction
 | `cells` | `int16` | `(CELLS, 8)` | terrain, owner, own piece kind, public piece kind, has moved, known engineer, x, y |
 | `history` | `int16` | `(history_limit, 10)` | actor, source, destination, outcome, four flag disclosures in seat order, eliminated-seat bitmask, winner |
 | `piece_support` | `uint16` | `(129,)` | possible kinds by cell, with bit `1 << Kind`, or zero for an empty cell |
+| `capture_counts` | `uint8` | `(129,)` | cumulative enemy pieces directly defeated by the piece on each cell, zero for an empty cell |
 | `global` | `int32` | `(12,)` | viewer, turn, ply, quiet plies, done, winner, four alive flags in seat order, unpadded event count, first seat |
 | `remaining_inventory` | `uint8` | `(4, 12)` | CPU-side upper bounds by seat and kind from the viewer's known casualties |
 
@@ -75,14 +76,19 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 | --- | --- |
 | 当前棋盘 | 每格 51 个通道，依次为 4 种地形、5 种占位归属（含空格）、13 种本席棋种状态、13 种公开棋种状态、2 个移动与工兵标记、2 个坐标和 12 个棋种候选位。两组棋种状态均包含未知。 |
 | 近期走法 | 每步贡献两张棋盘平面。位移平面在起点填 `-1`、终点填 `+1`，其余为零。碰子结果平面在终点填公开战果编号除以 3。默认 64 步共增加 128 个通道，每格总计 179 个。 |
+| 累计击败数 | `capture_counts` 为每格一个公开整数。启用此输入的 Ataraxos 将原始计数单独投影后加到棋盘 token。 |
 | 全局状态 | 总步数除以 1024、静默步数除以 70、4 个在场位和 4 维开局席独热编码。将这 10 个标量投影成价值 token。 |
 | 合法动作 | 裁判返回 `129 × 起点 + 终点` 的编号。模型用起点和终点表征的点积给合法动作评分，价值头预测本队负、和、胜。 |
 
 无论选择 64 步还是显式选择 128 步，网络都使用 129 个棋盘 token 和 1 个价值 token。每格的输入先投影到 384 维，再通过 8 层、8 个注意力头的 Transformer。原始事件还包含出手席、亮旗、淘汰和胜负字段。其中的起点、终点和战果直接进入上述历史平面，亮旗和退场也会改变当前棋盘、候选和在场位。
 
-早于窗口的走法可继续影响 `piece_support`、已走过和已知工兵等字段。逐子的完整路线、累计折返次数、局面重复次数及未决战斗关系尚未成为行棋输入。`remaining_inventory` 是 CPU 侧供 `strong` 等概率接口消费的元数据。CUDA 神经网络采样直接读取四组策略观测。
+早于窗口的走法可继续影响 `piece_support`、已走过、已知工兵和累计击败数。四席都能看到盘上每枚棋子的累计击败数。计数随棋子移动。进攻或防守时每直接击败一枚敌棋且自身存活，计数加一。双方同归于尽时两枚棋子一并移除。存活棋子夺旗时只为军旗计一次，同席随退场清除的棋子不计入。
+
+逐子的完整路线、累计折返次数、局面重复次数及未决战斗关系尚未成为行棋输入。`remaining_inventory` 是 CPU 侧供 `strong` 等概率接口消费的元数据。
 
 训练可通过 `--history-limit 128` 显式使用上限。已有权重保持各自保存的历史长度。长窗口模型与 32 步模型同局时，批量裁判构造足够长的历史，每个策略读取自己的末尾窗口。冻结对手继续按原窗口读取新裁判生成的候选集与棋盘。
+
+从头训练 Ataraxos 默认启用累计击败数。旧 Ataraxos 权重仍读取原有通道。以旧权重启动需要累计击败数的新训练时，使用 `--warm-start PATH --capture-counts`。新投影从零开始，初始评分与旧模型一致，随后参与训练。完整断点恢复沿用检查点保存的网络配置。
 
 ## Actions
 
@@ -138,5 +144,5 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 
 - `judge.snapshot(game)` and `judge.snapshot_at(batch, index)` export true position data for debugging and auxiliary training targets. The two `board` columns are seat and piece kind. Bit strings for moved pieces and known engineers use cell 0 at the rightmost position.
 - `judge.observe_for(game, seat, history_limit=40, canonical=False)` exports the observation for an explicit seat.
-- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the boolean `immediate_no_move_elimination`. `judge.replay(**record)` reconstructs the game. Older records without this field use the original turn-based elimination timing. These records contain private setups.
+- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the booleans `immediate_no_move_elimination` and `last_flag_draw`. Counterclockwise games also save `direction=-1`. `judge.replay(**record)` reconstructs the game with the saved rule options. A missing rule option defaults to false on replay, and a missing direction defaults to clockwise. These records contain private setups.
 - `judge.fork(batch, indices)` makes independent branches of selected current positions with their histories. Repeated indices give separate copies. The branches contain the referee's true positions.

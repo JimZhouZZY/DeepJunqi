@@ -94,6 +94,7 @@ __device__ inline void clear_piece(DeviceGame &game, int cell) {
   game.kind[cell] = unknown;
   game.moved[cell] = 0;
   game.known_engineer[cell] = 0;
+  game.capture_counts[cell] = 0;
 }
 
 __device__ inline void eliminate(DeviceGame &game, int seat, DeviceEvent &event) {
@@ -148,6 +149,25 @@ __device__ inline void eliminate_no_legal_moves(DeviceGame &game, const DeviceBo
       eliminate(game, seat, event);
     }
   }
+}
+
+// 末旗退场后在清场盘面判定夺旗方两席是否仍有合法走法。
+__device__ __noinline__ bool team_has_move(const DeviceGame &game, const DeviceBoard &board,
+                                           int team) {
+  for (int seat = team; seat < seats; seat += 2) {
+    const int witness = game.movable_witness[seat];
+    if (game.alive[seat] && witness < cells && has_move_from(game, board, seat, witness)) {
+      return true;
+    }
+  }
+  for (int source = 0; source < cells; ++source) {
+    const int owner = game.owner[source];
+    if (owner < seats && owner % 2 == team && game.alive[owner] &&
+        has_move_from(game, board, owner, source)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 __device__ inline void reveal_flag(DeviceGame &game, int seat, DeviceEvent &event) {
@@ -373,13 +393,18 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   const bool reveal_engineer =
     attacker == engineer && (game.known_engineer[source] ||
                              !can_move_to(game, board, attacker_seat, source, target, false));
+  const unsigned char captures = game.capture_counts[source];
   clear_piece(game, source);
   if (result == quiet || result == attacker_wins) {
     game.owner[target] = attacker_seat;
     game.kind[target] = attacker;
     game.moved[target] = 1;
     game.known_engineer[target] = reveal_engineer;
+    // 仅计直接碰子战果，随后清除被夺旗席位的余子不记入夺旗者。
+    game.capture_counts[target] = captures + (result == attacker_wins);
     game.movable_witness[attacker_seat] = target;
+  } else if (result == defender_wins) {
+    ++game.capture_counts[target];
   } else if (result == both_removed) {
     clear_piece(game, target);
   }
@@ -390,10 +415,10 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   if (defender == marshal && (result == both_removed || result == attacker_wins)) {
     reveal_flag(game, defender_seat, event);
   }
-  if (defender == flag) {
+  const bool flag_captured = defender == flag;
+  if (flag_captured) {
     eliminate(game, defender_seat, event);
   }
-  const bool flag_captured = defender_seat != no_cell && (event.eliminated & (1u << defender_seat));
   if (!update_support(game, event, reveal_engineer, defender_seat, flag_captured)) {
     return false;
   }
@@ -410,6 +435,13 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
         return false;
       }
     }
+  } else if (flag_captured && !team_has_move(game, board, attacker_seat % 2)) {
+    for (int seat = attacker_seat % 2; seat < seats; seat += 2) {
+      if (game.alive[seat]) {
+        eliminate(game, seat, event);
+      }
+    }
+    finish_if_eliminated(game);
   }
   event.winner = game.winner;
   return true;

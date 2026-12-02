@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,7 +14,17 @@ from threading import Lock
 
 import numpy as np
 
-from junqi import CELLS, RULESET, SEATS, Game, board, judge, transform_action
+from junqi import (
+  CELLS,
+  INVENTORY,
+  LAYOUT_SIZE,
+  RULESET,
+  SEATS,
+  Game,
+  board,
+  judge,
+  transform_action,
+)
 from junqi.agent import CheckpointPolicy, analyze_policy, make_policy, softmax
 from utils.replay import annotations
 
@@ -24,7 +34,9 @@ _STATIC = {
   "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
 _UI = Path(__file__).with_name("assets") / "web_ui"
-_GAME_ROUTE = re.compile(r"/api/games/([0-9a-f]{32})(?:/(move|advance|analysis|quiet-urgency))?")
+_GAME_ROUTE = re.compile(
+  r"/api/games/([0-9a-f]{32})(?:/(move|advance|analysis|quiet-urgency|undo))?"
+)
 _SCENARIO_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _SCENARIO_ROUTE = re.compile(rf"/api/scenarios/({_SCENARIO_ID})(/analysis)?")
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")
@@ -32,6 +44,7 @@ _MAX_SESSIONS = 64
 _MAX_BODY = 4096
 _TOP_MOVES = 10
 _QUIET_LIMIT = 70  # four-dark-v1
+_EXTERNAL_PLAY = hasattr(judge, "reported_game")
 
 
 class RequestError(Exception):
@@ -48,7 +61,7 @@ def _read_quiet_urgency_alpha(data):
 
 
 def _observed_quiet(quiet, alpha):
-  if alpha == 1:
+  if alpha == 1 or quiet >= _QUIET_LIMIT:
     return float(quiet)
   return _QUIET_LIMIT * (1.0 - (1.0 - quiet / _QUIET_LIMIT) ** alpha)
 
@@ -63,12 +76,69 @@ class Decision:
 
 
 @dataclass(frozen=True)
+class MoveReport:
+  action: int
+  outcome: int
+  flag_cells: tuple[int, ...]
+  flag_captured: bool
+  no_move_eliminated: int
+  winner: int | None
+
+  @classmethod
+  def from_data(cls, action, data):
+    outcome = data.get("outcome")
+    if type(outcome) is not int or not 0 <= outcome <= 3:
+      raise RequestError("请录入线上显示的走子结果。")
+    flags = data.get("flag_cells", [-1] * SEATS)
+    if (
+      not isinstance(flags, list)
+      or len(flags) != SEATS
+      or any(type(cell) is not int or not -1 <= cell < CELLS for cell in flags)
+    ):
+      raise RequestError("亮旗位置无效。")
+    flag_captured = data.get("flag_captured", False)
+    if type(flag_captured) is not bool:
+      raise RequestError("夺旗标记无效。")
+    eliminated = data.get("no_move_eliminated", 0)
+    if type(eliminated) is not int or not 0 <= eliminated < (1 << SEATS):
+      raise RequestError("退场席位无效。")
+    winner = data.get("winner")
+    if winner is not None and (type(winner) is not int or winner not in (-1, 0, 1)):
+      raise RequestError("终局结果无效。")
+    return cls(action, outcome, tuple(flags), flag_captured, eliminated, winner)
+
+  def apply(self, game):
+    judge.report_step(
+      game,
+      self.action,
+      self.outcome,
+      self.flag_cells,
+      self.flag_captured,
+      self.no_move_eliminated,
+      self.winner,
+    )
+
+
+@dataclass(frozen=True)
+class ReportedOpening:
+  layout: list[int]
+  seat: int
+  first: int
+  direction: int
+
+  def start(self):
+    return judge.reported_game(self.layout, self.seat, self.first, self.direction)
+
+
+@dataclass(frozen=True)
 class Scenario:
   metadata: dict
   layouts: list
   first: int
   actions: list
   immediate_no_move_elimination: bool = False
+  direction: int = 1
+  last_flag_draw: bool = False
 
   @classmethod
   def from_record(cls, record):
@@ -77,13 +147,19 @@ class Scenario:
     immediate = record.get("immediate_no_move_elimination", False)
     if type(immediate) is not bool:
       raise ValueError("immediate_no_move_elimination must be a boolean")
+    last_flag_draw = record.get("last_flag_draw", False)
+    if type(last_flag_draw) is not bool:
+      raise ValueError("last_flag_draw must be a boolean")
     metadata = record.get("metadata")
     actions = record.get("actions")
     first = record.get("first")
+    direction = record.get("direction", 1)
     if not isinstance(metadata, dict) or not isinstance(actions, list) or "layouts" not in record:
       raise ValueError("scenario needs layouts, actions and metadata")
     if type(first) is not int or not 0 <= first < SEATS:
       raise ValueError("scenario first must be a seat ID from 0 to 3")
+    if type(direction) is not int or direction not in (-1, 1):
+      raise ValueError("scenario direction must be 1 or -1")
     scenario_id, title = metadata.get("id"), metadata.get("title")
     if not isinstance(scenario_id, str) or not re.fullmatch(_SCENARIO_ID, scenario_id):
       raise ValueError("scenario metadata.id must be a URL-safe name")
@@ -100,7 +176,15 @@ class Scenario:
       details[key] = value
     details["highlights"] = annotations(metadata, len(actions))
 
-    scenario = cls(details, record["layouts"], first, actions, immediate)
+    scenario = cls(
+      details,
+      record["layouts"],
+      first,
+      actions,
+      immediate_no_move_elimination=immediate,
+      direction=direction,
+      last_flag_draw=last_flag_draw,
+    )
     expected = metadata.get("expected_actions", [])
     for name, moves in (("actions", actions), ("expected_actions", expected)):
       if not isinstance(moves, list) or any(
@@ -129,6 +213,8 @@ class Scenario:
       first=self.first,
       actions=self.actions[:ply],
       immediate_no_move_elimination=self.immediate_no_move_elimination,
+      direction=self.direction,
+      last_flag_draw=self.last_flag_draw,
     )
 
 
@@ -155,21 +241,29 @@ class Session:
   rng: np.random.Generator
   quiet_urgency_alpha: float = 1.0
   decision: Decision | None = None
+  reported_opening: ReportedOpening | None = None
+  reports: list[MoveReport] = field(default_factory=list)
 
   def human_turn(self):
     return self.mode == "human" and self.game.turn == self.seat and not self.game.done
 
-  # 人机模式只发送玩家本席私有信息；观战视角与策略输入分别构造。
+  # 人机和手动录入只发送本席私有信息；观战视角与策略输入分别构造。
   def state(self):
-    watch = self.mode == "watch"
+    multi_view = self.mode == "watch"
+    external = self.mode == "external"
     view = judge.observe_for(
-      self.game, 0 if watch else self.seat, history_limit=min(1, self.game.ply)
+      self.game, 0 if multi_view else self.seat, history_limit=min(1, self.game.ply)
     )
     cells = view["cells"]
     empty_support = [0] * CELLS
-    support = None if watch else view.get("piece_support")
+    support = None if multi_view else view.get("piece_support")
     status = view["global"]
     quiet = int(status[3])
+    legal = []
+    if external and not self.game.done:
+      legal = judge.reported_actions(self.game).tolist()
+    elif self.human_turn():
+      legal = self.game.legal_actions().tolist()
     state = {
       "id": self.id,
       "mode": self.mode,
@@ -184,12 +278,14 @@ class Session:
       "quiet_observed": _observed_quiet(quiet, self.quiet_urgency_alpha),
       "alive": status[6:10].astype(bool).tolist(),
       "support": support.tolist() if support is not None else empty_support,
-      "legal": self.game.legal_actions().tolist() if self.human_turn() else [],
+      "legal": legal,
       "history": view["history"].tolist(),
       "north_south": self.teams[0],
       "east_west": self.teams[1],
     }
-    if watch:
+    if external:
+      state["direction"] = self.game.direction
+    if multi_view:
       perspectives = []
       for seat in range(SEATS):
         seat_view = view if seat == 0 else judge.observe_for(self.game, seat, history_limit=0)
@@ -207,6 +303,20 @@ class Session:
 
   def step(self, action, *, canonical=False):
     self.game.step(action, canonical=canonical)
+    self.decision = None
+
+  def report(self, move):
+    move.apply(self.game)
+    self.reports.append(move)
+    self.decision = None
+
+  def undo(self):
+    # 只在撤回时重放，走子时无需为每步另外存一份裁判状态。
+    game = self.reported_opening.start()
+    for move in self.reports[:-1]:
+      move.apply(game)
+    self.game = game
+    self.reports.pop()
     self.decision = None
 
   # 分析与出招共用该局面缓存；观测指数只影响模型输入中的静默步数。
@@ -284,11 +394,24 @@ class Workbench:
       "board": {key: topology[key].tolist() for key in _BOARD_FIELDS},
       "models": [{"id": model_id, "label": label} for model_id, label, _ in models],
       "layouts": layout_label,
+      "deployment_cells": topology["deployment_cells"].tolist(),
+      "kind_counts": list(INVENTORY),
+      "external_play": _EXTERNAL_PLAY,
       "scenarios": [
         {key: item.metadata[key] for key in ("id", "title", "category", "target_ply")}
         for item in self.scenarios.values()
       ],
     }
+
+  def opening_layouts(self, rng):
+    if self.setup is None:
+      return judge.random_layouts(int(rng.integers(2**63)))
+    return self.setup.sample(rng, SEATS)
+
+  def opening_layout(self, rng, seat):
+    if self.setup is None:
+      return self.opening_layouts(rng)[seat]
+    return self.setup.sample(rng)
 
   def scenario(self, scenario_id):
     scenario = self.scenarios.get(scenario_id)
@@ -338,8 +461,10 @@ class Workbench:
 
   def create(self, data):
     mode, seat = data.get("mode"), data.get("seat")
-    if mode not in ("human", "watch"):
-      raise RequestError("请选择人机对弈或观战模式。")
+    if mode not in ("human", "watch", "external"):
+      raise RequestError("请选择对局模式。")
+    if mode == "external" and not _EXTERNAL_PLAY:
+      raise RequestError("请更新裁判以使用手动录入。", HTTPStatus.SERVICE_UNAVAILABLE)
     if type(seat) is not int or not 0 <= seat < SEATS:
       raise RequestError("席位必须在 0 到 3 之间。")
     teams = (data.get("north_south"), data.get("east_west"))
@@ -356,11 +481,29 @@ class Workbench:
         raise RequestError("和棋紧迫感必须是布尔值。")
       alpha = 2.0 if quiet_urgency else 1.0
     rng = np.random.default_rng()
-    first = int(rng.integers(SEATS))
-    if self.setup is None:
-      game = Game(int(rng.integers(2**63)), first=first)
+    reported_opening = None
+    if mode == "external":
+      first, direction = data.get("first", 0), data.get("direction", 1)
+      if type(first) is not int or not 0 <= first < SEATS:
+        raise RequestError("请选择有效的先手席位。")
+      if type(direction) is not int or direction not in (-1, 1):
+        raise RequestError("请选择顺时针或逆时针行棋。")
+      if "layouts" in data:
+        raise RequestError("手动录入只接收自己的阵型。")
+      layout = data.get("layout") if "layout" in data else self.opening_layout(rng, seat).tolist()
+      if not isinstance(layout, list) or len(layout) != LAYOUT_SIZE:
+        raise RequestError("请提供自己这一席的 25 枚棋子。")
+      reported_opening = ReportedOpening(layout.copy(), seat, first, direction)
+      try:
+        game = reported_opening.start()
+      except (TypeError, ValueError, OverflowError) as error:
+        raise RequestError("本席阵型无效，请检查棋子数量和布阵位置。") from error
     else:
-      game = judge.game_from_layouts(self.setup.sample(rng, SEATS), first=first)
+      first = int(rng.integers(SEATS))
+      if self.setup is None:
+        game = Game(int(rng.integers(2**63)), first=first)
+      else:
+        game = judge.game_from_layouts(self.opening_layouts(rng), first=first)
     session = Session(
       token_hex(16),
       game,
@@ -370,6 +513,7 @@ class Workbench:
       float(temperature),
       rng,
       quiet_urgency_alpha=alpha,
+      reported_opening=reported_opening,
     )
     if len(self.sessions) == _MAX_SESSIONS:
       del self.sessions[next(iter(self.sessions))]
@@ -390,6 +534,12 @@ class Workbench:
       raise RequestError("步数必须是整数。")
     if ply != game.ply:
       raise RequestError("局面已经更新，请刷新后重试。", HTTPStatus.CONFLICT)
+    external = session.mode == "external"
+    if operation == "undo":
+      if not external or not ply:
+        raise RequestError("当前没有可以撤回的走法。", HTTPStatus.CONFLICT)
+      session.undo()
+      return session.state()
     if game.done:
       raise RequestError("本局已结束。", HTTPStatus.CONFLICT)
     if operation == "quiet-urgency":
@@ -400,20 +550,28 @@ class Workbench:
       return session.state()
     human_turn = session.human_turn()
     if operation == "move":
-      if not human_turn:
+      if not (external or human_turn):
         raise RequestError("当前轮到 AI 行棋。", HTTPStatus.CONFLICT)
       action = data.get("action")
       if type(action) is not int or not 0 <= action < CELLS**2:
         raise RequestError("走法编号无效。")
       try:
-        session.step(action)
+        if external:
+          session.report(MoveReport.from_data(action, data))
+        else:
+          session.step(action)
       except ValueError as error:
-        raise RequestError("当前局面不能这样走。") from error
+        message = "走法或战果与当前局面不一致，请核对录入。" if external else "当前局面不能这样走。"
+        raise RequestError(message) from error
       return session.state()
+    if operation == "advance" and external:
+      raise RequestError("请在棋盘上选择走法。", HTTPStatus.CONFLICT)
     if operation == "advance" and human_turn:
       raise RequestError("当前轮到你行棋。", HTTPStatus.CONFLICT)
     if operation == "analysis" and session.mode == "human" and not human_turn:
       raise RequestError("仅在自己的回合显示分析。", HTTPStatus.FORBIDDEN)
+    if operation == "analysis" and external and game.turn != session.seat:
+      raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
 
     policy = self.policies[session.teams[game.turn % 2]]
     if operation == "advance":
@@ -507,12 +665,23 @@ class Handler(BaseHTTPRequestHandler):
       path = self.path.partition("?")[0]
       match = _GAME_ROUTE.fullmatch(path)
       scenario = _SCENARIO_ROUTE.fullmatch(path)
-      if path != "/api/games" and not (match and match[2] or scenario and scenario[2]):
+      if path not in ("/api/games", "/api/layouts") and not (
+        match and match[2] or scenario and scenario[2]
+      ):
         raise RequestError("找不到操作。", HTTPStatus.NOT_FOUND)
       data = self.read_json()
       app = self.server.app
       with app.lock:
-        if scenario:
+        if path == "/api/layouts":
+          rng = np.random.default_rng()
+          if "seat" in data:
+            seat = data["seat"]
+            if type(seat) is not int or not 0 <= seat < SEATS:
+              raise RequestError("请选择有效的布阵席位。")
+            result = {"layout": app.opening_layout(rng, seat).tolist()}
+          else:
+            result = {"layouts": app.opening_layouts(rng).tolist()}
+        elif scenario:
           result = app.scenario_analysis(scenario[1], data)
         elif match:
           result = app.update(match[1], match[2], data)
@@ -568,9 +737,16 @@ def main():
       models.append((f"model-{index}", label, CheckpointPolicy(Path(path), args.device)))
     models.append(("strong", "强启发式", make_policy("strong")))
     models.append(("random", "随机策略", None))
-    if any(getattr(policy, "requires_piece_support", False) for _, _, policy in models):
-      if "piece_support" not in Game().observe(history_limit=0):
-        parser.error("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
+    required = {
+      key
+      for key in ("piece_support", "capture_counts")
+      if any(getattr(policy, f"requires_{key}", False) for _, _, policy in models)
+    }
+    if required:
+      missing = required.difference(Game().observe(history_limit=0))
+      if missing:
+        missing_keys = ", ".join(sorted(missing))
+        parser.error(f"Ataraxos inference requires the rebuilt Junqi engine with {missing_keys}")
     setup, label = None, "随机合法布阵"
     if args.layouts:
       from junqi.agent import HumanLayoutPolicy, load_setup_policy

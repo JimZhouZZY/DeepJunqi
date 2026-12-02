@@ -11,7 +11,6 @@ import numpy as np
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
 from .agent import CheckpointPolicy, make_policy, select_rows
 from .checkpoint import latest_snapshots, write_json
-from .heuristics import quiet_reversal_mask
 
 
 def play_game(
@@ -77,26 +76,11 @@ def play_leg(
       if rows.size:
         obs_subset, ids_subset, offsets_subset = select_rows(observation, ids, offsets, rows)
         actions[rows] = policy(obs_subset, ids_subset, offsets_subset, rng)
-    # 诊断单独补足公开历史，不改变策略实际收到的观测。
-    if diagnostics is not None:
-      rows = np.flatnonzero(candidate_rows & (actions >= 0))
-      if rows.size:
-        # 旧权重的历史窗口不足四步时，单独读取诊断所需的公开历史。
-        diagnostic_view = (
-          observation if history >= SEATS else batch.observe(history_limit=SEATS, canonical=True)
-        )
-        reversal_view = {key: diagnostic_view[key][rows] for key in ("cells", "history")}
-        diagnostics.candidate_moves += len(rows)
-        diagnostics.candidate_quiet_reversals += int(
-          np.count_nonzero(quiet_reversal_mask(reversal_view, actions[rows, None]))
-        )
     batch.step(actions, canonical=True)
 
 
 @dataclass
 class _Diagnostics:
-  candidate_moves: int = 0
-  candidate_quiet_reversals: int = 0
   quiet_limit_draws: int = 0
 
 
@@ -223,11 +207,7 @@ def evaluate(
     "wall_seconds": perf_counter() - start,
   }
   if report is not None:
-    reversal_rate = report.candidate_quiet_reversals / max(report.candidate_moves, 1)
     result["diagnostics"] = {
-      "candidate_moves": report.candidate_moves,
-      "candidate_quiet_reversals": report.candidate_quiet_reversals,
-      "candidate_quiet_reversal_rate": reversal_rate,
       "quiet_limit_draws": report.quiet_limit_draws,
       "median_max_quiet_plies": float(np.median(max_quiet)),
     }
@@ -280,7 +260,7 @@ def evaluate_main(argv=None):
   parser.add_argument(
     "--diagnostics",
     action="store_true",
-    help="report candidate quiet reversals and quiet-limit draws",
+    help="report quiet-limit draws and the median longest quiet streak",
   )
   parser.add_argument("--output", type=Path, help="write JSON results")
   args = parser.parse_args(argv)

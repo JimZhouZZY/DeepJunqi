@@ -304,12 +304,17 @@ Event reference_step(State &state, ActionId action) {
     state.board[cell] = {};
     state.moved[cell] = false;
     state.known_engineer[cell] = false;
+    state.capture_counts[cell] = 0;
   };
+  const auto attacker_captures = state.capture_counts[src];
   clear(src);
   if (event.outcome == Outcome::Quiet || event.outcome == Outcome::AttackerWins) {
     state.board[dst] = attacker;
     state.moved[dst] = true;
     state.known_engineer[dst] = engineer;
+    state.capture_counts[dst] = attacker_captures + (defender.seat != kNoSeat);
+  } else if (event.outcome == Outcome::DefenderWins) {
+    ++state.capture_counts[dst];
   } else if (event.outcome == Outcome::BothRemoved) {
     clear(dst);
   }
@@ -358,21 +363,28 @@ Event reference_step(State &state, ActionId action) {
     state.terminal_reason = TerminalReason::TeamEliminated;
     return true;
   };
-  if (!terminal()) {
+  const bool finished = terminal();
+  if (!finished || defender.kind == Kind::Flag) {
     // 同一次走子造成的退场，要在清除任何无走法席位之前统一判断。
     auto before_eliminations = state;
+    before_eliminations.done = false;
     std::array<bool, kSeats> immobile{};
     for (Seat seat = 0; seat < kSeats; ++seat) {
       before_eliminations.turn = seat;
       immobile[seat] = state.alive[seat] && reference_actions(before_eliminations, true).empty();
     }
-    for (Seat seat = 0; seat < kSeats; ++seat) {
-      if (immobile[seat]) {
-        eliminate(seat, EliminationReason::NoLegalMove);
+    const Seat ally = static_cast<Seat>((attacker.seat + kSeats / 2) % kSeats);
+    const bool capture_team_mobile = (state.alive[attacker.seat] && !immobile[attacker.seat]) ||
+                                     (state.alive[ally] && !immobile[ally]);
+    if (!finished || !capture_team_mobile) {
+      for (Seat seat = 0; seat < kSeats; ++seat) {
+        if (immobile[seat]) {
+          eliminate(seat, EliminationReason::NoLegalMove);
+        }
       }
     }
   }
-  if (!state.done && !terminal()) {
+  if (!terminal()) {
     if (state.quiet_plies == 70) {
       state.done = true;
       state.turn = kNoSeat;
@@ -646,10 +658,12 @@ void combat_examples() {
 
 void termination_examples() {
   auto state = fixture();
+  state.board[29] = Piece{};
   state.board[51] = {0, Kind::Bomb};
   auto game = Game::from_position(state);
   game.step(id(51, 56));
-  require(!game.done() && game.turn() == 2, "defeated seat must be skipped, its teammate plays");
+  require(!game.done() && game.turn() == 2 && !game.state().alive[0],
+          "a first flag capture must continue play after any same-event seat exits");
   require(game.history().back().outcome == Outcome::BothRemoved, "bomb must die taking flag");
   require((game.history().back().eliminated & (1 << 1)) != 0, "flag loss must eliminate its seat");
   require(game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
@@ -660,26 +674,71 @@ void termination_examples() {
     "defeated seat must be removed from board");
 
   state = fixture();
-  state.alive[2] = false;
   state.alive[3] = false;
   state.board[29] = Piece{};
-  state.board[86] = Piece{};
-  state.board[89] = Piece{};
   state.board[116] = Piece{};
   state.board[119] = Piece{};
   state.board[51] = {0, Kind::Bomb};
   game = Game::from_position(state);
   game.step(id(51, 56));
   require(game.done() && game.winner() == 0 && game.turn() == kNoSeat,
-          "destroying the last opposing flag must win for team 0");
-  require(game.state().terminal_reason == TerminalReason::TeamEliminated && game.state().alive[0] &&
-            game.state().elimination_reasons[0] == EliminationReason::None &&
+          "a mobile teammate must preserve the win after the last opposing flag is destroyed");
+  require(game.state().terminal_reason == TerminalReason::TeamEliminated &&
             game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
             game.state().elimination_reasons[3] == EliminationReason::Unknown,
-          "a last-flag capture must win even if the attacking team has no mover left");
+          "a last-flag win must preserve the respective seat exit reasons");
   require(game.legal_actions().empty(), "terminal game has legal actions");
   require(game.check_action(id(29, 24)) == ActionError::GameFinished,
           "terminal game must explain rejected moves");
+
+  // 本席最后一枚可动棋子夺末旗后，双亡或留在大本营都可能使整队无棋可走。
+  state.board[89] = Piece{};
+  state.quiet_plies = 69;
+  for (const auto [kind, outcome] : {std::pair{Kind::Bomb, Outcome::BothRemoved},
+                                     std::pair{Kind::Platoon, Outcome::AttackerWins}}) {
+    state.board[51] = {0, kind};
+    state.capture_counts[51] = 2;
+    for (const bool immediate : {false, true}) {
+      game = Game::from_position(state, immediate, false);
+      game.step(id(51, 56));
+      require(game.done() && game.winner() == 0 && game.history().back().eliminated == 0b0010,
+              "historical last-flag wins must replay under either no-move timing rule");
+      require(kind == Kind::Bomb || game.state().capture_counts[56] == 3,
+              "a living flag captor must retain its count when historical rules award a win");
+
+      game = Game::from_position(state, immediate);
+      auto expected = game.state();
+      const auto event = reference_step(expected, id(51, 56));
+      game.step(id(51, 56));
+      require(game.state() == expected && game.history().back() == event,
+              "the last-flag terminal state must match the independent oracle");
+      require(game.done() && game.winner() == -1 && game.turn() == kNoSeat &&
+                game.state().terminal_reason == TerminalReason::TeamEliminated &&
+                game.state().quiet_plies == 0 && event.outcome == outcome &&
+                event.eliminated == (immediate ? 0b0011 : 0b0111) && event.done &&
+                event.winner == -1,
+              "the last flag must cause a draw if neither capturing seat can move afterward");
+      require(
+        game.state().elimination_reasons[0] == EliminationReason::NoLegalMove &&
+          game.state().elimination_reasons[1] == EliminationReason::FlagCaptured &&
+          game.state().elimination_reasons[2] == EliminationReason::NoLegalMove &&
+          std::ranges::none_of(game.state().alive, [](bool alive) { return alive; }) &&
+          std::ranges::all_of(game.state().board, [](Piece piece) { return piece == Piece{}; }) &&
+          game.state().capture_counts == CaptureCounts{},
+        "the draw must clear both immobilized seats and their counts");
+    }
+  }
+
+  // 对家的余子只能走进旗位，必须按碰撞后的格点占用判断这一走法。
+  state.board[50] = {2, Kind::Mine};
+  state.board[55] = {2, Kind::Platoon};
+  for (const auto [kind, winner] : {std::pair{Kind::Bomb, 0}, std::pair{Kind::Platoon, -1}}) {
+    state.board[51] = {0, kind};
+    game = Game::from_position(state);
+    game.step(id(51, 56));
+    require(game.done() && game.winner() == winner,
+            "a teammate's only exit must be evaluated on the settled board");
+  }
 
   state = fixture();
   state.board[59] = {1, Kind::Mine};
@@ -731,6 +790,55 @@ void termination_examples() {
   game = Game::from_position(state);
   require(game.turn() == 1 && game.state().elimination_reasons[0] == EliminationReason::NoLegalMove,
           "opening no-move elimination must be recorded without a prior event");
+}
+
+void capture_count_examples() {
+  auto state = fixture();
+  state.board[4] = {0, Kind::Division};
+  state.board[30] = {1, Kind::Company};
+  state.board[34] = {1, Kind::Company};
+  state.capture_counts[4] = 2;
+  state.capture_counts[30] = 4;
+  state.capture_counts[34] = 1;
+  auto game = Game::from_position(state);
+  game.step(id(4, 30));
+  require(game.state().capture_counts[4] == 0 && game.state().capture_counts[30] == 3,
+          "attacking winner must keep its own count and gain one");
+  game.step(id(34, 30));
+  require(game.state().capture_counts[34] == 0 && game.state().capture_counts[30] == 4,
+          "defending winner must gain one without inheriting the attacker's count");
+  game.step(id(89, 84));
+  game.step(id(119, 114));
+  game.step(id(30, 31));
+  CaptureCounts expected{};
+  expected[31] = 4;
+  require(game.state().capture_counts == expected, "a quiet move must transfer the count");
+  for (Seat viewer = 0; viewer < kSeats; ++viewer) {
+    require(observe(game, viewer, 0, false).capture_counts == expected,
+            "all seats must see the public count without reading history");
+    CaptureCounts rotated{};
+    rotated[Board::get().rotate(31, -static_cast<int>(viewer))] = 4;
+    require(observe(game, viewer, 0, true).capture_counts == rotated,
+            "capture counts must rotate with their pieces");
+  }
+
+  state.board[4].kind = Kind::Company;
+  game = Game::from_position(state);
+  game.step(id(4, 30));
+  require(game.state().capture_counts[4] == 0 && game.state().capture_counts[30] == 0 &&
+            game.state().capture_counts[34] == 1,
+          "a double removal must clear both counts and preserve unrelated pieces");
+
+  state = fixture();
+  state.board[51] = {0, Kind::Platoon};
+  state.capture_counts[51] = 2;
+  state.capture_counts[59] = 3;
+  game = Game::from_position(state);
+  game.step(id(51, 56));
+  expected = {};
+  expected[56] = 3;
+  require(game.state().capture_counts == expected,
+          "the direct flag capture credits one piece and the seat clear credits none");
 }
 
 void compound_rule_boundaries() {
@@ -1396,6 +1504,7 @@ int main() {
     combat_examples();
     exhaustive_combat_boundaries();
     termination_examples();
+    capture_count_examples();
     compound_rule_boundaries();
     illegal_action_reasons();
     deployment_and_ids();

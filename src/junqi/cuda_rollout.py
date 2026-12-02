@@ -29,6 +29,10 @@ def _load_library(path):
     function = getattr(lib, "junqi_cuda_" + name)
     function.restype = result
     function.argtypes = args
+  read_with_counts = getattr(lib, "junqi_cuda_read_with_capture_counts", None)
+  if read_with_counts is not None:
+    read_with_counts.restype = _I
+    read_with_counts.argtypes = [*symbols["read"][1], _P]
   return lib
 
 
@@ -111,6 +115,13 @@ class CudaBatch:
       "global": torch.empty((self.size, 12), dtype=torch.int32, device=self.device),
       "piece_support": torch.empty((self.size, CELLS), dtype=torch.int32, device=self.device),
     }
+    self._read = getattr(self.lib, "junqi_cuda_read_with_capture_counts", None)
+    if self._read is None:
+      self._read = self.lib.junqi_cuda_read
+    else:
+      self.observation["capture_counts"] = torch.empty(
+        (self.size, CELLS), dtype=torch.uint8, device=self.device
+      )
     self.legal = torch.empty((self.size, legal_width), dtype=torch.int32, device=self.device)
     self.counts = torch.empty(self.size, dtype=torch.int32, device=self.device)
     device_layouts = torch.from_numpy(layouts.astype(np.uint8, order="C")).to(self.device)
@@ -140,9 +151,11 @@ class CudaBatch:
       raise ValueError("invalid viewer seat")
     stream = self._stream_pointer()
     observation = self.observation
+    capture_counts = observation.get("capture_counts")
+    capture_args = () if capture_counts is None else (capture_counts.data_ptr(),)
     with torch.cuda.device(self.device):
       _check_status(
-        self.lib.junqi_cuda_read(
+        self._read(
           self.games.data_ptr(),
           self.board.data_ptr(),
           self.size,
@@ -157,6 +170,7 @@ class CudaBatch:
           self.counts.data_ptr(),
           self.errors.data_ptr(),
           stream,
+          *capture_args,
         ),
         "observe and enumerate",
       )
