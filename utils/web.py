@@ -25,7 +25,13 @@ from junqi import (
   judge,
   transform_action,
 )
-from junqi.agent import CheckpointPolicy, analyze_policy, make_policy, softmax
+from junqi.agent import (
+  CheckpointPolicy,
+  analyze_policy,
+  four_dark_policy_inputs,
+  make_policy,
+  softmax,
+)
 from utils.replay import annotations
 
 _STATIC = {
@@ -323,15 +329,16 @@ class Session:
   def predict(self, policy):
     if self.decision is not None:
       return self.decision
-    actions = self.game.legal_actions(canonical=True)
     value = expected_value = None
-    view = self.game.observe(history_limit=getattr(policy, "history_length", 0), canonical=True)
+    view, model_actions, actions = four_dark_policy_inputs(
+      self.game, getattr(policy, "history_length", 0)
+    )
     if self.quiet_urgency_alpha != 1:
       phase = view["global"].astype(np.float32)
       phase[3] = _observed_quiet(int(phase[3]), self.quiet_urgency_alpha)
       view["global"] = phase
     logits, probabilities, outcome = analyze_policy(
-      policy, view, actions, np.array([0, len(actions)]), self.temperature
+      policy, view, model_actions, np.array([0, len(model_actions)]), self.temperature
     )
     if outcome is not None:
       if outcome.ndim == 2:

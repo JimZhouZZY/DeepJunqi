@@ -10,7 +10,7 @@ from threading import Thread
 
 import numpy as np
 
-from junqi import CELLS, LAYOUT_SIZE, SEATS, Game, Outcome, judge, transform_action
+from junqi import CELLS, LAYOUT_SIZE, SEATS, Game, Outcome, board, judge, transform_action
 from junqi.agent import make_policy
 from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
 
@@ -480,6 +480,98 @@ class ExternalTests(unittest.TestCase):
       self.app.update(game_id, "undo", {"ply": 0})
     self.assertEqual(stale.exception.status, 409)
     self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
+
+  def test_ccw_analysis_matches_a_mirrored_clockwise_game(self):
+    fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
+    record = json.loads(fixture.read_text(encoding="utf-8"))
+    reference = judge.game_from_layouts(record["layouts"], first=record["first"])
+    # 复用真实碰撞记录，在西席行动前保留东席亮旗和退场两条事件。
+    ply = 218
+    viewer = 3
+    self.policy.history_length = 16
+
+    topology = board()
+    points = topology["coordinates"].tolist()
+    by_point = {tuple(point): cell for cell, point in enumerate(points)}
+    mirror = [by_point[16 - x, y] for x, y in points]
+    seats = [mirror[30 * seat] // 30 for seat in range(SEATS)]
+
+    def mirror_action(action):
+      src, dst = divmod(action, CELLS)
+      return mirror[src] * CELLS + mirror[dst]
+
+    source_layout = dict(zip(topology["deployment_cells"][viewer], record["layouts"][viewer]))
+    mirrored_viewer = seats[viewer]
+    mirrored_layout = [
+      source_layout[mirror[cell]] for cell in topology["deployment_cells"][mirrored_viewer]
+    ]
+    self.seat = viewer
+    clockwise = self.create(record["layouts"][viewer], record["first"])
+    self.seat = mirrored_viewer
+    counterclockwise = self.create(mirrored_layout, seats[record["first"]], direction=-1)
+
+    for index, action in enumerate(record["actions"][:ply]):
+      reference.step(action)
+      event = judge.observe_for(reference, viewer, history_limit=1)["history"][0].tolist()
+      reasons = reference.status()["elimination_reasons"]
+      retired = [seat for seat in range(SEATS) if event[8] & (1 << seat)]
+      flags = event[4:8]
+      no_move = [seat for seat in retired if reasons[seat] == "NO_LEGAL_MOVE"]
+      report = {
+        "ply": index,
+        "action": action,
+        "outcome": event[3],
+        "flag_cells": flags,
+        "flag_captured": any(reasons[seat] == "FLAG_CAPTURED" for seat in retired),
+        "no_move_eliminated": sum(1 << seat for seat in no_move),
+      }
+      clockwise = self.app.update(clockwise["id"], "move", report)
+      counterclockwise = self.app.update(
+        counterclockwise["id"],
+        "move",
+        {
+          **report,
+          "action": mirror_action(action),
+          "flag_cells": [mirror[flags[seat]] if flags[seat] >= 0 else -1 for seat in seats],
+          "no_move_eliminated": sum(1 << seats[seat] for seat in no_move),
+        },
+      )
+
+    self.assertEqual((clockwise["turn"], counterclockwise["turn"]), (viewer, mirrored_viewer))
+    for state, seat in ((clockwise, viewer), (counterclockwise, mirrored_viewer)):
+      self.assertNotIn("layouts", state)
+      self.assertNotIn("perspectives", state)
+      cells = np.asarray(state["cells"])
+      self.assertTrue(np.all(cells[cells[:, 1] != seat, 2] == -1))
+
+    expected = self.app.update(clockwise["id"], "analysis", {"ply": ply})
+    expected_view, expected_actions = self.policy.view, self.policy.actions
+    cw_game = self.app.get(clockwise["id"]).game
+    ccw_game = self.app.get(counterclockwise["id"]).game
+    native_cw = cw_game.observe(history_limit=16, canonical=True)
+    native_ccw = ccw_game.observe(history_limit=16, canonical=True)
+    self.assertTrue(np.any(native_cw["history"][:, 4:8] >= 0))
+    self.assertTrue(np.any(native_cw["history"][:, 8] > 0))
+    self.assertTrue(np.any(native_cw["capture_counts"]))
+    self.assertNotEqual(native_cw["global"][11], native_ccw["global"][11])
+    self.assertEqual(expected_view.keys(), native_cw.keys())
+    for key in native_cw:
+      np.testing.assert_array_equal(expected_view[key], native_cw[key], err_msg=key, strict=True)
+
+    actual = self.app.update(counterclockwise["id"], "analysis", {"ply": ply})
+    self.assertEqual(self.policy.view.keys(), expected_view.keys())
+    for key in expected_view:
+      np.testing.assert_array_equal(
+        self.policy.view[key], expected_view[key], err_msg=key, strict=True
+      )
+    np.testing.assert_array_equal(self.policy.actions, expected_actions, strict=True)
+    self.assertEqual(actual["value"], expected["value"])
+    self.assertEqual(
+      actual["moves"],
+      [{**move, "action": mirror_action(move["action"])} for move in expected["moves"]],
+    )
+    self.assertTrue(all(move["action"] in counterclockwise["legal"] for move in actual["moves"]))
+    self.assertEqual(self.app.get(counterclockwise["id"]).state(), counterclockwise)
 
   def test_invalid_report_is_atomic_and_terminal_report_can_be_undone(self):
     opening = self.create(judge.random_layouts(73)[self.seat].tolist(), self.seat)

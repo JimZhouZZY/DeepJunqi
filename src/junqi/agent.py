@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from . import (
+  CELLS,
   KINDS,
   LAYOUT_SIZE,
   NO_ACTION,
@@ -87,6 +88,61 @@ def sample_actions(logits, legal_ids):
 
 
 # 行棋策略：工厂、历史窗口适配与推理时的动作选择。
+@lru_cache(maxsize=1)
+def _four_dark_mirror():
+  coordinates = board()["coordinates"]
+  by_position = {tuple(row): index for index, row in enumerate(coordinates)}
+  axis = int(coordinates[:, 0].min()) + int(coordinates[:, 0].max())
+  cells = np.array([by_position[axis - int(x), y] for x, y in coordinates] + [-1], dtype=np.int32)
+  seats = (-np.arange(SEATS)) % SEATS
+  masks = np.arange(1 << SEATS)
+  mirrored_masks = sum(((masks >> seat) & 1) << target for seat, target in enumerate(seats))
+  # 查表的末项对应 OBS 中的 -1，保留空格、未亮旗和历史填充。
+  return cells, np.append(seats, -1), np.append(mirrored_masks, -1)
+
+
+def _mirror_four_dark_observation(view, cells, seats, masks):
+  reflected = dict(view)
+  cell_order = cells[:CELLS]
+  seat_order = seats[:SEATS]
+  board_rows = view["cells"][cell_order]
+  board_rows[:, 1] = seats[board_rows[:, 1]]
+  board_rows[:, 6:8] = view["cells"][:, 6:8]
+  reflected["cells"] = board_rows
+  for field in ("piece_support", "capture_counts"):
+    if field in view:
+      reflected[field] = view[field][cell_order]
+  if "remaining_inventory" in view:
+    reflected["remaining_inventory"] = view["remaining_inventory"][seat_order]
+
+  history = view["history"].copy()
+  history[:, 0] = seats[history[:, 0]]
+  history[:, 1:3] = cells[history[:, 1:3]]
+  history[:, 4:8] = cells[history[:, 4:8][:, seat_order]]
+  history[:, 8] = masks[history[:, 8]]
+  reflected["history"] = history
+  status = view["global"].copy()
+  status[[0, 1, 11]] = seats[status[[0, 1, 11]]]
+  status[6:10] = status[6:10][seat_order]
+  reflected["global"] = status
+  return reflected
+
+
+def four_dark_policy_inputs(game, history_length):
+  """返回模型观测、模型合法动作，以及逐项对应的裁判 canonical 动作。"""
+  view = game.observe(history_limit=history_length, canonical=True)
+  actions = game.legal_actions(canonical=True)
+  if game.direction == 1:
+    return view, actions, actions
+
+  # 转到本席朝北后做左右镜像，交换东、西。队伍归属与历史时间顺序保持原样。
+  cells, seats, masks = _four_dark_mirror()
+  mirrored_actions = cells[actions // CELLS] * CELLS + cells[actions % CELLS]
+  order = np.argsort(mirrored_actions)
+  view = _mirror_four_dark_observation(view, cells, seats, masks)
+  return view, mirrored_actions[order], actions[order]
+
+
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet
