@@ -650,13 +650,13 @@ def collect(
             profile=profile,
           )
         actions[learner_rows] = selected
-        if not config.use_capture_counts and "capture_counts" in learner_obs:
-          # 教师或冻结对手仍读取完整观测，旧学员只保留自身训练所需的字段。
-          learner_obs = {
-            key: value for key, value in learner_obs.items() if key != "capture_counts"
-          }
+        # 剩余库存仅供策略推断；PPO 轨迹只保存学员使用的观测。
+        training_obs = learner_obs.copy()
+        training_obs.pop("remaining_inventory", None)
+        if not config.use_capture_counts:
+          training_obs.pop("capture_counts", None)
         rollout.add(
-          learner_obs,
+          training_obs,
           learner_ids,
           learner_offsets,
           learner_rows,

@@ -116,19 +116,9 @@ __device__ inline bool has_move(const DeviceGame &game, const DeviceBoard &board
     return false;
   }
   for (int source = 0; source < cells; ++source) {
-    if (!legal_detail::movable_source(game, board, seat, source)) {
-      continue;
-    }
-    for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
-      if (legal_detail::allowed_destination(game, board, seat, board.road[edge])) {
-        return true;
-      }
-    }
-    // 铁路长步必以合法的相邻一步起步，只需检查各条射线的首格。
-    for (int edge = board.rail_offsets[source]; edge < board.rail_offsets[source + 1]; ++edge) {
-      if (legal_detail::allowed_destination(game, board, seat, board.rail[edge])) {
-        return true;
-      }
+    if (legal_detail::movable_source(game, board, seat, source) &&
+        legal_detail::has_open_neighbor(game, board, seat, source)) {
+      return true;
     }
   }
   return false;

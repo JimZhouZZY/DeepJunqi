@@ -36,6 +36,29 @@ class TrainingTests(unittest.TestCase):
     with patch.object(sys, "argv", command + ["--no-capture-counts"]):
       self.assertFalse(resolved_config(move_train.parse_args(), saved=None).use_capture_counts)
 
+  def test_teacher_keeps_inventory_while_learner_stores_only_model_inputs(self):
+    def teacher(obs, ids, offsets, rng):
+      self.assertEqual(obs["remaining_inventory"].shape, (1, 4, 12))
+      self.assertIn("capture_counts", obs)
+      return ids[offsets[:-1]]
+
+    for use_counts in (False, True):
+      with self.subTest(use_counts=use_counts):
+        config = Config(
+          envs=1, architecture="ataraxos", greedy_fraction=0, use_capture_counts=use_counts
+        )
+        rollout, _ = move_train.collect(
+          torch.nn.Identity(),
+          config,
+          np.random.default_rng(73),
+          "cpu",
+          imitation=True,
+          teacher=teacher,
+        )
+        self.assertGreater(len(rollout), 0)
+        self.assertNotIn("remaining_inventory", rollout.obs)
+        self.assertEqual("capture_counts" in rollout.obs, use_counts)
+
   def test_team_targets_are_from_acting_seat_even_if_eliminated(self):
     # Seat 2 could already be eliminated by game 0's final move. Its earlier
     # decisions have the same target as seat 0's, since their team won.
