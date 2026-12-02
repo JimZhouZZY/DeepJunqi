@@ -558,7 +558,7 @@ def select_actions(model, observation, legal, counts, mask, deterministic, devic
   # 同场模型可使用不同的历史窗口，每个模型读取与训练时相同的最近若干步。
   history_length = getattr(model, "history_length", None)
   if history_length is not None and view["history"].shape[1] > history_length:
-    view["history"] = view["history"][:, -history_length:]
+    view["history"] = view["history"][:, view["history"].shape[1] - history_length :]
     view["global"][:, 10].clamp_(max=history_length)
   logits, _ = model(
     view,

@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from junqi import KINDS, LAYOUT_SIZE
+from junqi import KINDS, LAYOUT_SIZE, setup_train
 from junqi.joint_train import (
   _deserialize_setup_replay,
   _replace_setup_samples,
@@ -10,7 +10,7 @@ from junqi.joint_train import (
   _subset_setup_samples,
 )
 from junqi.networks import AtaraxosSetupNet
-from junqi.setup_train import SetupSamples, sample_layouts, sample_setup_pool, setup_loss
+from junqi.setup_train import SetupSamples, sample_layouts, sample_setup_pool, save_bank, setup_loss
 
 
 def test_setup_loss_has_finite_linear_entropy_target_and_gradients():
@@ -76,7 +76,9 @@ def test_frozen_move_setup_training_can_update_sampled_policy():
   # 同一策略温度下，逐格采样和整阵型重算的对数概率应当一致。
   torch.manual_seed(113)
   reference = AtaraxosSetupNet(width=16, depth=1, heads=2)
-  samples = sample_setup_pool(reference, 4, np.random.default_rng(9), "cpu", 0.7)
+  rng = np.random.default_rng(9)
+  generator = torch.Generator().manual_seed(int(rng.integers(np.iinfo(np.int64).max)))
+  samples = sample_setup_pool(reference, 4, rng, "cpu", 0.7, generator=generator)
   np.testing.assert_array_equal(layouts, samples.layouts)
   torch.testing.assert_close(per_slot, samples.selected_log_probs, atol=1e-5, rtol=1e-5)
   before = model.policy.weight.detach().clone()
@@ -85,6 +87,74 @@ def test_frozen_move_setup_training_can_update_sampled_policy():
   torch.optim.Adam(model.parameters(), lr=1e-3).step()
   assert torch.isfinite(model.policy.weight).all()
   assert not torch.equal(before, model.policy.weight)
+
+
+def test_standalone_setup_seed_controls_sampling_and_saved_layout_bank(tmp_path):
+  model = AtaraxosSetupNet(width=16, depth=1, heads=2)
+  for path, seed, torch_seed in (("a.npz", 41, 13), ("b.npz", 41, 23), ("c.npz", 42, 13)):
+    torch.manual_seed(torch_seed)
+    before = torch.get_rng_state()
+    save_bank(model, tmp_path / path, 4, seed, "cpu", 1.0)
+    assert torch.equal(before, torch.get_rng_state())
+
+  with (
+    np.load(tmp_path / "a.npz") as first,
+    np.load(tmp_path / "b.npz") as repeated,
+    np.load(tmp_path / "c.npz") as different,
+  ):
+    np.testing.assert_array_equal(first["layouts"], repeated["layouts"])
+    assert not np.array_equal(first["layouts"], different["layouts"])
+
+
+def test_standalone_setup_cli_repeats_checkpoint_and_bank_with_same_seed(tmp_path, monkeypatch):
+  monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+  monkeypatch.setattr(setup_train, "load_move", lambda path, device: (None, 4))
+  monkeypatch.setattr(
+    setup_train,
+    "AtaraxosSetupNet",
+    lambda **kwargs: AtaraxosSetupNet(width=16, depth=1, heads=2),
+  )
+  game_seeds = []
+
+  def play(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
+    game_seeds.append(seed)
+    state = torch.zeros(len(layouts), 12, dtype=torch.int32)
+    state[:, 4] = 1
+    state[:, 5] = torch.arange(len(layouts)) % 2
+    return state
+
+  monkeypatch.setattr(setup_train, "play_batch", play)
+  for prefix, global_seed in (("first", 61), ("second", 62)):
+    torch.manual_seed(global_seed)
+    setup_train.train_two_setup(
+      [
+        "--move-checkpoint",
+        "unused.pt",
+        "--output",
+        str(tmp_path / f"{prefix}.pt"),
+        "--layout-bank",
+        str(tmp_path / f"{prefix}.npz"),
+        "--device",
+        "cpu",
+        "--updates",
+        "1",
+        "--games",
+        "4",
+        "--bank-size",
+        "4",
+        "--seed",
+        "31",
+      ]
+    )
+  assert game_seeds == [32, 32]
+  first = torch.load(tmp_path / "first.pt", weights_only=True)
+  second = torch.load(tmp_path / "second.pt", weights_only=True)
+  torch.testing.assert_close(first["model"], second["model"], rtol=0, atol=0)
+  with (
+    np.load(tmp_path / "first.npz") as first_bank,
+    np.load(tmp_path / "second.npz") as second_bank,
+  ):
+    np.testing.assert_array_equal(first_bank["layouts"], second_bank["layouts"])
 
 
 def test_old_setup_replay_restores_masked_entropy_and_outcomes():

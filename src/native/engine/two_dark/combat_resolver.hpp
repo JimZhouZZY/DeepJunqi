@@ -12,14 +12,10 @@ class CombatResolver {
 public:
   CombatResolver(State &state);
 
-  // 解析战斗结果
-  // 返回 CombatResult 并更新游戏状态
+  // 应用战果及夺旗终局，回合推进由 Environment 负责。
   CombatResult resolve_combat(int from, int to, bool known_engineer = false);
 
   static CombatResult execute_combat(PieceType attacker, PieceType defender);
-
-  // 检查当前玩家是否有可移动的棋子
-  bool has_movable_pieces(PlayerId player);
 
 private:
   State &state_;

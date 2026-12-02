@@ -39,6 +39,8 @@ from .checkpoint import (
   restore_rng,
   rng_state,
   save_progress,
+  training_output,
+  write_json,
 )
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
@@ -1667,10 +1669,15 @@ def _select_advantage_rows(advantages, quantile, minimum, device):
   magnitudes = advantages.abs()
   local_size = torch.tensor([len(magnitudes)], device=device, dtype=torch.int64)
   dist.all_reduce(local_size, op=dist.ReduceOp.MAX)
-  padded = torch.full((int(local_size.item()),), -1.0, device=device)
+  max_size = int(local_size.item())
+  if max_size == 0:
+    return torch.empty(0, device=device, dtype=torch.long)
+  padded = torch.full((max_size,), -1.0, device=device)
   padded[: len(magnitudes)] = magnitudes
   gathered = [torch.empty_like(padded) for _ in range(dist.get_world_size())]
   dist.all_gather(gathered, padded)
+  if len(magnitudes) == 0:
+    return torch.empty(0, device=device, dtype=torch.long)
   values = torch.cat(gathered)
   threshold = torch.quantile(values[values >= 0], quantile)
   selected = torch.nonzero(
@@ -1723,6 +1730,9 @@ def _policy_step(model, observation, legal, counts, mask, device):
 
 
 def collect_segment(model, opponent_model, batch, config, device, first, opponent_team, update):
+  # 各进程的学员走子数可以不同，采样前向不需要 DDP 广播常量缓冲。
+  if isinstance(model, DistributedDataParallel):
+    model = model.module
   model.eval()
   if opponent_model is not None:
     opponent_model.eval()
@@ -1732,14 +1742,6 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
   total_steps = 0
   pending_read = None
   rollout_limit = min(config.max_plies, 2 * config.train_every_per_player)
-  terminal_action_flags = torch.zeros(
-    batch.size * rollout_limit,
-    dtype=torch.bool,
-    device=device,
-  )
-  previous_learner_row = torch.full((batch.size,), -1, dtype=torch.long, device=device)
-  last_learner_row = torch.full((batch.size,), -1, dtype=torch.long, device=device)
-  logged_rows = 0
   with torch.inference_mode():
     for rollout_step in range(rollout_limit):
       if pending_read is None:
@@ -1768,9 +1770,6 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
         selected[opponent_mask] = opponent_selected[opponent_mask]
       if bool(learner_mask.any()):
         row_environment = torch.arange(batch.size, device=device, dtype=torch.int64)[learner_mask]
-        row_ids = torch.arange(logged_rows, logged_rows + len(row_environment), device=device)
-        previous_learner_row[row_environment] = last_learner_row[row_environment]
-        last_learner_row[row_environment] = row_ids
         observations.append(
           {key: value[learner_mask].clone() for key, value in observation.items()}
         )
@@ -1784,53 +1783,41 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
         rollout_groups.append(
           torch.full((len(row_environment),), rollout_step, dtype=torch.long, device=device)
         )
-        logged_rows += len(row_environment)
       actions = legal.gather(1, selected[:, None]).squeeze(1)
       actions = torch.where(active, actions, torch.full_like(actions, -1))
       batch.step(actions)
-      next_observation, next_legal, next_counts = batch.read()
-      pending_read = (next_observation, next_legal, next_counts)
-      newly_done = next_observation["global"][:, 4] != 0
-      done_rows = last_learner_row[newly_done]
-      done_rows = done_rows[done_rows >= 0]
-      if len(done_rows):
-        terminal_action_flags[done_rows] = True
-      previous_done_rows = previous_learner_row[newly_done]
-      previous_done_rows = previous_done_rows[previous_done_rows >= 0]
-      if len(previous_done_rows):
-        # 终局标记随采样行保存，胜负标签在片段合并时转换为该行的席位视角。
-        terminal_action_flags[previous_done_rows] = True
+      pending_read = batch.read()
       total_steps += int(active.sum())
+  final_observation, final_legal, _ = pending_read if pending_read is not None else batch.read()
   batch.check()
-  if not observations:
-    final_observation = pending_read[0] if pending_read is not None else batch.read()[0]
-    return (
-      None,
-      total_steps,
-      0,
-      {"opponent_games": 0, "opponent_wins": 0, "opponent_draws": 0},
-      final_observation["global"].clone(),
-    )
-  final_observation = pending_read[0] if pending_read is not None else batch.read()[0]
-  batch.check()
-  observations = {key: torch.cat([row[key] for row in observations]) for key in observations[0]}
-  legal_rows = torch.cat(legal_rows)
-  action_rows = torch.cat(action_rows)
-  old_logprob_rows = torch.cat(old_logprob_rows)
-  outcome_prob_rows = torch.cat(outcome_prob_rows)
-  behavior_rows = torch.cat(behavior_rows)
-  trajectory_rows = torch.cat(trajectory_rows)
-  terminal_relative_rows = torch.cat(terminal_relative_rows)
-  rollout_groups = torch.cat(rollout_groups)
-  terminal_action_rows = terminal_action_flags[:logged_rows]
+  if observations:
+    observations = {key: torch.cat([row[key] for row in observations]) for key in observations[0]}
+    legal_rows = torch.cat(legal_rows)
+    action_rows = torch.cat(action_rows)
+    old_logprob_rows = torch.cat(old_logprob_rows)
+    outcome_prob_rows = torch.cat(outcome_prob_rows)
+    behavior_rows = torch.cat(behavior_rows)
+    trajectory_rows = torch.cat(trajectory_rows)
+    terminal_relative_rows = torch.cat(terminal_relative_rows)
+    rollout_groups = torch.cat(rollout_groups)
+  else:
+    # 冻结对手可能独自在片段开头结束对局。空片段也须保留终局供前一片段使用。
+    observations = {key: value[:0].clone() for key, value in final_observation.items()}
+    legal_rows = final_legal[:0].clone()
+    action_rows = trajectory_rows = rollout_groups = torch.empty(0, device=device, dtype=torch.long)
+    old_logprob_rows = torch.empty(0, device=device, dtype=torch.float32)
+    outcome_prob_rows = torch.empty((0, 3), device=device, dtype=torch.float32)
+    behavior_rows = torch.empty(legal_rows.shape, device=device, dtype=torch.float32)
+    terminal_relative_rows = final_observation["global"][:0, 11].clone()
   final_global = final_observation["global"].clone()
-  terminal_games = (final_global[:, 4] != 0) & (final_global[:, 5] >= 0)
+  finished_games = final_global[:, 4] != 0
+  terminal_games = finished_games & (final_global[:, 5] >= 0)
   opponent_games = opponent_team >= 0
   opponent_relative = torch.remainder(
     opponent_team + torch.as_tensor(first, device=device, dtype=torch.int32), 2
   )
   opponent_wins = opponent_games & terminal_games & (final_global[:, 5] == opponent_relative)
-  opponent_draws = opponent_games & (final_global[:, 5] < 0)
+  opponent_draws = opponent_games & finished_games & (final_global[:, 5] < 0)
   opponent_stats = {
     "opponent_games": int(opponent_games.sum()),
     "opponent_wins": int(opponent_wins.sum()),
@@ -1845,11 +1832,9 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
       "outcome_probs": outcome_prob_rows,
       "behavior": behavior_rows,
       "trajectories": trajectory_rows,
-      "environment": trajectory_rows // 2,
       "terminal_relative": terminal_relative_rows,
       "groups": rollout_groups,
-      "game_done": terminal_action_rows,
-      "final_done": final_global[:, 4].clone() != 0,
+      "final_done": finished_games,
       "final_winner": final_global[:, 5].clone(),
       "update": update,
     },
@@ -1864,6 +1849,29 @@ def join_segments(segments, final_global, update):
   """拼接估计回报所需的轨迹，训练行仍使用原片段中的索引。"""
   if not segments:
     return None
+  done = torch.stack([segment["final_done"] for segment in segments])
+  winners = torch.stack([segment["final_winner"] for segment in segments])
+  envs = torch.arange(len(final_global), device=done.device)
+  # 已结束的环境在下一片段前重置。同一环境不同对局的轨迹不能互相引导价值。
+  episode_indices = len(envs) * (done.cumsum(dim=0) - done.long()) + envs
+  unfinished = -2
+  episode_winners = winners.new_full((done.numel(),), unfinished)
+  episode_winners.scatter_reduce_(
+    0, episode_indices.flatten(), torch.where(done, winners, unfinished).flatten(), reduce="amax"
+  )
+  trajectories = torch.cat(
+    [
+      2 * episode_indices[index, segment["trajectories"] // 2] + segment["trajectories"] % 2
+      for index, segment in enumerate(segments)
+    ]
+  )
+  # 每席只标记自己最后一次采样，即使终局动作来自下一片段或冻结对手。
+  rows = torch.arange(len(trajectories), device=done.device)
+  last_rows = rows.new_full((2 * done.numel(),), -1)
+  last_rows.scatter_reduce_(0, trajectories, rows, reduce="amax")
+  row_winners = episode_winners[trajectories // 2]
+  terminal = (row_winners != unfinished) & (rows == last_rows[trajectories])
+  relative_first = torch.cat([segment["terminal_relative"] for segment in segments])
   train_index = len(segments) - 2 if len(segments) >= 2 else len(segments) - 1
   train_offset = sum(len(segment["actions"]) for segment in segments[:train_index])
   rollout = {
@@ -1874,20 +1882,12 @@ def join_segments(segments, final_global, update):
     "behavior": segments[train_index]["behavior"],
     "td_train_offset": train_offset,
     "td_outcome_probs": torch.cat([segment["outcome_probs"] for segment in segments]),
-    "td_trajectories": torch.cat([segment["trajectories"] for segment in segments]),
-    "td_environment": torch.cat([segment["environment"] for segment in segments]),
-    "td_terminal_relative": torch.cat([segment["terminal_relative"] for segment in segments]),
+    "td_trajectories": trajectories,
     "td_groups": torch.cat([segment["groups"] + i * 10000 for i, segment in enumerate(segments)]),
-    "td_game_done": torch.cat([segment["game_done"] for segment in segments]),
+    "td_game_done": terminal,
+    "outcomes": terminal_outcomes(row_winners, terminal, relative_first),
     "update": update,
   }
-  done = rollout["td_game_done"]
-  winner = torch.cat([segment["final_winner"][segment["environment"]] for segment in segments])
-  rollout["outcomes"] = terminal_outcomes(
-    winner,
-    done,
-    rollout["td_terminal_relative"],
-  )
   return rollout
 
 
@@ -1908,15 +1908,6 @@ def optimize_segments(model, optimizer, rollout, config, device, train_rows=None
   if train_rows is None:
     train_rows = np.arange(len(actions), dtype=np.int64)
   train_rows = np.asarray(train_rows, dtype=np.int64)
-  if len(train_rows) == 0:
-    return {
-      "loss": 0.0,
-      "value_loss": 0.0,
-      "policy_loss": 0.0,
-      "entropy": 0.0,
-      "samples": 0,
-      "used_samples": 0,
-    }
   local_train_rows = torch.as_tensor(train_rows, device=device, dtype=torch.long)
   target_train_rows = local_train_rows + int(rollout["td_train_offset"])
   selected_local = _select_advantage_rows(
@@ -2080,8 +2071,17 @@ def _load_policy_checkpoint(path, config, device):
 
 def train_segments(args):
   dist.init_process_group("nccl")
-  rank = dist.get_rank()
-  device = device_for_rank()
+  try:
+    rank = dist.get_rank()
+    device = device_for_rank()
+    output = Path(args.output_dir)
+    with training_output(output, args.resume):
+      _train_segments(args, rank, device, output)
+  finally:
+    dist.destroy_process_group()
+
+
+def _train_segments(args, rank, device, output):
   torch.set_float32_matmul_precision("high")
   library = _load_library(args.layout_library)
   checkpoint = None
@@ -2209,12 +2209,11 @@ def train_segments(args):
   opponent_model = None
   if config.opponent_checkpoint:
     opponent_model = _load_policy_checkpoint(config.opponent_checkpoint, config, device)
-  output = Path(args.output_dir)
+  metrics_path = output / "metrics.jsonl"
   if rank == 0:
-    output.mkdir(parents=True, exist_ok=True)
-    (output / "config.json").write_text(
-      json.dumps(asdict(config), indent=2) + "\n", encoding="utf-8"
-    )
+    if restoring:
+      reconcile_metrics(metrics_path, update - 1)
+    write_json(output / "config.json", asdict(config))
   dist.barrier()
   first = np.arange(config.envs, dtype=np.uint8) % 2
   layouts = _layouts(config, rank, library, update)
@@ -2292,7 +2291,7 @@ def train_segments(args):
       global_steps = sum(int(item["steps"]) for item in gathered)
       env_steps_total += global_steps
       record = {"update": update, "env_steps_total": env_steps_total, "ranks": gathered}
-      with (output / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+      with metrics_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, allow_nan=False) + "\n")
       atomic_save(
         {
@@ -2311,7 +2310,6 @@ def train_segments(args):
       print(json.dumps(record), flush=True)
     dist.barrier()
     update += 1
-  dist.destroy_process_group()
 
 
 def segment_main(argv):
@@ -2503,6 +2501,12 @@ def _save_teacher(model, optimizer, config, update, output):
 
 
 def train_teacher(args):
+  output = Path(args.output_dir)
+  with training_output(output):
+    _train_teacher(args, output)
+
+
+def _train_teacher(args, output):
   if not torch.cuda.is_available():
     raise RuntimeError("warm-start requires CUDA")
   device = torch.device(args.device)
@@ -2531,9 +2535,7 @@ def train_teacher(args):
   ).to(device)
   optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
   teacher = HiddenMacV7Teacher()
-  output = Path(args.output_dir)
-  output.mkdir(parents=True, exist_ok=True)
-  (output / "config.json").write_text(json.dumps(asdict(config), indent=2) + "\n", encoding="utf-8")
+  write_json(output / "config.json", asdict(config))
   with (output / "metrics.jsonl").open("a", encoding="utf-8") as metrics:
     for update in range(1, args.updates + 1):
       began = time.perf_counter()

@@ -13,7 +13,13 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from . import judge
-from .checkpoint import atomic_save, device_rng_state, restore_device_rng
+from .checkpoint import (
+  atomic_save,
+  device_rng_state,
+  reconcile_metrics,
+  restore_device_rng,
+  training_output,
+)
 from .judge import CudaBatch
 from .move_train import (
   SegmentConfig,
@@ -255,30 +261,19 @@ def _setup_update(
   return stats
 
 
-def _prepare_output(output: Path, checkpoint_update: int) -> None:
-  output.mkdir(parents=True, exist_ok=True)
-  metrics = output / "metrics.jsonl"
-  if not metrics.exists():
-    if (output / "latest.pt").exists() and checkpoint_update == 0:
-      raise ValueError("output already contains a checkpoint; use --resume or a new directory")
-    return
-  if checkpoint_update == 0:
-    raise ValueError("output already contains training metrics; use --resume or a new directory")
-  payload = metrics.read_bytes()
-  lines = payload.splitlines(keepends=True)
-  if lines and not lines[-1].endswith(b"\n"):
-    lines.pop()
-  kept = b"".join(line for line in lines if int(json.loads(line)["update"]) <= checkpoint_update)
-  if kept != payload:
-    temporary = metrics.with_suffix(".tmp")
-    temporary.write_bytes(kept)
-    temporary.replace(metrics)
-
-
 def run(args):
   dist.init_process_group("nccl")
-  rank = dist.get_rank()
-  device = device_for_rank()
+  try:
+    rank = dist.get_rank()
+    device = device_for_rank()
+    output = Path(args.output_dir)
+    with training_output(output, args.resume):
+      _run(args, rank, device, output)
+  finally:
+    dist.destroy_process_group()
+
+
+def _run(args, rank, device, output):
   torch.set_float32_matmul_precision("high")
   checkpoint = None
   if args.resume:
@@ -395,12 +390,9 @@ def run(args):
     checkpoint.get("setup_replay") if checkpoint else None
   )
   final_global = None
-  output = Path(args.output_dir)
   if rank == 0:
-    latest = output / "latest.pt"
-    if latest.exists() and (not args.resume or latest.resolve() != Path(args.resume).resolve()):
-      raise ValueError("existing run must resume from its latest.pt; use a new directory to branch")
-    _prepare_output(output, start_update - 1)
+    if args.resume:
+      reconcile_metrics(output / "metrics.jsonl", start_update - 1)
     if args.milestone_updates:
       (output / "evaluation-schedule").mkdir(exist_ok=True)
   dist.barrier()
@@ -588,7 +580,6 @@ def run(args):
         flush=True,
       )
     dist.barrier()
-  dist.destroy_process_group()
 
 
 def main():

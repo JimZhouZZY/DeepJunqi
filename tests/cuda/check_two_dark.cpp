@@ -9,6 +9,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 extern "C" int junqi_two_cuda_topology(DeviceBoard *);
 extern "C" int junqi_two_cuda_initialize(DeviceGame *, const DeviceBoard *, const unsigned char *,
@@ -37,6 +38,80 @@ void require(bool condition, const char *message) {
     throw std::runtime_error(message);
 }
 
+void check_terminal_settlement(DeviceGame &gpu, const DeviceBoard &board, int &chosen,
+                               int &errors) {
+  using namespace junqi::twodark;
+  const auto kind = [](int piece) {
+    return piece == EMPTY ? kinds : piece_kind_index(static_cast<PieceType>(std::abs(piece)));
+  };
+  for (int scenario = 0; scenario < 3; ++scenario) {
+    const bool flag_capture = scenario == 0;
+    const bool quiet_finish = scenario == 2;
+    const int source = flag_capture ? 53 : 25;
+    const int target = flag_capture ? 58 : (quiet_finish ? 20 : 30);
+    std::vector<int> position(BOARD_SIZE, EMPTY);
+    position[1] = FLAG;
+    position[58] = -FLAG;
+    position[source] = flag_capture ? BOMB : FIELD_MARSHAL;
+    position[quiet_finish ? 56 : 30] = -LIEUTENANT;
+    if (flag_capture)
+      position[56] = -LIEUTENANT;
+
+    Environment cpu;
+    cpu.load_board_state(position, RED);
+    require(cpu.check_move(source, target).legal, "illegal terminal fixture");
+    cpu.step(source, target);
+    require(cpu.is_game_over() && cpu.get_winner() == RED, "CPU fixture should end in a red win");
+
+    gpu = {};
+    gpu.winner = -1;
+    gpu.ply = scenario == 1 ? 999 : 0;
+    gpu.quiet_plies = quiet_finish ? 199 : 0;
+    for (int seat = 0; seat < seats; ++seat) {
+      gpu.alive[seat] = 1;
+      gpu.revealed_flags[seat] = no_cell;
+      for (auto &inventory : gpu.remaining[seat])
+        std::copy(INVENTORY.begin(), INVENTORY.end(), inventory);
+    }
+    for (int cell = 0; cell < cells; ++cell) {
+      const int piece = position[cell];
+      gpu.owner[cell] = piece == EMPTY ? no_cell : int(piece < 0);
+      gpu.kind[cell] = kind(piece);
+      for (int viewer = 0; viewer < seats; ++viewer) {
+        gpu.support[viewer][cell] = piece == EMPTY ? 0 : 1u << gpu.kind[cell];
+      }
+    }
+    if (flag_capture) {
+      gpu.support[0][56] |= 1u << kind(FLAG);
+      gpu.support[0][58] |= 1u << kind(LIEUTENANT);
+    }
+
+    const int expected_ply = gpu.ply + 1;
+    const int expected_quiet = quiet_finish ? 200 : 0;
+    chosen = Environment::get_action_index(source, target);
+    errors = 0;
+    check_cuda(junqi_two_cuda_step(&gpu, &board, 1, &chosen, &errors, nullptr));
+    check_cuda(cudaDeviceSynchronize());
+    require(errors == 0 && gpu.done && gpu.turn == no_cell && gpu.winner == 0,
+            "GPU decisive result must precede the draw clocks");
+    require(gpu.ply == expected_ply && gpu.quiet_plies == expected_quiet,
+            "GPU terminal move must update both clocks exactly once");
+    require(gpu.events[(gpu.ply - 1) % history_capacity].eliminated == (1u << 1),
+            "GPU terminal event must mark the losing seat");
+    if (flag_capture) {
+      require(gpu.support[0][56] == (1u << kind(LIEUTENANT)),
+              "the captured flag cannot remain a candidate elsewhere");
+    }
+    const auto settled = cpu.get_perfect_state();
+    for (int cell = 0; cell < cells; ++cell) {
+      const int piece = settled[cell];
+      require(gpu.owner[cell] == (piece == EMPTY ? no_cell : int(piece < 0)) &&
+                gpu.kind[cell] == kind(piece),
+              "CPU and GPU disagree on the terminal board");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -54,6 +129,7 @@ int main() {
   const auto errors = buffer<int>(1);
   const auto chosen = buffer<int>(1);
   require(junqi_two_cuda_topology(board.get()) == 0, "topology export failed");
+  check_terminal_settlement(*gpu.get(), *board.get(), *chosen.get(), *errors.get());
 
   std::mt19937 rng(42);
   int steps = 0;
@@ -83,6 +159,8 @@ int main() {
       check_cuda(cudaDeviceSynchronize());
       require(errors[0] == 0, "CUDA engine error");
       require(bool(state[4]) == cpu.is_game_over(), "CPU and CUDA disagree on game termination");
+      require(state[2] == cpu.get_turn_count() && state[3] == cpu.get_no_capture_ply(),
+              "CPU and CUDA disagree on game clocks");
       if (cpu.is_game_over()) {
         const auto winner = cpu.get_winner();
         require(state[5] == (winner == NONE ? -1 : int((winner == BLACK) != viewer)),

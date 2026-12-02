@@ -86,9 +86,73 @@ class EloTests(unittest.TestCase):
     select_actions(policy, *args)
     policy.history_length = 2
     select_actions(policy, *args)
+    policy.history_length = 0
+    select_actions(policy, *args)
     torch.testing.assert_close(seen[0][0], obs["history"])
     torch.testing.assert_close(seen[1][0], obs["history"][:, -2:])
-    self.assertEqual((seen[0][1], seen[1][1], int(obs["global"][0, 10])), (4, 2, 4))
+    self.assertEqual(seen[2][0].shape, (1, 0, 10))
+    self.assertEqual([count for _, count in seen] + [int(obs["global"][0, 10])], [4, 2, 0, 4])
+
+  def test_two_dark_standalone_arena_uses_the_longer_history_when_facing_a_reference(self):
+    from types import SimpleNamespace
+
+    from junqi.arena import evaluate_two
+
+    current = SimpleNamespace(history_length=2)
+    reference = SimpleNamespace(history_length=5)
+    results = {
+      "games": 3,
+      "decisive": 0,
+      "left_wins": 0,
+      "right_wins": 0,
+      "left_win_rate_all": 0.0,
+      "right_win_rate_all": 0.0,
+      "left_win_rate_decisive": 0.0,
+      "right_win_rate_decisive": 0.0,
+    }
+    with (
+      patch("torch.cuda.set_device"),
+      patch(
+        "junqi.arena.load_move_model",
+        side_effect=[
+          (current, {"update": 10, "config": {"history_limit": 2}}, "model"),
+          (reference, {"update": 5, "config": {"history_limit": 5}}, "model"),
+        ],
+      ),
+      patch("junqi.arena.play_pair", return_value=results) as play,
+      patch("builtins.print"),
+    ):
+      evaluate_two(["--checkpoint", "new.pt", "--reference-checkpoint", "old.pt", "--games", "3"])
+    self.assertEqual(
+      [call.args[:2] for call in play.call_args_list],
+      [(current, None), (None, current), (current, reference), (reference, current)],
+    )
+    self.assertEqual([call.args[4] for call in play.call_args_list], [2, 2, 5, 5])
+
+  def test_two_dark_standalone_arena_rejects_nonpositive_game_count_before_cuda(self):
+    from junqi.arena import evaluate_two
+
+    with patch("torch.cuda.set_device") as set_device, self.assertRaises(SystemExit):
+      evaluate_two(["--checkpoint", "unused.pt", "--games", "0"])
+    set_device.assert_not_called()
+
+  def test_two_dark_standalone_scores_only_terminal_results(self):
+    import torch
+
+    from junqi.arena import _play_teacher, play_pair
+
+    state = torch.zeros(2, 12, dtype=torch.int32)
+    state[:, 2] = 10
+    state[0, 4] = 1
+    state[0, 5] = -1
+    arguments = (None, None, [None, None], [0, 1], 4, "cpu", 10, True, 0)
+    with patch("junqi.arena.play_batch", return_value=state):
+      for play in (play_pair, _play_teacher):
+        with self.subTest(play=play), self.assertRaisesRegex(RuntimeError, "1 of 2 .* unfinished"):
+          play(*arguments)
+      state[1, 4] = 1
+      self.assertEqual(play_pair(*arguments)["undecided_or_limit"], 1)
+      self.assertEqual(_play_teacher(*arguments)["draws_or_limit"], 1)
 
   def test_two_dark_paired_results_follow_the_model_after_swapping_seats(self):
     from types import SimpleNamespace
