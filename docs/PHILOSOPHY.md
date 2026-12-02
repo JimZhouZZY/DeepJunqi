@@ -15,6 +15,8 @@
 
 文件数量由实际职责决定。紧密相关的功能优先集中在一个易读模块；新增文件应有明确、独立的职责。拆分时看边界与调用关系，避免只按类名、函数数量或文件长度切碎模块。去冗也不等于把不同职责塞进一个大文件。
 
+同一职责跨玩法共用一个 Python 模块，通过 `ruleset` 选择棋盘和输入约定。两种 CPU 裁判分别位于 `src/native/engine/two_dark/` 和 `src/native/engine/four_dark/`，各自的头文件、实现与 Python 绑定位于同一目录。CUDA 共用内核放在 `src/native/cuda/`，依赖状态布局和胜负规则的实现放在其下的 `four_dark/` 和 `two_dark/`。
+
 模块命名直接表达用途。例如，`move_train.py` 和 `setup_train.py` 分别承担两类训练，`arena.py` 承担完整对局与评估。当前文件职责与主要调用关系统一记录在 [README 的项目架构](../README.md#项目架构) 中。
 
 ## 分开规则、信息、决策与编排

@@ -1,38 +1,121 @@
 """可信驱动使用的裁判接口：真值、阵型、重放与独立分支。"""
 
-import _junqi
-from _junqi import (
+import argparse
+import ctypes
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import NamedTuple
+
+import junqi_four_dark
+import junqi_two_dark as two_dark
+import numpy as np
+from junqi_four_dark import (
   _fork as fork,
 )
-from _junqi import (
+from junqi_four_dark import (
   _game_from_layouts as game_from_layouts,
 )
-from _junqi import (
+from junqi_four_dark import (
   _observe_for as observe_for,
 )
-from _junqi import (
-  _random_layouts as random_layouts,
+from junqi_four_dark import (
+  _random_layouts as _four_layouts,
 )
-from _junqi import (
+from junqi_four_dark import (
   _record as record,
 )
-from _junqi import (
+from junqi_four_dark import (
   _record_at as record_at,
 )
-from _junqi import (
+from junqi_four_dark import (
   _replay as replay,
 )
-from _junqi import (
+from junqi_four_dark import (
   _reset_layouts as reset_layouts,
 )
-from _junqi import (
+from junqi_four_dark import (
   _snapshot as snapshot,
 )
-from _junqi import (
+from junqi_four_dark import (
   _snapshot_at as snapshot_at,
 )
 
+from . import CELLS, KINDS, LAYOUT_SIZE, RULESET, SEATS
+
+
+class Geometry(NamedTuple):
+  cells: int
+  seats: int
+  kinds: int
+  slots: int
+
+
+def is_two_dark(ruleset):
+  """分派前校验玩法；只有明确指定四暗时才走四暗分支。"""
+  if ruleset == RULESET:
+    return False
+  if ruleset == two_dark.RULESET:
+    return True
+  raise ValueError(f"unknown ruleset: {ruleset!r} (expected {RULESET!r} or {two_dark.RULESET!r})")
+
+
+@lru_cache(maxsize=2)
+def geometry(ruleset=RULESET):
+  """返回设备缓冲及网络投影使用的固定维度。"""
+  if is_two_dark(ruleset):
+    return Geometry(two_dark.CELLS, 2, two_dark.PIECE_KINDS, len(two_dark.DEPLOYMENT_CELLS))
+  return Geometry(CELLS, SEATS, KINDS, LAYOUT_SIZE)
+
+
+def ruleset_parser(**options):
+  parser = argparse.ArgumentParser(allow_abbrev=False, **options)
+  parser.add_argument(
+    "--ruleset", choices=(RULESET, two_dark.RULESET), default=RULESET, help="选择玩法，默认四暗"
+  )
+  return parser
+
+
+def split_ruleset_args(argv):
+  """先选择规则集，再按该训练或评测模式解析其余参数。"""
+  args, remaining = ruleset_parser(add_help=False).parse_known_args(argv)
+  return args.ruleset, remaining
+
+
+PIECE_TO_KIND = {value: kind for kind, value in enumerate(two_dark.PIECE_TYPES)}
+
+
+def compact_setup(setup):
+  """Convert a validated 30-slot setup to the GPU's 25-piece kind IDs."""
+  values = [int(value) for value in setup if int(value) != 0]
+  if len(values) != 25:
+    raise ValueError("a setup must contain 25 pieces and five empty camps")
+  try:
+    return np.asarray([PIECE_TO_KIND[value] for value in values], dtype=np.uint8)
+  except KeyError as error:
+    raise ValueError(f"unknown two-dark piece type: {error.args[0]}") from error
+
+
+def random_layouts(seed=0, *, ruleset=RULESET):
+  """从指定裁判生成一局可直接部署的阵型，默认四暗。"""
+  if not is_two_dark(ruleset):
+    return _four_layouts(seed)
+  environment = two_dark.Environment()
+  environment.seed(int(seed))
+  return np.stack(
+    (
+      compact_setup(environment.generate_red_setup()),
+      compact_setup(environment.generate_black_setup()),
+    )
+  )
+
+
 __all__ = [
+  "two_dark",
+  "CudaBatch",
+  "geometry",
+  "is_two_dark",
+  "compact_setup",
   "fork",
   "game_from_layouts",
   "observe_for",
@@ -41,13 +124,291 @@ __all__ = [
   "record_at",
   "replay",
   "reset_layouts",
+  "rollout_library_path",
   "snapshot",
   "snapshot_at",
 ]
 
-# 只有重建过的原生扩展提供实战记录，旧扩展仍可用于模拟和复盘。
-if all(hasattr(_junqi, name) for name in ("_reported_game", "_reported_actions", "_report_step")):
-  reported_game = _junqi._reported_game
-  reported_actions = _junqi._reported_actions
-  report_step = _junqi._report_step
-  __all__ += ["reported_game", "reported_actions", "report_step"]
+
+reported_game = junqi_four_dark._reported_game
+reported_actions = junqi_four_dark._reported_actions
+report_step = junqi_four_dark._report_step
+__all__ += ["reported_game", "reported_actions", "report_step"]
+
+HISTORY_CAPACITY = 128
+DEFAULT_LEGAL_WIDTH = 640
+_P = ctypes.c_void_p
+_I = ctypes.c_int
+
+
+def load_rollout_library(path, prefix):
+  """注册两套设备裁判共有的 C ABI；双人裁判还支持局部重置。"""
+  lib = ctypes.CDLL(str(Path(path).resolve()))
+  symbols = {
+    "board_size": (ctypes.c_size_t, []),
+    "state_size": (ctypes.c_size_t, []),
+    "topology": (_I, [_P]),
+    "initialize": (_I, [_P, _P, _P, _P, _I, _P]),
+    "read": (_I, [_P, _P, _I, _I, _I, _I, _P, _P, _P, _P, _P, _P, _P, _P]),
+    "step": (_I, [_P, _P, _I, _P, _P, _P]),
+  }
+  if prefix == "junqi_two_cuda_":
+    symbols["reset_at"] = (_I, [_P, _P, _P, _P, _P, _I, _P])
+  for name, (result, args) in symbols.items():
+    function = getattr(lib, prefix + name)
+    function.restype = result
+    function.argtypes = args
+  if prefix == "junqi_cuda_":
+    if hasattr(lib, prefix + "read_with_capture_counts"):
+      reader = getattr(lib, prefix + "read_with_capture_counts")
+      reader.restype = _I
+      reader.argtypes = [*symbols["read"][1], _P]
+    if hasattr(lib, prefix + "history_capacity"):
+      query = getattr(lib, prefix + "history_capacity")
+      query.restype = _I
+      query.argtypes = []
+  return lib
+
+
+def _check_status(status, operation):
+  if status:
+    raise RuntimeError(f"CUDA rollout {operation} returned status {status}")
+
+
+def rollout_library_path(ruleset=RULESET):
+  """选择对应裁判的动态库，供设备批量环境加载和评测清单校验。"""
+  if not is_two_dark(ruleset):
+    return "build-cuda/libjunqi_cuda_rollout.so"
+  if configured := os.environ.get("JUNQI_TWO_CUDA_LIBRARY"):
+    return configured
+  name = "libjunqi_two_cuda_rollout.so"
+  fixed = Path("build-cuda-two-fixed") / name
+  return fixed if fixed.exists() else Path("build-cuda-two") / name
+
+
+def _batch_openings(layouts, first, dimensions):
+  _, seats, kinds, slots = dimensions
+  layouts = np.asarray(layouts)
+  if (
+    layouts.ndim != 3
+    or layouts.shape[1:] != (seats, slots)
+    or not len(layouts)
+    or not np.issubdtype(layouts.dtype, np.integer)
+    or np.any((layouts < 0) | (layouts >= kinds))
+  ):
+    raise ValueError(f"expected nonempty [game, {seats}, {slots}] compact layouts")
+  count = len(layouts)
+  first = np.arange(count) % seats if first is None else np.asarray(first)
+  if (
+    first.shape != (count,)
+    or not np.issubdtype(first.dtype, np.integer)
+    or np.any((first < 0) | (first >= seats))
+  ):
+    raise ValueError("expected a valid first seat per game")
+  return layouts, first
+
+
+class CudaBatch:
+  """驻留创建流的批量裁判。read 返回的张量会在下次读取时被覆盖。"""
+
+  def __init__(
+    self,
+    layouts,
+    first=None,
+    *,
+    history_limit=32,
+    legal_width=None,
+    device="cuda",
+    library=None,
+    ruleset=RULESET,
+  ):
+    import torch
+
+    dimensions = geometry(ruleset)
+    cells, self.seats = dimensions.cells, dimensions.seats
+    self.ruleset = ruleset
+    two = ruleset == two_dark.RULESET
+
+    layouts, first = _batch_openings(layouts, first, dimensions)
+    self.size = len(layouts)
+    if legal_width is None:
+      legal_width = 512 if two else DEFAULT_LEGAL_WIDTH
+    if not 0 <= history_limit <= HISTORY_CAPACITY or not 1 <= legal_width <= cells * cells:
+      raise ValueError("history limit out of range or invalid legal width")
+    device = torch.device(device)
+    if device.type != "cuda":
+      raise ValueError("CudaBatch requires a CUDA device")
+    self.device = (
+      device if device.index is not None else torch.device("cuda", torch.cuda.current_device())
+    )
+    self.stream = torch.cuda.current_stream(self.device)
+    self.history_limit = history_limit
+    self.legal_width = legal_width
+    prefix = "junqi_two_cuda_" if two else "junqi_cuda_"
+    self.lib = load_rollout_library(
+      library if library is not None else rollout_library_path(ruleset), prefix
+    )
+    # 早期共享库没有容量查询和吃子计数接口，历史环为 64 步。
+    query = getattr(self.lib, prefix + "history_capacity", None)
+    if history_limit > (query() if query else 64):
+      raise ValueError("history limit exceeds the loaded CUDA judge capacity")
+    count_reader = getattr(self.lib, prefix + "read_with_capture_counts", None)
+    self._read = count_reader or getattr(self.lib, prefix + "read")
+    self._step = getattr(self.lib, prefix + "step")
+
+    board = np.zeros(getattr(self.lib, prefix + "board_size")(), dtype=np.uint8)
+    _check_status(getattr(self.lib, prefix + "topology")(board.ctypes.data), "topology export")
+    self.board = torch.from_numpy(board).to(self.device)
+    self.games = torch.zeros(
+      self.size * getattr(self.lib, prefix + "state_size")(), dtype=torch.uint8, device=self.device
+    )
+    self.errors = torch.zeros((1,) if two else (), dtype=torch.int32, device=self.device)
+    self.observation = {
+      "cells": torch.empty((self.size, cells, 8), dtype=torch.int16, device=self.device),
+      "history": torch.empty((self.size, history_limit, 10), dtype=torch.int16, device=self.device),
+      "global": torch.empty((self.size, 12), dtype=torch.int32, device=self.device),
+      "piece_support": torch.empty((self.size, cells), dtype=torch.int32, device=self.device),
+    }
+    if count_reader is not None:
+      self.observation["capture_counts"] = torch.empty(
+        (self.size, cells), dtype=torch.uint8, device=self.device
+      )
+    self.legal = torch.empty((self.size, legal_width), dtype=torch.int32, device=self.device)
+    self.counts = torch.empty(self.size, dtype=torch.int32, device=self.device)
+    device_layouts = self._upload(layouts)
+    device_first = self._upload(first)
+    with torch.cuda.device(self.device):
+      _check_status(
+        getattr(self.lib, prefix + "initialize")(
+          self.games.data_ptr(),
+          self.board.data_ptr(),
+          device_layouts.data_ptr(),
+          device_first.data_ptr(),
+          self.size,
+          self.stream.cuda_stream,
+        ),
+        "setup",
+      )
+    if two:
+      self.check()
+
+  def _upload(self, values):
+    import torch
+
+    return torch.from_numpy(values.astype(np.uint8, order="C")).to(self.device)
+
+  def _stream_pointer(self):
+    import torch
+
+    if self.ruleset == RULESET and torch.cuda.current_stream(self.device) != self.stream:
+      raise RuntimeError("use the CUDA stream that created this batch")
+    return self.stream.cuda_stream
+
+  def read(self, viewer=None):
+    import torch
+
+    if viewer is not None and not 0 <= viewer < self.seats:
+      raise ValueError("invalid viewer seat")
+    stream = self._stream_pointer()
+    obs = self.observation
+    with torch.cuda.device(self.device):
+      _check_status(
+        self._read(
+          self.games.data_ptr(),
+          self.board.data_ptr(),
+          self.size,
+          self.history_limit,
+          self.legal_width,
+          -1 if viewer is None else viewer,
+          obs["cells"].data_ptr(),
+          obs["history"].data_ptr(),
+          obs["global"].data_ptr(),
+          obs["piece_support"].data_ptr(),
+          self.legal.data_ptr(),
+          self.counts.data_ptr(),
+          self.errors.data_ptr(),
+          stream,
+          *([obs["capture_counts"].data_ptr()] if "capture_counts" in obs else []),
+        ),
+        "observe and enumerate",
+      )
+    return obs, self.legal, self.counts
+
+  def step(self, actions):
+    import torch
+
+    if (
+      actions.device != self.device
+      or actions.dtype != torch.int32
+      or actions.shape != (self.size,)
+      or (self.ruleset == RULESET and not actions.is_contiguous())
+    ):
+      raise ValueError("expected one int32 CUDA action per environment")
+    stream = self._stream_pointer()
+    # C 接口接收连续的动作编号，双暗也接受从合法走法矩阵中切出的单列。
+    actions = actions.contiguous()
+    with torch.cuda.device(self.device):
+      _check_status(
+        self._step(
+          self.games.data_ptr(),
+          self.board.data_ptr(),
+          self.size,
+          actions.data_ptr(),
+          self.errors.data_ptr(),
+          stream,
+        ),
+        "step",
+      )
+
+  def check(self):
+    if self.ruleset == two_dark.RULESET:
+      self.stream.synchronize()
+    else:
+      self._stream_pointer()
+    errors = self.errors.item()
+    if errors & 1:
+      raise RuntimeError("CUDA rollout legal buffer overflowed. Increase legal_width.")
+    if errors & 2:
+      raise RuntimeError("CUDA rollout received an illegal action.")
+    if self.ruleset == RULESET and errors & 4:
+      raise RuntimeError("CUDA rollout piece identities contradict the public evidence.")
+    if errors:
+      raise RuntimeError(f"CUDA rollout error {errors}")
+
+  def reset_at(self, indices, layouts, first):
+    """双人分段采样仅替换已结束的对局，保留其余环境的历史。"""
+    import torch
+
+    if self.ruleset != two_dark.RULESET:
+      raise NotImplementedError("partial reset requires the two-dark CUDA backend")
+    indices = np.asarray(indices)
+    if indices.ndim == 1 and indices.size == 0:
+      return
+    if (
+      indices.ndim != 1
+      or not np.issubdtype(indices.dtype, np.integer)
+      or len(np.unique(indices)) != len(indices)
+      or np.any(indices < 0)
+      or np.any(indices >= self.size)
+    ):
+      raise ValueError("reset_at expects distinct valid game indices")
+    layouts, first = _batch_openings(layouts, first, geometry(self.ruleset))
+    if len(layouts) != len(indices):
+      raise ValueError("reset_at expects one opening per index")
+    device_layouts = self._upload(layouts)
+    device_first = self._upload(first)
+    device_indices = torch.from_numpy(indices.astype(np.int32, order="C")).to(self.device)
+    self.errors.zero_()
+    with torch.cuda.device(self.device):
+      _check_status(
+        self.lib.junqi_two_cuda_reset_at(
+          self.games.data_ptr(),
+          self.board.data_ptr(),
+          device_layouts.data_ptr(),
+          device_first.data_ptr(),
+          device_indices.data_ptr(),
+          len(indices),
+          self.stream.cuda_stream,
+        ),
+        "partial reset",
+      )

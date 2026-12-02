@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "deepjunqi"
 version = "0.1.0"
-description = "四暗四国军棋的规则引擎、自博弈训练与对局分析"
+description = "四暗四国与双人暗棋的规则引擎、自博弈训练与对局分析"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]

@@ -90,7 +90,9 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
       # 旧报告保留当时的门槛与连胜记录，升级后按已保存赛果重算。
       legacy = {"strict_win_rate_threshold": 0.9, "consecutive_snapshots": 3}
       protocol_path = report_dir / "protocol.json"
-      adaptive_eval.write_json(protocol_path, dict(adaptive_eval._read(protocol_path), promotion=legacy))
+      adaptive_eval.write_json(
+        protocol_path, dict(adaptive_eval._read(protocol_path), promotion=legacy)
+      )
       for number in (4, 5):
         (previous,) = adaptive_eval._read(completed(number))
         del previous["strong_score_streak"]
@@ -140,7 +142,9 @@ def test_manually_selected_opponent_requires_a_matching_completed_report(tmp_pat
   selection = report_dir / "frozen_opponent.json"
   adaptive_eval.write_json(selection, {"candidate_update": 12, "candidate_sha256": digest})
   with pytest.raises(ValueError, match="no matching completed evaluation"):
-    adaptive_eval._freeze_opponent([dict(report, evaluation_completed_at=None)], snapshots, report_dir)
+    adaptive_eval._freeze_opponent(
+      [dict(report, evaluation_completed_at=None)], snapshots, report_dir
+    )
 
   frozen = report_dir / "frozen" / source.name
   expected = str(frozen), 12, digest
@@ -148,7 +152,9 @@ def test_manually_selected_opponent_requires_a_matching_completed_report(tmp_pat
   source.unlink()
   assert adaptive_eval._freeze_opponent([report], snapshots, report_dir) == expected
   with pytest.raises(ValueError, match="no matching completed evaluation"):
-    adaptive_eval._freeze_opponent([dict(report, candidate_sha256="different")], snapshots, report_dir)
+    adaptive_eval._freeze_opponent(
+      [dict(report, candidate_sha256="different")], snapshots, report_dir
+    )
 
 
 def test_windowed_heuristic_receives_declared_public_history():

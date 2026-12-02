@@ -1,6 +1,7 @@
 """评测依次发布的行棋权重，达到得分门槛后固定同版本网络作为对手。"""
 
 import argparse
+import errno
 import json
 import os
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -51,7 +52,8 @@ def _freeze_opponent(reports, snapshots, directory):
     selected = _read(selection)
     anchor = next(
       (
-        row for row in reports
+        row
+        for row in reports
         if row["candidate_update"] == selected["candidate_update"]
         and row["candidate_sha256"] == selected["candidate_sha256"]
         and row["evaluation_completed_at"]
@@ -344,8 +346,6 @@ def _run(args):
 
 
 def main(argv=None):
-  import fcntl
-
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--run-dir", type=Path, required=True)
   parser.add_argument("--report-dir", type=Path, required=True)
@@ -367,8 +367,18 @@ def main(argv=None):
   args.report_dir.mkdir(parents=True, exist_ok=True)
   with (args.report_dir / ".lock").open("a") as lock:
     try:
-      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+      if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+      else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+      if error.errno not in (errno.EAGAIN, errno.EACCES):
+        raise
       print(f"{_now()} evaluation already running", flush=True)
       return
     _run(args)

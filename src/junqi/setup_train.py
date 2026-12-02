@@ -1,9 +1,12 @@
 """冻结行棋策略，以完整换边对局训练神经网络或表格布阵策略。"""
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -17,13 +20,15 @@ from .agent import (
   AtaraxosSetupPolicy,
   SetupPolicy,
   kind_choices,
+  load_move_model,
   load_setup_policy,
   make_policy,
   masked_probabilities,
   setup_geometry,
 )
-from .arena import play_leg
+from .arena import play_batch, play_leg
 from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
+from .judge import two_dark
 from .networks import AtaraxosSetupNet
 
 
@@ -168,7 +173,7 @@ def _optimize(policy, optimizer, rng, draws, masks, outcomes, batch_size, epochs
 
 
 def train_tabular(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument("--output", required=True, type=Path)
   parser.add_argument("--checkpoint", help="frozen move policy checkpoint (or named heuristic)")
   parser.add_argument("--opponent", default="strategic")
@@ -224,7 +229,7 @@ def train_tabular(argv=None):
 
 
 def train_neural(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument("--output", type=Path, required=True)
   parser.add_argument("--checkpoint", help="frozen move policy or named heuristic")
   parser.add_argument("--opponent", help="frozen opponent move policy or named heuristic")
@@ -405,8 +410,331 @@ def train_neural(argv=None):
     parser.error(str(error))
 
 
+@dataclass
+class SetupSamples:
+  layouts: np.ndarray
+  selected_log_probs: torch.Tensor
+  behavior_log_probs: torch.Tensor
+  legal_masks: torch.Tensor
+  outcome_logits: torch.Tensor
+  entropy: torch.Tensor
+  policy_entropy: torch.Tensor | None = None
+
+  @property
+  def pool_hash(self) -> str:
+    return hashlib.sha256(self.layouts.tobytes()).hexdigest()
+
+
+TWO_LAYOUT_SIZE = len(two_dark.DEPLOYMENT_CELLS)
+
+
+def canonical_to_engine_layouts(layouts):
+  """把统一视角的阵型换成 CUDA 格序。红方顺序相同，黑方按部署行翻转。"""
+  layouts = np.asarray(layouts, dtype=np.uint8)
+  if layouts.ndim != 3 or layouts.shape[1:] != (2, TWO_LAYOUT_SIZE):
+    raise ValueError(f"expected [N, 2, {TWO_LAYOUT_SIZE}] canonical layouts")
+  converted = layouts.copy()
+  converted[:, 1] = layouts[:, 1, two_dark.BLACK_SETUP_SLOTS]
+  return converted
+
+
+def sample_setup_pool(
+  model: AtaraxosSetupNet,
+  count: int,
+  rng: np.random.Generator,
+  device: torch.device,
+  temperature: float = 1.0,
+) -> SetupSamples:
+  """按原生布阵掩码逐格采样，保留当时的动作概率、胜负与熵预测供 PPO 更新。"""
+  if count < 1:
+    raise ValueError("setup pool count must be positive")
+  choices = kind_choices(two_dark.PIECE_KINDS)
+  layouts = np.empty((count, TWO_LAYOUT_SIZE), dtype=np.uint8)
+  selected = []
+  behavior = []
+  legal_history = []
+  policy_entropies = []
+  previous = torch.full((count, 1), two_dark.PIECE_KINDS, dtype=torch.long, device=device)
+  caches = [None] * len(model.blocks)
+  prefixes = [[] for _ in range(count)]
+  model.eval()
+  with torch.inference_mode():
+    for slot in range(TWO_LAYOUT_SIZE):
+      masks = two_dark.deployment_masks(prefixes, slot)
+      legal = torch.as_tensor(choices[masks], device=device, dtype=torch.bool)
+      logits = model.next_logits(previous, slot, caches).float() / max(float(temperature), 1e-6)
+      safe = logits.masked_fill(~legal, -torch.inf)
+      distribution = torch.distributions.Categorical(logits=safe)
+      piece = distribution.sample()
+      selected.append(distribution.log_prob(piece))
+      log_behavior = safe.log_softmax(-1)
+      behavior.append(log_behavior)
+      policy_entropies.append(-(log_behavior.exp() * log_behavior.masked_fill(~legal, 0.0)).sum(-1))
+      legal_history.append(legal)
+      piece_cpu = piece.cpu().numpy().astype(np.uint8)
+      layouts[:, slot] = piece_cpu
+      for prefix, kind in zip(prefixes, piece_cpu):
+        prefix.append(int(kind))
+      previous = piece[:, None]
+    layout_tensor = torch.as_tensor(layouts, device=device, dtype=torch.long)
+    _, outcome_logits, entropy = model(layout_tensor)
+  return SetupSamples(
+    layouts=layouts,
+    selected_log_probs=torch.stack(selected, dim=1),
+    behavior_log_probs=torch.stack(behavior, dim=1),
+    legal_masks=torch.stack(legal_history, dim=1),
+    outcome_logits=outcome_logits.detach(),
+    entropy=entropy.detach(),
+    policy_entropy=torch.stack(policy_entropies, dim=1).detach(),
+  )
+
+
+def setup_loss(
+  model: AtaraxosSetupNet,
+  samples: SetupSamples,
+  outcomes: torch.Tensor,
+  update: int,
+  td_lambda: float = 1.0,
+  gae_lambda: float = 1.0,
+  temperature_coef: float = 0.1,
+  kl_coef: float = 0.1,
+  value_coef: float = 0.5,
+  entropy_coef: float = 1.0,
+  clip_range: float = 0.2,
+  entropy_norm: float = 10.0,
+):
+  """沿同一阵型的放置次序计算策略、胜负价值与熵预测的损失。"""
+  if len(outcomes) != len(samples.layouts):
+    raise ValueError("setup outcomes and layouts have different lengths")
+  layouts = torch.as_tensor(samples.layouts, device=outcomes.device, dtype=torch.long)
+  policy_logits, outcome_logits, entropy_pred = model(layouts)
+  legal = samples.legal_masks.to(outcomes.device)
+  behavior = samples.behavior_log_probs.to(outcomes.device)
+  selected_old = samples.selected_log_probs.to(outcomes.device)
+  current_log_probs = torch.log_softmax(policy_logits.masked_fill(~legal, -torch.inf), dim=-1)
+  selected_new = current_log_probs.gather(-1, layouts.unsqueeze(-1)).squeeze(-1)
+  ratio = torch.exp(selected_new - selected_old)
+  outcome_class = (outcomes + 1).long().clamp(0, 2)
+  old_prob = torch.softmax(samples.outcome_logits.to(outcomes.device), dim=-1)
+  old_scalar = old_prob[..., 2] - old_prob[..., 0]
+
+  # 最后一格使用终局胜和负，之前的格位从下一步布阵前缀回推。
+  terminal_target = F.one_hot(outcome_class, num_classes=3).to(old_prob.dtype)
+  target = torch.empty_like(old_prob)
+  target[:, -1] = terminal_target
+  if target.size(1) > 1:
+    target[:, :-1] = old_prob[:, 1:]
+  target_scalar = target[..., 2] - target[..., 0]
+  scalar_delta = target_scalar - old_scalar
+  returns = torch.zeros_like(old_prob)
+  advantages = torch.zeros_like(scalar_delta)
+  next_returns = torch.zeros_like(old_prob[:, 0])
+  next_advantage = torch.zeros_like(scalar_delta[:, 0])
+  td_lambda_value = old_prob.new_tensor(float(td_lambda))
+  gae_lambda_value = old_prob.new_tensor(float(gae_lambda))
+  for position in range(old_prob.size(1) - 1, -1, -1):
+    if position == old_prob.size(1) - 1:
+      continuation = torch.zeros_like(next_advantage)
+    else:
+      continuation = torch.ones_like(next_advantage)
+    returns[:, position] = (
+      target[:, position]
+      + td_lambda_value
+      * (next_returns - old_prob[:, position + 1] if position + 1 < old_prob.size(1) else 0.0)
+      * continuation[:, None]
+    )
+    advantages[:, position] = (
+      scalar_delta[:, position] + gae_lambda_value * next_advantage * continuation
+    )
+    next_returns = returns[:, position]
+    next_advantage = advantages[:, position]
+
+  # 网络预测归一化的后续累计熵。递推前先还原尺度，再将目标归一化。
+  nll = -selected_old
+  entropy_prediction_old = samples.entropy.to(outcomes.device)
+  entropy_old = entropy_norm * entropy_prediction_old
+  reg_returns = torch.zeros_like(nll)
+  reg_gae = torch.zeros_like(nll)
+  next_reg_trace = torch.zeros_like(nll[:, 0])
+  next_reg_gae = torch.zeros_like(nll[:, 0])
+  for position in range(nll.size(1) - 1, -1, -1):
+    if position == nll.size(1) - 1:
+      reg_delta = nll[:, position] - entropy_old[:, position]
+    else:
+      reg_delta = nll[:, position] + entropy_old[:, position + 1] - entropy_old[:, position]
+    reg_trace = reg_delta + td_lambda_value * (
+      next_reg_trace if position + 1 < nll.size(1) else 0.0
+    )
+    reg_returns[:, position] = reg_trace + entropy_old[:, position]
+    reg_gae[:, position] = reg_delta + gae_lambda_value * (
+      next_reg_gae if position + 1 < nll.size(1) else 0.0
+    )
+    next_reg_trace = reg_trace
+    next_reg_gae = reg_gae[:, position]
+
+  alpha = float(temperature_coef) / max(1, int(update)) ** 0.3
+  advantage = advantages + alpha * reg_gae
+  clipped = ratio.clamp(1.0 - clip_range, 1.0 + clip_range)
+  policy = -torch.minimum(ratio * advantage, clipped * advantage).mean()
+  finite_new = current_log_probs.masked_fill(~legal, 0.0)
+  finite_old = behavior.masked_fill(~legal, 0.0)
+  probs = current_log_probs.exp().masked_fill(~legal, 0.0)
+  kl = (probs * (finite_new - finite_old)).sum(-1).mean()
+  value = -(returns.detach() * F.log_softmax(outcome_logits, dim=-1)).sum(-1).mean()
+  entropy_target = reg_returns.detach() / entropy_norm
+  entropy_loss = F.mse_loss(entropy_pred, entropy_target)
+  total = (
+    policy + float(kl_coef) * kl + float(value_coef) * value + float(entropy_coef) * entropy_loss
+  )
+  return total, {
+    "setup_loss": float(total.detach().cpu()),
+    "setup_policy_loss": float(policy.detach().cpu()),
+    "setup_kl": float(kl.detach().cpu()),
+    "setup_value_loss": float(value.detach().cpu()),
+    "setup_entropy_loss": float(entropy_loss.detach().cpu()),
+    "setup_entropy": float(entropy_pred.detach().mean().cpu()),
+    "setup_policy_entropy": float(
+      (
+        samples.policy_entropy
+        if samples.policy_entropy is not None
+        else -(behavior.exp() * finite_old).sum(-1)
+      )
+      .mean()
+      .cpu()
+    ),
+    "setup_samples": int(len(outcomes)),
+  }
+
+
+__all__ = [
+  "AtaraxosSetupNet",
+  "SetupSamples",
+  "canonical_to_engine_layouts",
+  "sample_setup_pool",
+  "setup_loss",
+]
+
+
+def sample_layouts(model, count, rng, device, temperature):
+  samples = sample_setup_pool(model, count, rng, device, temperature)
+  selected = samples.selected_log_probs
+  if torch.is_grad_enabled():
+    # 布阵单训按整局回报更新策略，沿采样时的合法前缀重算可求导的对数概率。
+    slots = torch.as_tensor(samples.layouts, dtype=torch.long, device=device)
+    logits, _, _ = model(slots)
+    policy = _masked_log_probs(logits / max(float(temperature), 1e-6), samples.legal_masks)
+    selected = policy.gather(-1, slots.unsqueeze(-1)).squeeze(-1)
+  return samples.layouts, selected.sum(dim=1), selected
+
+
+def load_move(path, device):
+  model, checkpoint, _ = load_move_model(path, device, ruleset=judge.two_dark.RULESET, use_ema=True)
+  return model, int(checkpoint["config"]["history_limit"])
+
+
+def play_selfplay(move_model, layouts, first, history_limit, device, max_plies, seed):
+  # 布阵训练沿用当前随机流；独立换边评测则显式设置对局种子。
+  with torch.inference_mode():
+    state = play_batch(
+      move_model,
+      move_model,
+      canonical_to_engine_layouts(layouts),
+      first,
+      history_limit,
+      device,
+      max_plies,
+      False,
+      None,
+    )
+  done = state[:, 4] != 0
+  winner = state[:, 5]
+  return torch.where(done & (winner == 0), 1.0, torch.where(done & (winner == 1), -1.0, 0.0))
+
+
+def save_bank(setup_model, path, count, seed, device, temperature):
+  setup_model.eval()
+  rng = np.random.default_rng(seed)
+  with torch.inference_mode():
+    layouts, _, _ = sample_layouts(setup_model, count * 2, rng, device, temperature)
+  np.savez_compressed(
+    path,
+    layouts=canonical_to_engine_layouts(layouts.reshape(count, 2, TWO_LAYOUT_SIZE)),
+  )
+
+
+def train_two_setup(argv):
+  parser = judge.ruleset_parser()
+  parser.add_argument("--move-checkpoint", required=True)
+  parser.add_argument("--output", required=True)
+  parser.add_argument("--layout-bank", required=True)
+  parser.add_argument("--device", default="cuda:0")
+  parser.add_argument("--updates", type=int, default=18)
+  parser.add_argument("--games", type=int, default=256)
+  parser.add_argument("--minibatch", type=int, default=64)
+  parser.add_argument("--lr", type=float, default=5e-5)
+  parser.add_argument("--temperature", type=float, default=1.0)
+  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--seed", type=int, default=20261123)
+  parser.add_argument("--bank-size", type=int, default=8192)
+  args = parser.parse_args(argv)
+  device = torch.device(args.device)
+  torch.cuda.set_device(device)
+  move_model, history_limit = load_move(args.move_checkpoint, device)
+  setup_model = AtaraxosSetupNet(width=512, depth=4, heads=8).to(device)
+  optimizer = torch.optim.Adam(setup_model.parameters(), lr=args.lr)
+  rng = np.random.default_rng(args.seed)
+  setup_model.train()
+  for update in range(1, args.updates + 1):
+    layouts_flat, log_prob_flat, _ = sample_layouts(
+      setup_model, args.games * 2, rng, device, args.temperature
+    )
+    layouts = layouts_flat.reshape(args.games, 2, TWO_LAYOUT_SIZE)
+    first = (np.arange(args.games, dtype=np.uint8) + np.uint8(update % 2)) % 2
+    outcomes = play_selfplay(
+      move_model, layouts, first, history_limit, device, args.max_plies, args.seed + update
+    )
+    rewards = torch.stack((outcomes, -outcomes), dim=1).reshape(-1)
+    centered = rewards - rewards.mean()
+    loss = -(centered.detach() * log_prob_flat).mean()
+    entropy = -(log_prob_flat / TWO_LAYOUT_SIZE).mean()
+    total = loss - 0.01 * entropy
+    optimizer.zero_grad(set_to_none=True)
+    total.backward()
+    torch.nn.utils.clip_grad_norm_(setup_model.parameters(), 0.5)
+    optimizer.step()
+    print(
+      json.dumps(
+        {
+          "update": update,
+          "score": float((outcomes + 1).mean().item() / 2),
+          "decisive": int((outcomes != 0).sum().item()),
+          "loss": float(total.detach().cpu()),
+          "entropy": float(entropy.detach().cpu()),
+        }
+      ),
+      flush=True,
+    )
+  torch.save(
+    {
+      "format": "two-dark-setup-v1",
+      "model_config": setup_model.config,
+      "model": setup_model.state_dict(),
+      "update": args.updates,
+      "seed": args.seed,
+    },
+    args.output,
+  )
+  save_bank(
+    setup_model, args.layout_bank, args.bank_size, args.seed + 100000, device, args.temperature
+  )
+
+
 def main(argv=None):
-  parser = argparse.ArgumentParser(add_help=False)
+  argv = list(sys.argv[1:] if argv is None else argv)
+  ruleset, argv = judge.split_ruleset_args(argv)
+  if ruleset == two_dark.RULESET:
+    return train_two_setup(argv)
+  parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
   parser.add_argument("--architecture", choices=("ataraxos", "tabular"), default="ataraxos")
   args, remaining = parser.parse_known_args(argv)
   trainer = train_neural if args.architecture == "ataraxos" else train_tabular

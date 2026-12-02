@@ -216,3 +216,21 @@ def latest_snapshots(directory, count):
     if suffix.isascii() and suffix.isdecimal() and path.is_file():
       snapshots.append((int(suffix), path))
   return [path for _, path in sorted(snapshots)[-count:]]
+
+
+def device_rng_state(device):
+  import torch
+
+  return {
+    "torch": torch.get_rng_state(),
+    "cuda": torch.cuda.get_rng_state(device),
+  }
+
+
+def restore_device_rng(state, device):
+  import torch
+
+  if state is None:
+    return
+  torch.set_rng_state(state["torch"].cpu())
+  torch.cuda.set_rng_state(state["cuda"].cpu(), device=device)

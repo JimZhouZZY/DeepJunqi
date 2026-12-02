@@ -4,10 +4,16 @@ __pycache__/
 *.py[cod]
 /.junqi-tools/
 /runs/
+/artifacts/
+/.env
+/.env.*
+!/.env.example
+*.log
 .DS_Store
 .pytest_cache/
 .ruff_cache/
 /dist/
+/legacy/
 /.vscode/
 *.pt
 *.pth

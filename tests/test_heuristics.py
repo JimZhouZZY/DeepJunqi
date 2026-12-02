@@ -80,8 +80,9 @@ class StrongHeuristicTests(unittest.TestCase):
 
     absolute = judge.observe_for(game, 1, history_limit=0)
     canonical = judge.observe_for(game, 1, history_limit=0, canonical=True)
-    np.testing.assert_array_equal(canonical["remaining_inventory"],
-                                  np.roll(absolute["remaining_inventory"], -1, axis=0))
+    np.testing.assert_array_equal(
+      canonical["remaining_inventory"], np.roll(absolute["remaining_inventory"], -1, axis=0)
+    )
 
   def test_bomb_capture_of_a_known_flag_is_prioritized(self):
     view = observation([(51, 0, Kind.BOMB), (56, 1, Kind.FLAG)])

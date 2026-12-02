@@ -105,7 +105,7 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 | 字段 | 含义 |
 | --- | --- |
 | `done` / `winner` | 是否终局及获胜队伍，与现有属性一致。 |
-| `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。 |
+| `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。`REPORTED` 表示手动录入的外部终局。 |
 | `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：该席在局面结算时无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
 
 一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段。

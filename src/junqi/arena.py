@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -9,8 +10,9 @@ from time import perf_counter
 import numpy as np
 
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
-from .agent import CheckpointPolicy, make_policy, select_rows
+from .agent import CheckpointPolicy, load_move_model, make_policy, select_actions, select_rows
 from .checkpoint import latest_snapshots, write_json
+from .heuristics import HiddenMacV7Teacher
 
 
 def play_game(
@@ -63,7 +65,9 @@ def play_leg(
       winner = result[:, 5]
       outcomes = np.where(winner < 0, 0, np.where(winner == candidate_side, 1, -1))
       if diagnostics is not None:
-        diagnostics.quiet_limit_draws += int(np.count_nonzero((winner < 0) & (result[:, 3] == 70)))
+        diagnostics.quiet_limit_draws += sum(
+          game["terminal_reason"] == "NO_COLLISION_LIMIT" for game in batch.status()
+        )
       return outcomes, result[:, 2]
 
     ids, offsets = batch.legal_actions(canonical=True)
@@ -215,7 +219,7 @@ def evaluate(
 
 
 def evaluate_main(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument("--candidate", required=True, help="checkpoint path or named heuristic")
   parser.add_argument(
     "--opponent",
@@ -337,7 +341,7 @@ def evaluate_main(argv=None):
 
 
 def play_main(argv=None):
-  parser = argparse.ArgumentParser(description=__doc__)
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument("--north-south", required=True, help="checkpoint or named policy")
   parser.add_argument("--east-west", default="random", help="checkpoint or named policy")
   parser.add_argument("--north-south-setup", type=Path)
@@ -415,11 +419,317 @@ def play_main(argv=None):
   print(json.dumps({"winner": winner, "plies": len(record["actions"]), "record": str(args.output)}))
 
 
+def play_batch(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
+  import torch
+
+  from .judge import CudaBatch
+
+  if seed is not None:
+    torch.manual_seed(seed)
+  batch = CudaBatch(
+    layouts,
+    ruleset=judge.two_dark.RULESET,
+    first=first,
+    history_limit=history_limit,
+    legal_width=512,
+    device=device,
+  )
+  size = len(layouts)
+  for _ in range(max_plies):
+    observation, legal, counts = batch.read()
+    active = observation["global"][:, 4] == 0
+    if not bool(active.any()):
+      break
+    first_tensor = torch.as_tensor(first, device=device, dtype=torch.int32)
+    acting_seat = (first_tensor + observation["global"][:, 2]) % 2
+    selected = torch.zeros(size, dtype=torch.long, device=device)
+    selected += select_actions(
+      left, observation, legal, counts, active & (acting_seat == 0), deterministic, device
+    )
+    selected += select_actions(
+      right, observation, legal, counts, active & (acting_seat == 1), deterministic, device
+    )
+    actions = legal.gather(1, selected[:, None]).squeeze(1).to(torch.int32)
+    actions = torch.where(active, actions, torch.full_like(actions, -1))
+    batch.step(actions)
+  final, _, _ = batch.read(viewer=0)
+  batch.check()
+  return final["global"]
+
+
+def play_pair(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
+  state = play_batch(
+    left, right, layouts, first, history_limit, device, max_plies, deterministic, seed
+  )
+  size = len(layouts)
+  done = state[:, 4] != 0
+  winner = state[:, 5].long()
+  decisive = done & (winner >= 0)
+  left_wins = decisive & (winner == 0)
+  right_wins = decisive & (winner == 1)
+  plies = state[:, 2].float()
+  return {
+    "games": size,
+    "decisive": int(decisive.sum().item()),
+    "undecided_or_limit": int((~decisive).sum().item()),
+    "left_wins": int(left_wins.sum().item()),
+    "right_wins": int(right_wins.sum().item()),
+    "left_win_rate_all": float(left_wins.float().mean().item()),
+    "right_win_rate_all": float(right_wins.float().mean().item()),
+    "left_win_rate_decisive": float(
+      left_wins.float().sum().item() / max(1, int(decisive.sum().item()))
+    ),
+    "right_win_rate_decisive": float(
+      right_wins.float().sum().item() / max(1, int(decisive.sum().item()))
+    ),
+    "mean_plies": float(plies.mean().item()),
+    "mean_plies_decisive": float(plies[decisive].mean().item()) if bool(decisive.any()) else 0.0,
+  }
+
+
+def prepare_layouts(path: str | None, games: int, seed: int):
+  if path:
+    with np.load(path, allow_pickle=False) as data:
+      source = np.asarray(data["layouts"], dtype=np.uint8)
+  else:
+    source = np.stack(
+      [judge.random_layouts(seed + i, ruleset=judge.two_dark.RULESET) for i in range(games)]
+    ).astype(np.uint8)
+  if len(source) < games:
+    raise ValueError(f"evaluation layout bank has {len(source)} layouts, need {games}")
+  rng = np.random.default_rng(seed)
+  indices = rng.choice(len(source), size=games, replace=False)
+  return source[indices].copy()
+
+
+def evaluate_two_models(candidate, opponent, *, layouts, batch_size, seed, device):
+  """同一阵型和先手下交换红黑双方，按候选模型视角统计完整对局。"""
+  import torch
+
+  pairs = len(layouts)
+  history = max(candidate.history_length, opponent.history_length)
+  outcomes = np.empty((pairs, 2), dtype=np.int8)
+  total_plies = 0
+  with torch.inference_mode():
+    for start in range(0, pairs, batch_size):
+      chunk = layouts[start : start + batch_size]
+      first = (np.arange(start, start + len(chunk)) + seed) % 2
+      for side, (red, black) in enumerate(((candidate, opponent), (opponent, candidate))):
+        state = play_batch(
+          red,
+          black,
+          chunk,
+          first,
+          history,
+          device,
+          judge.two_dark.MAX_PLY,
+          False,
+          seed + 2 * start + side,
+        )
+        if not state[:, 4].all().item():
+          raise RuntimeError("two-dark Elo requires a terminal result for every game")
+        winner = state[:, 5].cpu().numpy()
+        outcomes[start : start + len(chunk), side] = np.where(
+          winner < 0, 0, np.where(winner == side, 1, -1)
+        )
+        total_plies += int(state[:, 2].sum().item())
+  return dict(ruleset=judge.two_dark.RULESET, pairs=pairs, plies=total_plies, **_result(outcomes))
+
+
+def evaluate_two(argv):
+  import torch
+
+  if argv[:1] == ["heuristic"]:
+    return _teacher_main(argv[1:])
+  parser = judge.ruleset_parser()
+  parser.add_argument("--checkpoint", required=True)
+  parser.add_argument("--reference-checkpoint")
+  parser.add_argument("--layout-library")
+  parser.add_argument("--games", type=int, default=512)
+  parser.add_argument("--seed", type=int, default=20261125)
+  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--device", default="cuda:0")
+  parser.add_argument("--stochastic", action="store_true")
+  parser.add_argument("--no-random", action="store_true", help="omit random-opponent cases")
+  parser.add_argument(
+    "--use-ema",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="evaluate the EMA checkpoint by default, or pass --no-use-ema for raw weights",
+  )
+  parser.add_argument("--output")
+  args = parser.parse_args(argv)
+
+  device = torch.device(args.device)
+  if device.type != "cuda":
+    raise ValueError("two-dark evaluation requires a CUDA device")
+  torch.cuda.set_device(device)
+  model, checkpoint, _ = load_move_model(
+    args.checkpoint, device, ruleset=judge.two_dark.RULESET, use_ema=args.use_ema
+  )
+  reference = None
+  reference_checkpoint = None
+  if args.reference_checkpoint:
+    reference, reference_checkpoint, _ = load_move_model(
+      args.reference_checkpoint, device, ruleset=judge.two_dark.RULESET, use_ema=args.use_ema
+    )
+  layouts = prepare_layouts(args.layout_library, args.games, args.seed)
+  first = (np.arange(args.games, dtype=np.uint8) + np.uint8(args.seed % 2)) % 2
+  history_limit = int(checkpoint["config"]["history_limit"])
+  deterministic = not args.stochastic
+
+  results = {
+    "checkpoint": str(args.checkpoint),
+    "checkpoint_update": int(checkpoint["update"]),
+    "reference_checkpoint": str(args.reference_checkpoint) if args.reference_checkpoint else None,
+    "reference_update": int(reference_checkpoint["update"]) if reference_checkpoint else None,
+    "games_per_case": args.games,
+    "layout_library": str(args.layout_library) if args.layout_library else None,
+    "seed": args.seed,
+    "policy_mode": "stochastic" if args.stochastic else "greedy",
+    "checkpoint_model_key": "ema_model" if args.use_ema and "ema_model" in checkpoint else "model",
+    "cases": [],
+  }
+
+  def run_case(name, left, right, current_side, seed_offset):
+    result = play_pair(
+      left,
+      right,
+      layouts,
+      first,
+      history_limit,
+      device,
+      args.max_plies,
+      deterministic,
+      args.seed + seed_offset,
+    )
+    current_wins = result["left_wins"] if current_side == 0 else result["right_wins"]
+    current_rate_all = (
+      result["left_win_rate_all"] if current_side == 0 else result["right_win_rate_all"]
+    )
+    current_rate_decisive = (
+      result["left_win_rate_decisive"] if current_side == 0 else result["right_win_rate_decisive"]
+    )
+    current_draws = result["games"] - result["decisive"]
+    current_score_all = (current_wins + 0.5 * current_draws) / result["games"]
+    results["cases"].append(
+      {
+        "name": name,
+        "current_side": current_side,
+        "current_wins": current_wins,
+        "current_draws": current_draws,
+        "current_win_rate_all": current_rate_all,
+        "current_win_rate_decisive": current_rate_decisive,
+        "current_score_all": current_score_all,
+        **result,
+      }
+    )
+
+  if not args.no_random:
+    run_case("current_vs_random_seat0", model, None, 0, 1)
+    run_case("current_vs_random_seat1", None, model, 1, 2)
+  if reference is not None:
+    run_case("current_vs_reference_seat0", model, reference, 0, 3)
+    run_case("current_vs_reference_seat1", reference, model, 1, 4)
+
+  text = json.dumps(results, ensure_ascii=False, indent=2)
+  print(text)
+  if args.output:
+    output = Path(args.output)
+    temporary = output.with_name(f".{output.name}.tmp")
+    temporary.write_text(text + "\n", encoding="utf-8")
+    os.replace(temporary, output)
+
+
+def _play_teacher(
+  left, right, layouts_data, first, history_limit, device, max_plies, stochastic, seed
+):
+  state = play_batch(
+    left, right, layouts_data, first, history_limit, device, max_plies, not stochastic, seed
+  )
+  size = len(layouts_data)
+  done = state[:, 4] != 0
+  winner = state[:, 5].long()
+  decisive = done & (winner >= 0)
+  left_wins = decisive & (winner == 0)
+  right_wins = decisive & (winner == 1)
+  draws = ~decisive
+  return {
+    "games": size,
+    "decisive": int(decisive.sum()),
+    "draws_or_limit": int(draws.sum()),
+    "left_wins": int(left_wins.sum()),
+    "right_wins": int(right_wins.sum()),
+    "left_score": float((left_wins.float() + 0.5 * draws.float()).mean()),
+    "right_score": float((right_wins.float() + 0.5 * draws.float()).mean()),
+    "mean_plies": float(state[:, 2].float().mean()),
+  }
+
+
+def _teacher_main(argv):
+  import torch
+
+  parser = judge.ruleset_parser()
+  parser.add_argument("--checkpoint", required=True)
+  parser.add_argument("--layout-library", required=True)
+  parser.add_argument("--games", type=int, default=512)
+  parser.add_argument("--seed", type=int, default=20271100)
+  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--device", default="cuda:0")
+  parser.add_argument("--use-ema", action="store_true")
+  parser.add_argument("--stochastic", action="store_true")
+  parser.add_argument("--output", required=True)
+  args = parser.parse_args(argv)
+  device = torch.device(args.device)
+  torch.cuda.set_device(device)
+  model, checkpoint, model_key = load_move_model(
+    args.checkpoint, device, ruleset=judge.two_dark.RULESET, use_ema=args.use_ema
+  )
+  teacher = HiddenMacV7Teacher()
+  data = prepare_layouts(args.layout_library, args.games, args.seed)
+  first = (np.arange(args.games, dtype=np.uint8) + np.uint8(args.seed % 2)) % 2
+  history_limit = int(checkpoint["config"]["history_limit"])
+  cases = []
+  for name, left, right, seed in (
+    ("model_vs_heuristic", model, teacher, 1),
+    ("heuristic_vs_model", teacher, model, 2),
+  ):
+    result = _play_teacher(
+      left,
+      right,
+      data,
+      first,
+      history_limit,
+      device,
+      args.max_plies,
+      args.stochastic,
+      args.seed + seed,
+    )
+    current_score = result["left_score"] if left is model else result["right_score"]
+    cases.append({"name": name, "current_score": current_score, **result})
+  output = {
+    "checkpoint": str(args.checkpoint),
+    "checkpoint_update": int(checkpoint["update"]),
+    "model_key": model_key,
+    "games_per_case": args.games,
+    "layout_library": str(args.layout_library),
+    "seed": args.seed,
+    "policy_mode": "stochastic" if args.stochastic else "greedy",
+    "cases": cases,
+  }
+  text = json.dumps(output, ensure_ascii=False, indent=2)
+  print(text)
+  Path(args.output).write_text(text + "\n", encoding="utf-8")
+
+
 def main(argv=None):
   """默认执行评估，play 子命令生成单局棋谱。"""
   import sys
 
   argv = list(sys.argv[1:] if argv is None else argv)
+  ruleset, argv = judge.split_ruleset_args(argv)
+  if ruleset == judge.two_dark.RULESET:
+    return evaluate_two(argv)
   if argv and argv[0] == "play":
     play_main(argv[1:])
   else:

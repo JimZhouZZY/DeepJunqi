@@ -1,4 +1,4 @@
-"""完整四暗对局上的同步 PPO、模仿学习与分布式训练。"""
+"""行棋训练入口：完整对局、分段 PPO 与启发式教师模仿。"""
 
 import argparse
 import json
@@ -16,28 +16,33 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from junqi import CELLS, LAYOUT_SIZE, MAX_HISTORY, NO_ACTION, SEATS, Batch, judge
-from junqi.agent import (
+from . import CELLS, LAYOUT_SIZE, MAX_HISTORY, NO_ACTION, SEATS, Batch, judge
+from .agent import (
+  load_move_weights,
   make_move_network,
   make_policy,
+  masked_action_logits,
   pad_legal,
   sample_actions,
   subset_legal,
   subset_observation,
   tensor_observation,
 )
-from junqi.checkpoint import (
+from .checkpoint import (
   atomic_save,
   checkpoint_state,
+  device_rng_state,
   move_config,
   read_checkpoint,
   reconcile_metrics,
+  restore_device_rng,
   restore_rng,
   rng_state,
   save_progress,
 )
-from junqi.heuristics import HEURISTICS
-from junqi.networks import DEFAULT_ATARAXOS_HISTORY, _AtaraxosQuietDrawNet
+from .heuristics import HEURISTICS, HiddenMacV7Teacher
+from .judge import CudaBatch
+from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
 
 INITIAL_PIECES = SEATS * LAYOUT_SIZE
 QUIET_LIMIT = 70
@@ -322,6 +327,154 @@ def training_forward(model, observation, legal, config, **kwargs):
   return tuple(output.float() for output in outputs)
 
 
+def _quiet_draw_mask(state):
+  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为 70，也属于退场和棋。
+  return (
+    (state[:, 4] != 0)
+    & (state[:, 5] < 0)
+    & (state[:, 3] == QUIET_LIMIT)
+    & state[:, 6:10].any(axis=1)
+  )
+
+
+_TRANSFER_ROWS = 65536
+
+
+@dataclass
+class _Frame:
+  observation: dict[str, torch.Tensor]
+  legal: torch.Tensor
+  lengths: np.ndarray
+  environment: np.ndarray
+  indices: torch.Tensor
+  logprobs: torch.Tensor
+  behavior: torch.Tensor | None
+  outcomes: torch.Tensor
+
+
+def _transfer_frames(frames, rollout, first):
+  # 各帧独立保存当步张量，裁判可复用观测缓冲；积满一批后再传回主机。
+  observation = {
+    key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
+    for key in frames[0].observation
+  }
+  legal = torch.cat([frame.legal.flatten() for frame in frames]).cpu().numpy()
+  valid = legal >= 0
+  ids = legal[valid]
+  lengths = np.concatenate([frame.lengths for frame in frames])
+  offsets = np.concatenate(([0], np.cumsum(lengths)))
+  environment = np.concatenate([frame.environment for frame in frames])
+  seats = (first[environment] - observation["global"][:, 11]) % SEATS
+  indices = torch.cat([frame.indices for frame in frames]).cpu().numpy()
+  logprobs = torch.cat([frame.logprobs for frame in frames]).cpu().numpy()
+  outcomes = torch.cat([frame.outcomes for frame in frames]).cpu().numpy()
+  behavior = None
+  if frames[0].behavior is not None:
+    behavior = torch.cat([frame.behavior.flatten() for frame in frames]).cpu().numpy()[valid]
+  rollout.add(observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes)
+  frames.clear()
+
+
+def collect_gpu(model, config, rng, device, deadline, setup):
+  if (
+    setup is None
+    or config.random_setup_fraction
+    or config.greedy_fraction
+    or config.imitation_updates
+    or config.architecture != "ataraxos"
+    or config.quiet_draw_penalty_basis != "remaining-pieces"
+    or not config.quiet_draw_penalty
+  ):
+    raise ValueError("GPU collection requires human setups and pure Ataraxos self-play")
+  # 与 CPU 采样器按相同顺序消耗阵型和对手分配的随机数。
+  rng.integers(2**63, dtype=np.int64)
+  layouts = setup.sample_layouts(rng, config.envs)
+  assign_opponents(config, rng)
+  first = np.arange(config.envs) % SEATS
+  batch = CudaBatch(
+    layouts,
+    first,
+    history_limit=config.history_limit,
+    device=device,
+    library=config.cuda_judge_library,
+  )
+  rollout = Rollout()
+  collisions = torch.zeros(config.envs, dtype=torch.int32, device=device)
+  moves = torch.empty_like(collisions)
+  frames = []
+  frame_lengths = []
+  pending_rows = 0
+  model.eval()
+
+  with torch.inference_mode():
+    while True:
+      check_deadline(deadline)
+      observed, legal, counts = batch.read()
+      if config.use_capture_counts and "capture_counts" not in observed:
+        raise RuntimeError("Ataraxos training requires the rebuilt CUDA judge with capture_counts")
+      metadata = torch.stack((counts, observed["global"][:, 4])).cpu().numpy()
+      active = np.flatnonzero(metadata[1] == 0)
+      if not len(active):
+        break
+      lengths = metadata[0, active]
+      width = max(1, int(lengths.max()))
+      active_gpu = torch.as_tensor(active, device=device)
+      inputs = {
+        key: value.index_select(0, active_gpu)
+        for key, value in observed.items()
+        if config.use_capture_counts or key != "capture_counts"
+      }
+      cells = inputs["cells"]
+      inputs["quiet_draw_cap"] = (cells[:, :, 1] >= 0).sum(1).float() / INITIAL_PIECES
+      legal_gpu = legal[:, :width].index_select(0, active_gpu)
+      logits, outcome_logits, quiet = training_forward(
+        model, inputs, legal_gpu, config, return_quiet_draw_value=True
+      )
+      quiet = quiet.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+      selected, indices, logprobs = sample_actions(logits, legal_gpu)
+      behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
+      outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
+
+      moves.fill_(NO_ACTION).index_copy_(0, active_gpu, selected)
+      rows = torch.arange(len(active), device=device)
+      collision = cells[rows, selected % CELLS, 1] >= 0
+      collisions.index_add_(0, active_gpu, collision.to(torch.int32))
+      batch.step(moves)
+      frames.append(
+        _Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes)
+      )
+      frame_lengths.append(len(active))
+      pending_rows += len(active)
+      if pending_rows >= _TRANSFER_ROWS:
+        _transfer_frames(frames, rollout, first)
+        pending_rows = 0
+
+    batch.check()
+    if frames:
+      _transfer_frames(frames, rollout, first)
+    state = observed["global"].cpu().numpy()
+    pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
+    collisions = collisions.cpu().numpy()
+
+  relative_winner = state[:, 5]
+  winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
+  quiet_draw = _quiet_draw_mask(state)
+  quiet_fraction = (pieces.astype(np.float32) / INITIAL_PIECES) * quiet_draw
+  rollout.finish(winner, quiet_fraction)
+  rollout.frame_lengths = frame_lengths
+  return rollout, {
+    "games": config.envs,
+    "plies": sum(frame_lengths),
+    "samples": len(rollout),
+    "draws": int(np.count_nonzero(winner < 0)),
+    "collisions": int(collisions.sum()),
+    "quiet_draws": int(np.count_nonzero(quiet_draw)),
+    "zero_collision_quiet_draws": int(np.count_nonzero(quiet_draw & (collisions == 0))),
+    "penalized_quiet_draws": int(np.count_nonzero(quiet_fraction > 0)),
+    "quiet_draw_remaining_pieces": int(pieces[quiet_draw].sum()),
+  }
+
+
 def collect(
   model,
   config,
@@ -337,9 +490,7 @@ def collect(
 ):
   """Freeze one policy for one batch of complete games, with no mid-episode resets."""
   if config.cuda_judge_library:
-    from junqi.gpu_collection import collect_gpu
-
-    return collect_gpu(model, config, rng, device, deadline, setup, sys.modules[__name__])
+    return collect_gpu(model, config, rng, device, deadline, setup)
 
   opponent = opponent if opponent is not None else make_policy(config.opponent, device=device)
   if imitation and teacher is None:
@@ -499,13 +650,13 @@ def collect(
             profile=profile,
           )
         actions[learner_rows] = selected
-        if not config.use_capture_counts and "capture_counts" in learner_obs:
-          # 教师或冻结对手仍读取完整观测，旧学员只保留自身训练所需的字段。
-          learner_obs = {
-            key: value for key, value in learner_obs.items() if key != "capture_counts"
-          }
+        # 剩余库存仅供策略推断；PPO 轨迹只保存学员使用的观测。
+        training_obs = learner_obs.copy()
+        training_obs.pop("remaining_inventory", None)
+        if not config.use_capture_counts:
+          training_obs.pop("capture_counts", None)
         rollout.add(
-          learner_obs,
+          training_obs,
           learner_ids,
           learner_offsets,
           learner_rows,
@@ -534,7 +685,7 @@ def collect(
     profile.mark("other")
   quiet_fraction = None
   if collisions is not None:
-    quiet_draw = (winner < 0) & (global_features[:, 3] == QUIET_LIMIT)
+    quiet_draw = _quiet_draw_mask(global_features)
     quiet_fraction = cap * quiet_draw
   rollout.finish(winner, quiet_fraction)
   if profile is not None:
@@ -667,11 +818,11 @@ def ataraxos_training_rows(advantages, quantile, workers):
   return np.flatnonzero(magnitudes >= max(0.01, threshold))
 
 
-def source_uniform_log_prior(legal, dtype):
+def source_uniform_log_prior(legal, dtype, *, cells=CELLS):
   # Equal probability for each movable piece, then uniform over its legal destinations.
   valid = legal >= 0
-  sources = legal.clamp_min(0).long() // CELLS
-  counts = torch.zeros((len(legal), CELLS), device=legal.device, dtype=dtype)
+  sources = legal.clamp_min(0).long() // cells
+  counts = torch.zeros((len(legal), cells), device=legal.device, dtype=dtype)
   counts.scatter_add_(1, sources, valid.to(dtype))
   return (
     -(counts > 0).sum(1, keepdim=True).clamp_min(1).log()
@@ -1254,8 +1405,8 @@ def run_workers(args, workers):
     save_progress(model, optimizer, config, rng, workers, update, plies, latest)
 
 
-def parse_args():
-  parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None):
+  parser = judge.ruleset_parser(description=__doc__)
   parser.add_argument("--output-dir", required=True)
   source = parser.add_mutually_exclusive_group()
   source.add_argument("--resume", help="restore all optimizer, rollout RNG and training state")
@@ -1336,8 +1487,1098 @@ def parse_args():
       type=type(default),
       help=f"fresh-run default {default_help}. Inherited on resume.",
     )
-  return parser.parse_args()
+  return parser.parse_args(argv)
+
+
+@dataclass(frozen=True)
+class SegmentConfig:
+  envs: int = 128
+  max_plies: int = 1000
+  train_every_per_player: int = 101
+  history_limit: int = 32
+  width: int = 384
+  depth: int = 8
+  heads: int = 8
+  minibatch: int = 384
+  epochs: int = 1
+  lr_coef: float = 0.5
+  lr_ceil: float = 1e-4
+  lr_decay_power: float = 1.1
+  lr_floor: float = 5e-6
+  entropy: float = 0.0
+  clip: float = 0.2
+  value_weight: float = 1.0
+  kl_coef: float = 0.1
+  temperature_coef: float = 0.05
+  temperature_ceil: float = 0.1
+  temperature_decay: float = 0.3
+  temperature_floor: float = 0.001
+  td_lambda: float = 0.8
+  gae_lambda: float = 0.5
+  advantage_quantile: float = 0.75
+  advantage_threshold: float = 0.01
+  grad_clip: float = 0.267
+  ema_decay: float = 0.999
+  uniform_magnet: bool = True
+  opponent_checkpoint: str | None = None
+  opponent_fraction: float = 0.5
+  seed: int = 20261121
+  layout_library: str | None = None
+
+
+def device_for_rank():
+  local_rank = int(os.environ.get("LOCAL_RANK", 0))
+  torch.cuda.set_device(local_rank)
+  return torch.device("cuda", local_rank)
+
+
+def _load_library(path):
+  if path is None:
+    return None
+  data = np.load(path, allow_pickle=False)
+  layouts = np.asarray(data["layouts"], dtype=np.uint8)
+  if layouts.ndim != 3 or layouts.shape[1:] != (2, 25) or not len(layouts):
+    raise ValueError("layout library must contain layouts shaped [N, 2, 25]")
+  return layouts
+
+
+def _layouts(config, rank, library, update, count=None, salt=0):
+  count = config.envs if count is None else int(count)
+  rng = np.random.default_rng(config.seed + rank * 100003 + update * 1000003 + salt)
+  if library is None:
+    return np.asarray(
+      [
+        judge.random_layouts(int(rng.integers(1 << 62)), ruleset=judge.two_dark.RULESET)
+        for _ in range(count)
+      ],
+      dtype=np.uint8,
+    )
+  rows = rng.integers(len(library), size=count)
+  return library[rows].copy()
+
+
+def _assign_opponents(config, rank, update, count, indices=None):
+  indices = (
+    np.arange(count, dtype=np.int32) if indices is None else np.asarray(indices, dtype=np.int32)
+  )
+  result = np.full(len(indices), -1, dtype=np.int32)
+  if config.opponent_checkpoint is None or config.opponent_fraction <= 0:
+    return result
+  rng = np.random.default_rng(config.seed + rank * 100003 + update * 1000003 + 17)
+  selected = rng.permutation(len(indices))[: round(len(indices) * config.opponent_fraction)]
+  result[selected] = (np.arange(len(selected), dtype=np.int32) + int(rng.integers(2))) % 2
+  return result
+
+
+def _power_schedule(coef, update, decay, ceiling, floor):
+  value = coef / (max(1, update) ** decay)
+  return min(max(value, floor), ceiling)
+
+
+def _uniform_log_prior(legal, dtype):
+  """在当前合法动作上构造均匀的策略先验。"""
+  valid = legal >= 0
+  count = valid.sum(1, keepdim=True).to(dtype).clamp_min(1)
+  return -count.log().expand_as(legal)
+
+
+def _td_lambda_gae(outcomes, outcome_probs, trajectories, game_done, td_lambda, gae_lambda):
+  """按同一席位的轨迹分组，沿时间回推三分类 TD(λ) 目标和标量 GAE。"""
+  if not torch.is_tensor(trajectories):
+    trajectories = torch.as_tensor(trajectories, device=outcomes.device, dtype=torch.long)
+  else:
+    trajectories = trajectories.to(device=outcomes.device, dtype=torch.long)
+  size = len(outcomes)
+  if size == 0:
+    return outcomes, outcome_probs
+  order = torch.argsort(trajectories, stable=True)
+  sorted_trajectories = trajectories[order]
+  sorted_outcomes = outcomes[order]
+  sorted_probs = outcome_probs[order]
+  sorted_done = game_done[order]
+  starts_mask = torch.ones(size, dtype=torch.bool, device=outcomes.device)
+  if size > 1:
+    starts_mask[1:] = sorted_trajectories[1:] != sorted_trajectories[:-1]
+  starts = torch.nonzero(starts_mask, as_tuple=False).flatten()
+  ends = torch.cat((starts[1:], starts.new_tensor([size])))
+  lengths = ends - starts
+  trajectory_ids = torch.repeat_interleave(
+    torch.arange(len(starts), device=outcomes.device), lengths
+  )
+  positions = torch.arange(size, device=outcomes.device) - torch.repeat_interleave(starts, lengths)
+  max_length = int(lengths.max().item())
+  has_successor = positions + 1 < lengths[trajectory_ids]
+  sorted_positions = torch.arange(size, device=outcomes.device)
+  successor_positions = torch.where(has_successor, sorted_positions + 1, sorted_positions)
+  successor_probs = sorted_probs[successor_positions]
+  terminal_targets = F.one_hot((sorted_outcomes + 1).long(), num_classes=3).to(sorted_probs.dtype)
+  target_sorted = torch.where(
+    sorted_done[:, None],
+    terminal_targets,
+    torch.where(has_successor[:, None], successor_probs, sorted_probs),
+  )
+
+  trajectory_count = len(starts)
+  valid_grid = torch.arange(max_length, device=outcomes.device)[:, None] < lengths[None, :]
+  values_grid = torch.zeros(
+    (max_length, trajectory_count, 3), dtype=sorted_probs.dtype, device=outcomes.device
+  )
+  targets_grid = torch.zeros_like(values_grid)
+  terminal_grid = torch.zeros(
+    (max_length, trajectory_count), dtype=torch.bool, device=outcomes.device
+  )
+  values_grid[positions, trajectory_ids] = sorted_probs
+  targets_grid[positions, trajectory_ids] = target_sorted
+  terminal_grid[positions, trajectory_ids] = sorted_done
+  scalar_values = values_grid[..., 2] - values_grid[..., 0]
+  scalar_targets = targets_grid[..., 2] - targets_grid[..., 0]
+  scalar_delta = scalar_targets - scalar_values
+  has_next_grid = valid_grid & (
+    torch.arange(max_length, device=outcomes.device)[:, None] + 1 < lengths[None, :]
+  )
+  advantages_grid = torch.zeros_like(scalar_delta)
+  returns_grid = torch.zeros_like(values_grid)
+  td_lambda = sorted_probs.new_tensor(td_lambda)
+  gae_lambda = sorted_probs.new_tensor(gae_lambda)
+  for position in range(max_length - 1, -1, -1):
+    if position + 1 < max_length:
+      next_advantages = advantages_grid[position + 1]
+      next_returns = returns_grid[position + 1]
+      next_values = values_grid[position + 1]
+    else:
+      next_advantages = torch.zeros_like(advantages_grid[position])
+      next_returns = torch.zeros_like(returns_grid[position])
+      next_values = torch.zeros_like(values_grid[position])
+    continuation = has_next_grid[position] & ~terminal_grid[position]
+    advantages_grid[position] = scalar_delta[position] + gae_lambda * next_advantages * continuation
+    returns_grid[position] = (
+      targets_grid[position] + td_lambda * (next_returns - next_values) * continuation[:, None]
+    )
+  advantages_sorted = advantages_grid[positions, trajectory_ids]
+  returns_sorted = returns_grid[positions, trajectory_ids]
+  advantages = torch.empty_like(advantages_sorted)
+  returns = torch.empty_like(returns_sorted)
+  advantages[order] = advantages_sorted
+  returns[order] = returns_sorted
+  return advantages, returns
+
+
+def _select_advantage_rows(advantages, quantile, minimum, device):
+  magnitudes = advantages.abs()
+  local_size = torch.tensor([len(magnitudes)], device=device, dtype=torch.int64)
+  dist.all_reduce(local_size, op=dist.ReduceOp.MAX)
+  padded = torch.full((int(local_size.item()),), -1.0, device=device)
+  padded[: len(magnitudes)] = magnitudes
+  gathered = [torch.empty_like(padded) for _ in range(dist.get_world_size())]
+  dist.all_gather(gathered, padded)
+  values = torch.cat(gathered)
+  threshold = torch.quantile(values[values >= 0], quantile)
+  selected = torch.nonzero(
+    magnitudes >= torch.maximum(threshold, magnitudes.new_tensor(minimum))
+  ).flatten()
+  minimum_count = max(1, int((1.0 - quantile) * len(magnitudes) + 0.999999))
+  if len(selected) < minimum_count:
+    selected = torch.unique(torch.cat((selected, torch.topk(magnitudes, k=minimum_count).indices)))
+  return selected
+
+
+def terminal_outcomes(winner, done, relative_first):
+  relative_winner = torch.remainder(winner + relative_first, 2)
+  undecided = ~done | (winner < 0)
+  outcomes = torch.where(
+    undecided,
+    torch.zeros_like(winner, dtype=torch.float32),
+    torch.where(
+      relative_winner == 0,
+      torch.ones_like(winner, dtype=torch.float32),
+      -torch.ones_like(winner, dtype=torch.float32),
+    ),
+  )
+  return outcomes
+
+
+def _policy_step(model, observation, legal, counts, mask, device):
+  """仅为指定环境采样，并记录优化时需要的行为策略概率。"""
+  selected = torch.zeros(mask.shape[0], dtype=torch.long, device=device)
+  logprob = torch.zeros(mask.shape[0], dtype=torch.float32, device=device)
+  outcome_probs = torch.zeros((mask.shape[0], 3), dtype=torch.float32, device=device)
+  behavior = torch.zeros_like(legal, dtype=torch.float32)
+  if not bool(mask.any()):
+    return selected, logprob, outcome_probs, behavior
+  subset_observation = {key: value[mask] for key, value in observation.items()}
+  with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    logits, outcome = model(subset_observation, legal[mask], return_outcome_logits=True)
+  logits = logits.float()
+  outcome = outcome.float()
+  safe_logits, valid = masked_action_logits(logits, counts[mask])
+  distribution = torch.distributions.Categorical(logits=safe_logits)
+  subset_selected = distribution.sample()
+  subset_logprob = distribution.log_prob(subset_selected)
+  subset_behavior = safe_logits.log_softmax(-1).masked_fill(~valid, 0.0)
+  selected[mask] = subset_selected
+  logprob[mask] = subset_logprob
+  outcome_probs[mask] = outcome.softmax(-1)
+  behavior[mask] = subset_behavior
+  return selected, logprob, outcome_probs, behavior
+
+
+def collect_segment(model, opponent_model, batch, config, device, first, opponent_team, update):
+  model.eval()
+  if opponent_model is not None:
+    opponent_model.eval()
+  observations, legal_rows, action_rows = [], [], []
+  old_logprob_rows, outcome_prob_rows, behavior_rows = [], [], []
+  trajectory_rows, terminal_relative_rows, rollout_groups = [], [], []
+  total_steps = 0
+  pending_read = None
+  rollout_limit = min(config.max_plies, 2 * config.train_every_per_player)
+  terminal_action_flags = torch.zeros(
+    batch.size * rollout_limit,
+    dtype=torch.bool,
+    device=device,
+  )
+  previous_learner_row = torch.full((batch.size,), -1, dtype=torch.long, device=device)
+  last_learner_row = torch.full((batch.size,), -1, dtype=torch.long, device=device)
+  logged_rows = 0
+  with torch.inference_mode():
+    for rollout_step in range(rollout_limit):
+      if pending_read is None:
+        observation, legal, counts = batch.read()
+      else:
+        observation, legal, counts = pending_read
+        pending_read = None
+      active = observation["global"][:, 4] == 0
+      if not bool(active.any()):
+        break
+      acting_seat = (
+        torch.as_tensor(first, device=device, dtype=torch.int32) + observation["global"][:, 2]
+      ) % 2
+      if opponent_model is None:
+        learner_mask = active
+      else:
+        learner_mask = active & ((opponent_team < 0) | (acting_seat != opponent_team))
+      opponent_mask = active & ~learner_mask
+      selected, action_logprob, probabilities, behavior = _policy_step(
+        model, observation, legal, counts, learner_mask, device
+      )
+      if opponent_model is not None:
+        opponent_selected, _, _, _ = _policy_step(
+          opponent_model, observation, legal, counts, opponent_mask, device
+        )
+        selected[opponent_mask] = opponent_selected[opponent_mask]
+      if bool(learner_mask.any()):
+        row_environment = torch.arange(batch.size, device=device, dtype=torch.int64)[learner_mask]
+        row_ids = torch.arange(logged_rows, logged_rows + len(row_environment), device=device)
+        previous_learner_row[row_environment] = last_learner_row[row_environment]
+        last_learner_row[row_environment] = row_ids
+        observations.append(
+          {key: value[learner_mask].clone() for key, value in observation.items()}
+        )
+        legal_rows.append(legal[learner_mask].clone())
+        action_rows.append(selected[learner_mask].clone())
+        old_logprob_rows.append(action_logprob[learner_mask].clone())
+        outcome_prob_rows.append(probabilities[learner_mask].clone())
+        behavior_rows.append(behavior[learner_mask].clone())
+        trajectory_rows.append((row_environment * 2 + acting_seat.to(torch.int64)[learner_mask]))
+        terminal_relative_rows.append(observation["global"][learner_mask, 11].clone())
+        rollout_groups.append(
+          torch.full((len(row_environment),), rollout_step, dtype=torch.long, device=device)
+        )
+        logged_rows += len(row_environment)
+      actions = legal.gather(1, selected[:, None]).squeeze(1)
+      actions = torch.where(active, actions, torch.full_like(actions, -1))
+      batch.step(actions)
+      next_observation, next_legal, next_counts = batch.read()
+      pending_read = (next_observation, next_legal, next_counts)
+      newly_done = next_observation["global"][:, 4] != 0
+      done_rows = last_learner_row[newly_done]
+      done_rows = done_rows[done_rows >= 0]
+      if len(done_rows):
+        terminal_action_flags[done_rows] = True
+      previous_done_rows = previous_learner_row[newly_done]
+      previous_done_rows = previous_done_rows[previous_done_rows >= 0]
+      if len(previous_done_rows):
+        # 终局标记随采样行保存，胜负标签在片段合并时转换为该行的席位视角。
+        terminal_action_flags[previous_done_rows] = True
+      total_steps += int(active.sum())
+  batch.check()
+  if not observations:
+    final_observation = pending_read[0] if pending_read is not None else batch.read()[0]
+    return (
+      None,
+      total_steps,
+      0,
+      {"opponent_games": 0, "opponent_wins": 0, "opponent_draws": 0},
+      final_observation["global"].clone(),
+    )
+  final_observation = pending_read[0] if pending_read is not None else batch.read()[0]
+  batch.check()
+  observations = {key: torch.cat([row[key] for row in observations]) for key in observations[0]}
+  legal_rows = torch.cat(legal_rows)
+  action_rows = torch.cat(action_rows)
+  old_logprob_rows = torch.cat(old_logprob_rows)
+  outcome_prob_rows = torch.cat(outcome_prob_rows)
+  behavior_rows = torch.cat(behavior_rows)
+  trajectory_rows = torch.cat(trajectory_rows)
+  terminal_relative_rows = torch.cat(terminal_relative_rows)
+  rollout_groups = torch.cat(rollout_groups)
+  terminal_action_rows = terminal_action_flags[:logged_rows]
+  final_global = final_observation["global"].clone()
+  terminal_games = (final_global[:, 4] != 0) & (final_global[:, 5] >= 0)
+  opponent_games = opponent_team >= 0
+  opponent_relative = torch.remainder(
+    opponent_team + torch.as_tensor(first, device=device, dtype=torch.int32), 2
+  )
+  opponent_wins = opponent_games & terminal_games & (final_global[:, 5] == opponent_relative)
+  opponent_draws = opponent_games & (final_global[:, 5] < 0)
+  opponent_stats = {
+    "opponent_games": int(opponent_games.sum()),
+    "opponent_wins": int(opponent_wins.sum()),
+    "opponent_draws": int(opponent_draws.sum()),
+  }
+  return (
+    {
+      "observation": observations,
+      "legal": legal_rows,
+      "actions": action_rows,
+      "old_logprob": old_logprob_rows,
+      "outcome_probs": outcome_prob_rows,
+      "behavior": behavior_rows,
+      "trajectories": trajectory_rows,
+      "environment": trajectory_rows // 2,
+      "terminal_relative": terminal_relative_rows,
+      "groups": rollout_groups,
+      "game_done": terminal_action_rows,
+      "final_done": final_global[:, 4].clone() != 0,
+      "final_winner": final_global[:, 5].clone(),
+      "update": update,
+    },
+    total_steps,
+    int(terminal_games.sum()),
+    opponent_stats,
+    final_global,
+  )
+
+
+def join_segments(segments, final_global, update):
+  """拼接估计回报所需的轨迹，训练行仍使用原片段中的索引。"""
+  if not segments:
+    return None
+  train_index = len(segments) - 2 if len(segments) >= 2 else len(segments) - 1
+  train_offset = sum(len(segment["actions"]) for segment in segments[:train_index])
+  rollout = {
+    "observation": segments[train_index]["observation"],
+    "legal": segments[train_index]["legal"],
+    "actions": segments[train_index]["actions"],
+    "old_logprob": segments[train_index]["old_logprob"],
+    "behavior": segments[train_index]["behavior"],
+    "td_train_offset": train_offset,
+    "td_outcome_probs": torch.cat([segment["outcome_probs"] for segment in segments]),
+    "td_trajectories": torch.cat([segment["trajectories"] for segment in segments]),
+    "td_environment": torch.cat([segment["environment"] for segment in segments]),
+    "td_terminal_relative": torch.cat([segment["terminal_relative"] for segment in segments]),
+    "td_groups": torch.cat([segment["groups"] + i * 10000 for i, segment in enumerate(segments)]),
+    "td_game_done": torch.cat([segment["game_done"] for segment in segments]),
+    "update": update,
+  }
+  done = rollout["td_game_done"]
+  winner = torch.cat([segment["final_winner"][segment["environment"]] for segment in segments])
+  rollout["outcomes"] = terminal_outcomes(
+    winner,
+    done,
+    rollout["td_terminal_relative"],
+  )
+  return rollout
+
+
+def optimize_segments(model, optimizer, rollout, config, device, train_rows=None):
+  if rollout is None:
+    return {"loss": 0.0, "value_loss": 0.0, "policy_loss": 0.0, "entropy": 0.0, "samples": 0}
+  observation, legal = rollout["observation"], rollout["legal"]
+  actions, old_logprob = rollout["actions"], rollout["old_logprob"]
+  outcomes = rollout["outcomes"]
+  advantages, value_target = _td_lambda_gae(
+    outcomes,
+    rollout["td_outcome_probs"],
+    rollout["td_trajectories"],
+    rollout["td_game_done"],
+    config.td_lambda,
+    config.gae_lambda,
+  )
+  if train_rows is None:
+    train_rows = np.arange(len(actions), dtype=np.int64)
+  train_rows = np.asarray(train_rows, dtype=np.int64)
+  if len(train_rows) == 0:
+    return {
+      "loss": 0.0,
+      "value_loss": 0.0,
+      "policy_loss": 0.0,
+      "entropy": 0.0,
+      "samples": 0,
+      "used_samples": 0,
+    }
+  local_train_rows = torch.as_tensor(train_rows, device=device, dtype=torch.long)
+  target_train_rows = local_train_rows + int(rollout["td_train_offset"])
+  selected_local = _select_advantage_rows(
+    advantages[target_train_rows],
+    config.advantage_quantile,
+    config.advantage_threshold,
+    device,
+  )
+  rows_for_training = local_train_rows[selected_local]
+  selected_advantages = advantages[target_train_rows][selected_local]
+  local_samples = len(train_rows)
+  selected_count = torch.tensor(len(rows_for_training), device=device, dtype=torch.int64)
+  dist.all_reduce(selected_count, op=dist.ReduceOp.MIN)
+  common_samples = int(selected_count.item())
+  if not common_samples:
+    return {
+      "loss": 0.0,
+      "value_loss": 0.0,
+      "policy_loss": 0.0,
+      "entropy": 0.0,
+      "samples": local_samples,
+      "used_samples": 0,
+      "adv_abs_mean": 0.0,
+      "adv_abs_max": 0.0,
+      "adv_mean": 0.0,
+      "grad_norm": 0.0,
+    }
+  selected_groups = rollout["td_groups"][target_train_rows][selected_local]
+  unique_groups = torch.unique(selected_groups, sorted=True)
+  group_count = torch.tensor(len(unique_groups), device=device, dtype=torch.int64)
+  dist.all_reduce(group_count, op=dist.ReduceOp.MIN)
+  common_groups = int(group_count.item())
+  if not common_groups:
+    return {
+      "loss": 0.0,
+      "value_loss": 0.0,
+      "policy_loss": 0.0,
+      "entropy": 0.0,
+      "samples": local_samples,
+      "used_samples": 0,
+    }
+  update = int(rollout["update"])
+  lr = _power_schedule(
+    config.lr_coef, update, config.lr_decay_power, config.lr_ceil, config.lr_floor
+  )
+  damping = _power_schedule(
+    config.temperature_coef,
+    update,
+    config.temperature_decay,
+    config.temperature_ceil,
+    config.temperature_floor,
+  )
+  for group in optimizer.param_groups:
+    group["lr"] = lr
+  losses, policy_losses, value_losses, entropies = [], [], [], []
+  behavior_kls, approx_kls = [], []
+  grad_norms = []
+  model.train()
+  for _ in range(config.epochs):
+    for group in unique_groups[:common_groups]:
+      rows = rows_for_training[selected_groups == group]
+      target_rows = rows + int(rollout["td_train_offset"])
+      with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        logits, outcome = model(
+          {key: value[rows] for key, value in observation.items()},
+          legal[rows],
+          return_outcome_logits=True,
+        )
+      logits = logits.float()
+      outcome = outcome.float()
+      valid = legal[rows] >= 0
+      safe_logits = logits.masked_fill(~valid, -1e9)
+      log_distribution = safe_logits.log_softmax(-1)
+      logprob = log_distribution.gather(1, actions[rows, None]).squeeze(1)
+      ratio = torch.exp(logprob - old_logprob[rows])
+      clipped = ratio.clamp(1.0 - config.clip, 1.0 + config.clip)
+      policy_terms = -torch.minimum(
+        ratio * advantages[target_rows], clipped * advantages[target_rows]
+      )
+      value_terms = -(value_target[target_rows] * F.log_softmax(outcome, dim=1)).sum(dim=1)
+      probability = safe_logits.softmax(-1)
+      finite_log_distribution = log_distribution.masked_fill(~valid, 0.0)
+      entropy = -(probability * finite_log_distribution).sum(-1)
+      behavior_kl = (probability * (finite_log_distribution - rollout["behavior"][rows])).sum(-1)
+      approx_kl = (ratio - 1) - (logprob - old_logprob[rows])
+      prior = (
+        _uniform_log_prior(legal[rows], probability.dtype)
+        if config.uniform_magnet
+        else source_uniform_log_prior(legal[rows], probability.dtype, cells=judge.two_dark.CELLS)
+      )
+      prior_kl = (probability * (finite_log_distribution - prior)).sum(-1)
+      policy_loss = policy_terms.mean()
+      value_loss = value_terms.mean()
+      entropy = entropy.mean()
+      behavior_kl = behavior_kl.mean()
+      approx_kl = approx_kl.mean()
+      prior_kl = prior_kl.mean()
+      loss = (
+        policy_loss
+        + config.value_weight * value_loss
+        + config.kl_coef * behavior_kl
+        + damping * prior_kl
+        - config.entropy * entropy
+      )
+      optimizer.zero_grad(set_to_none=True)
+      loss.backward()
+      grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+      optimizer.step()
+      losses.append(loss.detach())
+      policy_losses.append(policy_loss.detach())
+      value_losses.append(value_loss.detach())
+      entropies.append(entropy.detach())
+      behavior_kls.append(behavior_kl.detach())
+      approx_kls.append(approx_kl.detach())
+      grad_norms.append(float(grad_norm.detach().cpu()))
+  return {
+    "loss": float(torch.stack(losses).mean().cpu()),
+    "policy_loss": float(torch.stack(policy_losses).mean().cpu()),
+    "value_loss": float(torch.stack(value_losses).mean().cpu()),
+    "entropy": float(torch.stack(entropies).mean().cpu()),
+    "behavior_kl": float(torch.stack(behavior_kls).mean().cpu()),
+    "approx_kl": float(torch.stack(approx_kls).mean().cpu()),
+    "samples": local_samples,
+    "used_samples": common_samples,
+    "adv_abs_mean": float(selected_advantages.abs().mean().cpu()),
+    "adv_abs_max": float(selected_advantages.abs().max().cpu()),
+    "adv_mean": float(selected_advantages.mean().cpu()),
+    "grad_norm": float(np.mean(grad_norms)) if grad_norms else 0.0,
+    "lr": lr,
+    "damping": damping,
+  }
+
+
+def update_ema(ema_model, model, decay):
+  with torch.no_grad():
+    for ema_parameter, parameter in zip(ema_model.parameters(), model.parameters(), strict=True):
+      ema_parameter.mul_(decay).add_(parameter, alpha=1.0 - decay)
+    for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers(), strict=True):
+      ema_buffer.copy_(buffer)
+
+
+def _load_policy_checkpoint(path, config, device):
+  checkpoint = torch.load(path, map_location=device, weights_only=False)
+  if checkpoint.get("format") not in ("two-dark-ataraxos-v1", "two-dark-ataraxos-v2"):
+    raise ValueError(f"unsupported two-dark opponent checkpoint format: {path}")
+  source = checkpoint.get("config", {})
+  expected = (config.width, config.history_limit, config.depth, config.heads)
+  actual = (
+    int(source.get("width", -1)),
+    int(source.get("history_limit", -1)),
+    int(source.get("depth", -1)),
+    int(source.get("heads", -1)),
+  )
+  if actual != expected:
+    raise ValueError(f"opponent checkpoint architecture {actual} does not match {expected}")
+  policy, _ = load_move_weights(checkpoint, device, ruleset=judge.two_dark.RULESET)
+  for parameter in policy.parameters():
+    parameter.requires_grad_(False)
+  return policy
+
+
+def train_segments(args):
+  dist.init_process_group("nccl")
+  rank = dist.get_rank()
+  device = device_for_rank()
+  torch.set_float32_matmul_precision("high")
+  library = _load_library(args.layout_library)
+  checkpoint = None
+  if args.resume and args.warm_start:
+    raise ValueError("resume and warm-start are mutually exclusive")
+  if args.resume or args.warm_start:
+    source_path = args.resume or args.warm_start
+    checkpoint = torch.load(source_path, map_location=device, weights_only=False)
+    if checkpoint.get("format") not in ("two-dark-ataraxos-v1", "two-dark-ataraxos-v2"):
+      raise ValueError("unsupported two-dark checkpoint format")
+    source = checkpoint.get("config", {})
+  else:
+    source = {}
+  restoring = args.resume is not None
+  dimensions = {
+    "history_limit": int(source.get("history_limit", args.history_limit)),
+    "width": int(source.get("width", args.width)),
+    "depth": int(source.get("depth", args.depth)),
+    "heads": int(source.get("heads", args.heads)),
+  }
+
+  def setting(name):
+    if restoring and not args.resume_override_config:
+      if name == "kl_coef":
+        return source.get(name, source.get("target_kl", getattr(args, name)))
+      return source.get(name, getattr(args, name))
+    return getattr(args, name)
+
+  config = SegmentConfig(
+    envs=args.envs,
+    max_plies=args.max_plies,
+    train_every_per_player=setting("train_every_per_player"),
+    history_limit=dimensions["history_limit"],
+    width=dimensions["width"],
+    depth=dimensions["depth"],
+    heads=dimensions["heads"],
+    minibatch=setting("minibatch"),
+    epochs=setting("epochs"),
+    lr_coef=setting("lr_coef"),
+    lr_ceil=setting("lr_ceil"),
+    lr_decay_power=setting("lr_decay_power"),
+    lr_floor=setting("lr_floor"),
+    entropy=setting("entropy"),
+    clip=setting("clip"),
+    value_weight=setting("value_weight"),
+    kl_coef=setting("kl_coef"),
+    temperature_coef=setting("temperature_coef"),
+    temperature_ceil=setting("temperature_ceil"),
+    temperature_decay=setting("temperature_decay"),
+    temperature_floor=setting("temperature_floor"),
+    td_lambda=setting("td_lambda"),
+    gae_lambda=setting("gae_lambda"),
+    advantage_quantile=setting("advantage_quantile"),
+    advantage_threshold=setting("advantage_threshold"),
+    grad_clip=setting("grad_clip"),
+    ema_decay=setting("ema_decay"),
+    uniform_magnet=setting("uniform_magnet"),
+    opponent_checkpoint=setting("opponent_checkpoint"),
+    opponent_fraction=setting("opponent_fraction"),
+    seed=args.seed,
+    layout_library=args.layout_library,
+  )
+  if config.width % config.heads:
+    raise ValueError("width must be divisible by heads")
+  if (
+    config.minibatch < 1
+    or config.epochs < 1
+    or config.train_every_per_player < 1
+    or config.lr_coef <= 0
+    or config.lr_ceil <= 0
+    or config.lr_decay_power < 0
+    or config.lr_floor <= 0
+    or config.temperature_coef < 0
+    or config.temperature_ceil < 0
+    or config.temperature_decay < 0
+    or config.temperature_floor < 0
+    or config.kl_coef < 0
+    or not 0 <= config.td_lambda <= 1
+    or not 0 <= config.gae_lambda <= 1
+    or config.grad_clip <= 0
+    or not 0 <= config.ema_decay < 1
+    or not 0 <= config.advantage_quantile < 1
+    or config.advantage_threshold < 0
+    or not 0 <= config.opponent_fraction <= 1
+  ):
+    raise ValueError("invalid Ataraxos training hyperparameters")
+  torch.manual_seed(config.seed + rank)
+  model = AtaraxosMoveNet(
+    ruleset=judge.two_dark.RULESET,
+    width=config.width,
+    history_length=config.history_limit,
+    depth=config.depth,
+    heads=config.heads,
+  ).to(device)
+  learner = DistributedDataParallel(model, device_ids=[device.index])
+  optimizer = torch.optim.Adam(learner.parameters(), lr=config.lr_ceil)
+  ema_model = AtaraxosMoveNet(
+    ruleset=judge.two_dark.RULESET,
+    width=config.width,
+    history_length=config.history_limit,
+    depth=config.depth,
+    heads=config.heads,
+  ).to(device)
+  update = 1
+  env_steps_total = 0
+  if checkpoint is not None:
+    model.load_state_dict(checkpoint["model"])
+    ema_model.load_state_dict(checkpoint.get("ema_model", checkpoint["model"]))
+    if restoring:
+      if not args.reset_optimizer:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+      update = int(checkpoint["update"]) + 1
+      env_steps_total = int(checkpoint.get("env_steps_total", args.initial_env_steps))
+      rng_states = checkpoint.get("rng_states")
+      if rng_states is not None and rank < len(rng_states):
+        restore_device_rng(rng_states[rank], device)
+    else:
+      env_steps_total = int(args.initial_env_steps)
+  else:
+    env_steps_total = int(args.initial_env_steps)
+    ema_model.load_state_dict(model.state_dict())
+  ema_model.eval()
+  for parameter in ema_model.parameters():
+    parameter.requires_grad_(False)
+  opponent_model = None
+  if config.opponent_checkpoint:
+    opponent_model = _load_policy_checkpoint(config.opponent_checkpoint, config, device)
+  output = Path(args.output_dir)
+  if rank == 0:
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "config.json").write_text(
+      json.dumps(asdict(config), indent=2) + "\n", encoding="utf-8"
+    )
+  dist.barrier()
+  first = np.arange(config.envs, dtype=np.uint8) % 2
+  layouts = _layouts(config, rank, library, update)
+  batch = CudaBatch(
+    layouts,
+    ruleset=judge.two_dark.RULESET,
+    first=first,
+    history_limit=config.history_limit,
+    legal_width=512,
+    device=device,
+  )
+  opponent_team = _assign_opponents(config, rank, update, config.envs)
+  segments = []
+  buffer_segments = max(
+    2,
+    (config.max_plies // 2 + config.train_every_per_player + config.train_every_per_player - 1)
+    // config.train_every_per_player
+    + 1,
+  )
+  final_global = None
+  while args.updates == 0 or update <= args.updates:
+    began = time.perf_counter()
+    if final_global is not None:
+      done_indices = np.flatnonzero(final_global[:, 4].detach().cpu().numpy() != 0).astype(np.int32)
+      if len(done_indices):
+        reset_first = ((np.arange(len(done_indices), dtype=np.int32) + update + rank) % 2).astype(
+          np.uint8
+        )
+        reset_layouts = _layouts(config, rank, library, update, len(done_indices), salt=31)
+        batch.reset_at(done_indices, reset_layouts, reset_first)
+        first[done_indices] = reset_first
+        opponent_team[done_indices] = _assign_opponents(
+          config, rank, update + 31, len(done_indices)
+        )
+    rollout, steps, decisive, opponent_stats, final_global = collect_segment(
+      learner,
+      opponent_model,
+      batch,
+      config,
+      device,
+      first,
+      torch.as_tensor(opponent_team, device=device, dtype=torch.int32),
+      update,
+    )
+    metrics_rollout = None
+    train_rows = None
+    if rollout is not None:
+      segments.append(rollout)
+      if len(segments) > buffer_segments:
+        segments.pop(0)
+      metrics_rollout = (
+        join_segments(segments, final_global, update) if len(segments) >= 2 else None
+      )
+      if len(segments) >= 2:
+        previous_length = len(segments[-2]["actions"])
+        train_rows = np.arange(previous_length, dtype=np.int64)
+    metrics = optimize_segments(learner, optimizer, metrics_rollout, config, device, train_rows)
+    update_ema(ema_model, model, config.ema_decay)
+    row = {
+      "update": update,
+      "rank": rank,
+      "envs": config.envs,
+      "steps": steps,
+      "decisive": decisive,
+      "seconds": time.perf_counter() - began,
+      **opponent_stats,
+      **metrics,
+    }
+    gathered = [None] * dist.get_world_size() if rank == 0 else None
+    dist.gather_object(row, gathered, dst=0)
+    current_rng = device_rng_state(device)
+    gathered_rng = [None] * dist.get_world_size() if rank == 0 else None
+    dist.gather_object(current_rng, gathered_rng, dst=0)
+    if rank == 0:
+      global_steps = sum(int(item["steps"]) for item in gathered)
+      env_steps_total += global_steps
+      record = {"update": update, "env_steps_total": env_steps_total, "ranks": gathered}
+      with (output / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, allow_nan=False) + "\n")
+      atomic_save(
+        {
+          "format": "two-dark-ataraxos-v2",
+          "phase": "ppo",
+          "config": asdict(config),
+          "update": update,
+          "env_steps_total": env_steps_total,
+          "model": model.state_dict(),
+          "ema_model": ema_model.state_dict(),
+          "optimizer": optimizer.state_dict(),
+          "rng_states": gathered_rng,
+        },
+        output / "latest.pt",
+      )
+      print(json.dumps(record), flush=True)
+    dist.barrier()
+    update += 1
+  dist.destroy_process_group()
+
+
+def segment_main(argv):
+  parser = judge.ruleset_parser()
+  parser.add_argument("--output-dir", required=True)
+  parser.add_argument("--updates", type=int, default=1)
+  source = parser.add_mutually_exclusive_group()
+  source.add_argument("--resume")
+  source.add_argument("--warm-start")
+  parser.add_argument("--resume-override-config", action="store_true")
+  parser.add_argument("--reset-optimizer", action="store_true")
+  parser.add_argument("--layout-library")
+  parser.add_argument("--envs", type=int, default=128)
+  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--train-every-per-player", type=int, default=101)
+  parser.add_argument("--history-limit", type=int, default=32)
+  parser.add_argument("--width", type=int, default=384)
+  parser.add_argument("--depth", type=int, default=8)
+  parser.add_argument("--heads", type=int, default=8)
+  parser.add_argument("--minibatch", type=int, default=384)
+  parser.add_argument("--epochs", type=int, default=1)
+  parser.add_argument("--lr-coef", type=float, default=0.5)
+  parser.add_argument("--lr-ceil", type=float, default=1e-4)
+  parser.add_argument("--lr-decay-power", type=float, default=1.1)
+  parser.add_argument("--lr-floor", type=float, default=5e-6)
+  parser.add_argument("--entropy", type=float, default=0.0)
+  parser.add_argument("--clip", type=float, default=0.2)
+  parser.add_argument("--value-weight", type=float, default=1.0)
+  parser.add_argument("--kl-coef", "--target-kl", dest="kl_coef", type=float, default=0.1)
+  parser.add_argument("--temperature-coef", type=float, default=0.05)
+  parser.add_argument("--temperature-ceil", type=float, default=0.1)
+  parser.add_argument("--temperature-decay", type=float, default=0.3)
+  parser.add_argument("--temperature-floor", type=float, default=0.001)
+  parser.add_argument("--damping-decay-power", type=float, default=0.3)
+  parser.add_argument("--damping-floor", type=float, default=0.001)
+  parser.add_argument("--td-lambda", type=float, default=0.8)
+  parser.add_argument("--gae-lambda", type=float, default=0.5)
+  parser.add_argument("--advantage-quantile", type=float, default=0.75)
+  parser.add_argument("--advantage-threshold", type=float, default=0.01)
+  parser.add_argument("--grad-clip", type=float, default=0.267)
+  parser.add_argument("--ema-decay", type=float, default=0.999)
+  parser.add_argument("--uniform-magnet", action=argparse.BooleanOptionalAction, default=True)
+  parser.add_argument("--opponent-checkpoint")
+  parser.add_argument("--opponent-fraction", type=float, default=0.5)
+  parser.add_argument("--seed", type=int, default=20261121)
+  parser.add_argument("--initial-env-steps", type=int, default=0)
+  train_segments(parser.parse_args(argv))
+
+
+@dataclass(frozen=True)
+class ImitationConfig:
+  envs: int = 128
+  max_plies: int = 1000
+  history_limit: int = 32
+  width: int = 384
+  depth: int = 8
+  heads: int = 8
+  minibatch: int = 384
+  epochs: int = 3
+  lr: float = 2e-4
+  entropy: float = 0.002
+  value_weight: float = 0.25
+  seed: int = 20261121
+
+
+def _teacher_layouts(config, device):
+  values = [
+    judge.random_layouts(config.seed + index, ruleset=judge.two_dark.RULESET)
+    for index in range(config.envs)
+  ]
+  return np.asarray(values, dtype=np.uint8)
+
+
+def _collect_labels(model, config, device, teacher):
+  layouts = _teacher_layouts(config, device)
+  batch = CudaBatch(
+    layouts,
+    ruleset=judge.two_dark.RULESET,
+    first=np.arange(config.envs, dtype=np.uint8) % 2,
+    history_limit=config.history_limit,
+    legal_width=512,
+    device=device,
+  )
+  model.eval()
+  observations, legal_rows, teacher_rows = [], [], []
+  game_rows, first_relative = [], []
+  total_steps = 0
+  with torch.inference_mode():
+    for _ in range(config.max_plies):
+      observation, legal, counts = batch.read()
+      active = observation["global"][:, 4] == 0
+      if not bool(active.any()):
+        break
+      selected, _ = teacher.choose(observation, legal, counts, sample=True)
+      observations.append({key: value[active].clone() for key, value in observation.items()})
+      legal_rows.append(legal[active].clone())
+      teacher_rows.append(selected[active].clone())
+      game_rows.append(torch.arange(batch.size, device=device)[active])
+      first_relative.append(observation["global"][active, 11].clone())
+      actions = legal.gather(1, selected[:, None]).squeeze(1)
+      actions = torch.where(active, actions, torch.full_like(actions, -1))
+      batch.step(actions)
+      total_steps += int(active.sum())
+  batch.check()
+  if not observations:
+    return None, total_steps, 0
+  final_observation, _, _ = batch.read()
+  batch.check()
+  observations = {key: torch.cat([row[key] for row in observations]) for key in observations[0]}
+  legal_rows = torch.cat(legal_rows)
+  teacher_rows = torch.cat(teacher_rows)
+  game_rows = torch.cat(game_rows)
+  first_relative = torch.cat(first_relative)
+  final_global = final_observation["global"]
+  winner = final_global[:, 5]
+  done = final_global[:, 4] != 0
+  winner = winner[game_rows]
+  done = done[game_rows]
+  rewards = terminal_outcomes(winner, done, first_relative)
+  return (
+    {
+      "observation": observations,
+      "legal": legal_rows,
+      "teacher": teacher_rows,
+      "rewards": rewards,
+    },
+    total_steps,
+    int((done & (winner >= 0)).sum()),
+  )
+
+
+def _imitate_labels(model, optimizer, rollout, config, device):
+  if rollout is None:
+    return {"loss": 0.0, "policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "samples": 0}
+  observation, legal = rollout["observation"], rollout["legal"]
+  teacher, rewards = rollout["teacher"], rollout["rewards"]
+  order = torch.randperm(len(teacher), device=device)
+  policy_values, value_values, entropies = [], [], []
+  model.train()
+  for _ in range(config.epochs):
+    for begin in range(0, len(order), config.minibatch):
+      rows = order[begin : begin + config.minibatch]
+      logits, outcome = model(
+        {key: value[rows] for key, value in observation.items()},
+        legal[rows],
+        return_outcome_logits=True,
+      )
+      safe = logits.masked_fill(~torch.isfinite(logits), -1e9)
+      policy_loss = F.cross_entropy(safe, teacher[rows])
+      value_loss = F.cross_entropy(outcome, (rewards[rows] + 1).long())
+      probability = safe.softmax(-1)
+      entropy = -(probability * safe.log_softmax(-1)).sum(-1).mean()
+      loss = policy_loss + config.value_weight * value_loss - config.entropy * entropy
+      optimizer.zero_grad(set_to_none=True)
+      loss.backward()
+      torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+      optimizer.step()
+      policy_values.append(policy_loss.detach())
+      value_values.append(value_loss.detach())
+      entropies.append(entropy.detach())
+  return {
+    "loss": float(
+      (
+        torch.stack(policy_values).mean()
+        + config.value_weight * torch.stack(value_values).mean()
+        - config.entropy * torch.stack(entropies).mean()
+      ).cpu()
+    ),
+    "policy_loss": float(torch.stack(policy_values).mean().cpu()),
+    "value_loss": float(torch.stack(value_values).mean().cpu()),
+    "entropy": float(torch.stack(entropies).mean().cpu()),
+    "samples": int(len(teacher)),
+  }
+
+
+def _save_teacher(model, optimizer, config, update, output):
+  atomic_save(
+    {
+      "format": "two-dark-ataraxos-v1",
+      "phase": "warmstart",
+      "teacher": HiddenMacV7Teacher.name,
+      "config": asdict(config),
+      "update": update,
+      "model": model.state_dict(),
+      "optimizer": optimizer.state_dict(),
+    },
+    output / "latest.pt",
+  )
+
+
+def train_teacher(args):
+  if not torch.cuda.is_available():
+    raise RuntimeError("warm-start requires CUDA")
+  device = torch.device(args.device)
+  if device.index is None:
+    device = torch.device("cuda", torch.cuda.current_device())
+  torch.cuda.set_device(device)
+  config = ImitationConfig(
+    envs=args.envs,
+    max_plies=args.max_plies,
+    history_limit=args.history_limit,
+    width=args.width,
+    depth=args.depth,
+    heads=args.heads,
+    minibatch=args.minibatch,
+    epochs=args.epochs,
+    lr=args.lr,
+    seed=args.seed,
+  )
+  torch.manual_seed(config.seed)
+  model = AtaraxosMoveNet(
+    ruleset=judge.two_dark.RULESET,
+    width=config.width,
+    history_length=config.history_limit,
+    depth=config.depth,
+    heads=config.heads,
+  ).to(device)
+  optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+  teacher = HiddenMacV7Teacher()
+  output = Path(args.output_dir)
+  output.mkdir(parents=True, exist_ok=True)
+  (output / "config.json").write_text(json.dumps(asdict(config), indent=2) + "\n", encoding="utf-8")
+  with (output / "metrics.jsonl").open("a", encoding="utf-8") as metrics:
+    for update in range(1, args.updates + 1):
+      began = time.perf_counter()
+      rollout, steps, decisive = _collect_labels(model, config, device, teacher)
+      stats = _imitate_labels(model, optimizer, rollout, config, device)
+      row = {
+        "update": update,
+        "steps": steps,
+        "decisive": decisive,
+        "seconds": time.perf_counter() - began,
+        **stats,
+      }
+      metrics.write(json.dumps(row) + "\n")
+      metrics.flush()
+      _save_teacher(model, optimizer, config, update, output)
+      print(json.dumps(row), flush=True)
+
+
+def teacher_main(argv):
+  parser = judge.ruleset_parser()
+  parser.add_argument("--output-dir", required=True)
+  parser.add_argument("--device", default="cuda")
+  parser.add_argument("--updates", type=int, default=8)
+  parser.add_argument("--envs", type=int, default=128)
+  parser.add_argument("--max-plies", type=int, default=1000)
+  parser.add_argument("--history-limit", type=int, default=32)
+  parser.add_argument("--width", type=int, default=384)
+  parser.add_argument("--depth", type=int, default=8)
+  parser.add_argument("--heads", type=int, default=8)
+  parser.add_argument("--minibatch", type=int, default=256)
+  parser.add_argument("--epochs", type=int, default=3)
+  parser.add_argument("--lr", type=float, default=2e-4)
+  parser.add_argument("--seed", type=int, default=20261121)
+  train_teacher(parser.parse_args(argv))
+
+
+def main(argv=None):
+  argv = list(sys.argv[1:] if argv is None else argv)
+  ruleset, argv = judge.split_ruleset_args(argv)
+  if ruleset == judge.two_dark.RULESET:
+    if argv[:1] == ["imitate"]:
+      return teacher_main(argv[1:])
+    return segment_main(argv)
+  return run(parse_args(argv))
 
 
 if __name__ == "__main__":
-  run(parse_args())
+  main()

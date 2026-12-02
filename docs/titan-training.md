@@ -4,11 +4,10 @@
 
 ## 环境
 
-Titan 使用系统的 GCC 13.3，复用 `~/venvs/atdc-gpu-20261105/bin/python` 的 Python 3.12、NumPy 和 PyTorch 2.5.1+cu121。在 TITAN Xp 上实测通过 CUDA 前向及反向。CMake 和 pybind11 安装在 Junqi 的项目目录。
+Titan 使用系统的 GCC 13.3，复用 Python 3.12、NumPy 和 PyTorch 2.5.1+cu121。在 TITAN Xp 上实测通过 CUDA 前向及反向。CMake 和 pybind11 安装在 Junqi 的项目目录。
 
 ```sh
-cd ~/code/junqi
-PYTHON="$HOME/venvs/atdc-gpu-20261105/bin/python"
+PYTHON="$(command -v python3)"
 "$PYTHON" -m pip install --target .junqi-tools cmake==3.31.6 pybind11==3.0.4
 export PYTHONPATH="$PWD/src:$PWD:$PWD/build:$PWD/.junqi-tools"
 .junqi-tools/cmake/data/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -52,7 +51,7 @@ B=runs/titan-strategic-reproduction
 
 ## 首轮验收
 
-原始检查点、训练日志和评测 JSON 位于 Titan 的 `~/code/junqi/runs/`。原生及 Python CTest 通过，训练、模型和评测在内的 Python unittest 共 16 项通过。恢复测试在 CPU 上验证两次分段运行与连续运行的最终权重逐项一致。A 组另在 Titan GPU 上从第 4 次更新恢复并完成第 16 次更新。
+原始检查点、训练日志和评测 JSON 位于 Titan 的 `runs/`。原生及 Python CTest 通过，训练、模型和评测在内的 Python unittest 共 16 项通过。恢复测试在 CPU 上验证两次分段运行与连续运行的最终权重逐项一致。A 组另在 Titan GPU 上从第 4 次更新恢复并完成第 16 次更新。
 
 | 运行 | 完整训练对局 | 行棋步数 | 采样与优化合计 | PPO 更新的中位吞吐 |
 | --- | ---: | ---: | ---: | ---: |

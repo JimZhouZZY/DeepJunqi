@@ -69,6 +69,121 @@ class EloTests(unittest.TestCase):
       with self.assertRaises(ValueError):
         fit_elo(["a", "b"], [match | changes], "a")
 
+  def test_two_dark_policy_receives_its_history_without_changing_other_views(self):
+    import torch
+
+    from junqi.agent import select_actions
+
+    seen = []
+
+    def policy(view, ids, *, return_outcome_logits):
+      seen.append((view["history"].clone(), int(view["global"][0, 10])))
+      return torch.zeros_like(ids, dtype=torch.float32), None
+
+    obs = {"history": torch.arange(40).reshape(1, 4, 10), "global": torch.zeros(1, 12)}
+    obs["global"][0, 10] = 4
+    args = (obs, torch.tensor([[5, 9]]), torch.tensor([2]), torch.tensor([True]), True, "cpu")
+    select_actions(policy, *args)
+    policy.history_length = 2
+    select_actions(policy, *args)
+    torch.testing.assert_close(seen[0][0], obs["history"])
+    torch.testing.assert_close(seen[1][0], obs["history"][:, -2:])
+    self.assertEqual((seen[0][1], seen[1][1], int(obs["global"][0, 10])), (4, 2, 4))
+
+  def test_two_dark_paired_results_follow_the_model_after_swapping_seats(self):
+    from types import SimpleNamespace
+
+    import torch
+
+    from junqi.arena import evaluate_two_models
+
+    candidate, opponent = SimpleNamespace(history_length=2), SimpleNamespace(history_length=5)
+    layouts = np.arange(3 * 50, dtype=np.int32).reshape(3, 2, 25)
+    calls = []
+
+    def play(red, black, chunk, first, history, device, max_plies, deterministic, seed):
+      calls.append((red, black, chunk, first.copy(), history))
+      state = torch.zeros(len(chunk), 12, dtype=torch.int32)
+      state[:, 2] = 10
+      state[:, 4] = 1
+      # 候选执红获胜；换到黑方后，首个开局和棋，其他开局红胜。
+      if red is opponent and chunk[0, 0, 0] == 0:
+        state[0, 5] = -1
+      return state
+
+    with patch("junqi.arena.play_batch", side_effect=play):
+      result = evaluate_two_models(
+        candidate, opponent, layouts=layouts, batch_size=2, seed=42, device="cpu"
+      )
+    self.assertEqual(
+      [result[k] for k in ("wins", "draws", "losses", "games", "plies")], [3, 1, 2, 6, 60]
+    )
+    for forward, reverse in zip(calls[::2], calls[1::2]):
+      self.assertIs(forward[0], reverse[1])
+      self.assertIs(forward[1], reverse[0])
+      np.testing.assert_equal(forward[2], reverse[2])
+      np.testing.assert_equal(forward[3], reverse[3])
+      self.assertEqual(forward[4], 5)
+    np.testing.assert_equal(np.concatenate([c[3] for c in calls[::2]]), [0, 1, 0])
+
+    with patch("junqi.arena.play_batch", return_value=torch.zeros(1, 12)):
+      with self.assertRaisesRegex(RuntimeError, "terminal"):
+        evaluate_two_models(
+          candidate, opponent, layouts=layouts[:1], batch_size=1, seed=42, device="cpu"
+        )
+
+  def test_two_dark_checkpoint_tournament_and_resume_on_cuda(self):
+    import torch
+
+    from junqi import judge
+    from junqi.networks import AtaraxosMoveNet
+
+    ruleset = judge.two_dark.RULESET
+    library = judge.rollout_library_path(ruleset)
+    if not torch.cuda.is_available() or not Path(library).is_file():
+      self.skipTest("需要双暗 CUDA 裁判")
+    with TemporaryDirectory() as folder:
+      root = Path(folder)
+      bank = root / "layouts.npz"
+      np.savez(bank, layouts=[judge.random_layouts(21, ruleset=ruleset)])
+      paths = []
+      for index, history in enumerate((2, 4, 6)):
+        torch.manual_seed(index)
+        config = dict(width=8, depth=1, heads=2, history_limit=history)
+        model = AtaraxosMoveNet(width=8, depth=1, heads=2, history_length=history, ruleset=ruleset)
+        checkpoint = dict(config=config, model=model.state_dict())
+        if index == 1:
+          checkpoint["ema_model"] = model.state_dict()
+        paths.append(str(root / f"move-{index}.pt"))
+        torch.save(checkpoint, paths[-1])
+      output = root / "elo"
+      args = [
+        "--ruleset",
+        ruleset,
+        "--models",
+        *paths,
+        "--setup",
+        str(bank),
+        "--pairs",
+        "1",
+        "--parallel",
+        "1",
+        "--output",
+        str(output),
+      ]
+      main(args)
+      report = json.loads((output / "ratings.json").read_text())
+      self.assertEqual(report["games"], 6)
+      self.assertEqual(report["config"]["ruleset"], ruleset)
+      self.assertTrue(report["config"]["cuda_sha256"])
+      self.assertTrue(
+        all(r["games"] == r["wins"] + r["draws"] + r["losses"] == 4 for r in report["rankings"])
+      )
+      with patch("junqi.arena.evaluate_two_models", side_effect=AssertionError("重复开赛")):
+        main([*args, "--resume"])
+      with self.assertRaises(SystemExit):
+        main([*args, "--ruleset", "four-dark-v1", "--resume"])
+
   def test_real_checkpoint_matches_resume_after_interruption(self):
     import torch
 

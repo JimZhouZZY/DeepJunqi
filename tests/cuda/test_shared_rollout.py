@@ -1,0 +1,155 @@
+"""在有 CUDA 设备及共享库时验证两套裁判的 Python 入口。"""
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from junqi import judge
+from junqi.networks import AtaraxosMoveNet
+
+
+@pytest.fixture(params=["two-dark-v1", "four-dark-v1"])
+def compiled_backend(request):
+  ruleset = request.param
+  two = ruleset == "two-dark-v1"
+  env_key = "JUNQI_TWO_CUDA_LIBRARY" if two else "JUNQI_FOUR_CUDA_LIBRARY"
+  default = judge.rollout_library_path(ruleset)
+  if not torch.cuda.is_available() or (env_key not in os.environ and not Path(default).is_file()):
+    pytest.skip("需要 CUDA 设备及对应玩法的 rollout 共享库")
+  library = os.environ.get(env_key, default)
+
+  return ruleset, library
+
+
+@pytest.fixture
+def cuda_game(compiled_backend):
+  ruleset, library = compiled_backend
+
+  def new_batch(seeds, first):
+    layouts = np.stack([judge.random_layouts(seed, ruleset=ruleset) for seed in seeds])
+    return judge.CudaBatch(layouts, first=first, history_limit=2, ruleset=ruleset, library=library)
+
+  return ruleset, new_batch
+
+
+def test_each_view_overwrites_buffers_and_keeps_acting_seat_actions(cuda_game):
+  ruleset, new_batch = cuda_game
+  seats = judge.geometry(ruleset).seats
+  batch = new_batch([11, 17], [0, 1])
+  _, legal, _ = batch.read()
+  batch.step(legal[:, 0].contiguous())
+  obs, acting_ids, counts = batch.read()
+  acting_ids, counts = acting_ids.clone(), counts.clone()
+  model = AtaraxosMoveNet(ruleset=ruleset, width=16, depth=1, heads=2, history_length=2).cuda()
+  for viewer in range(seats):
+    # read 返回借用缓冲。有效字段与保留列都必须由本次读取完全确定。
+    obs["global"].fill_(999)
+    obs["history"].fill_(999)
+    obs, ids, sizes = batch.read(viewer=viewer)
+    assert not (obs["global"] == 999).any()
+    assert not (obs["history"] == 999).any()
+    assert (obs["history"][:, 0] == -1).all()
+    if seats == 2:
+      assert (obs["global"][:, 8:10] == 0).all()
+      assert (obs["history"][:, -1, 6:8] == -1).all()
+    torch.testing.assert_close(sizes, counts)
+    torch.testing.assert_close(ids, acting_ids)
+    with torch.no_grad():
+      scores, outcome = model(obs, ids, return_outcome_logits=True)
+    assert torch.isfinite(outcome).all()
+    assert torch.isfinite(scores).equal(ids >= 0)
+  batch.check()
+
+
+def test_local_reset_preserves_other_games(cuda_game):
+  ruleset, new_batch = cuda_game
+  batch = new_batch([5, 9, 12], [0, 1, 0])
+  _, ids, _ = batch.read()
+  batch.step(ids[:, 0].contiguous())
+  layouts = np.stack([judge.random_layouts(s, ruleset=ruleset) for s in (19, 23)])
+  if ruleset == "four-dark-v1":
+    with pytest.raises(NotImplementedError):
+      batch.reset_at([2, 0], layouts, [1, 0])
+    batch.check()
+    return
+  fresh = new_batch([19, 23], [1, 0])
+
+  def snapshot(batch, viewer):
+    obs, ids, counts = batch.read(viewer=viewer)
+    return {k: v.clone() for k, v in dict(obs, ids=ids, counts=counts).items()}
+
+  before = [snapshot(batch, v) for v in (0, 1)]
+  batch.reset_at([2, 0], layouts, [1, 0])
+  for viewer in (0, 1):
+    current, expected = snapshot(batch, viewer), snapshot(fresh, viewer)
+    for key in current:
+      torch.testing.assert_close(current[key][[2, 0]], expected[key])
+      torch.testing.assert_close(current[key][1], before[viewer][key][1])
+  batch.check()
+
+
+def test_four_dark_inventory_record_matches_cpu():
+  from check_rollout import run_parity
+
+  library = os.environ.get("JUNQI_FOUR_CUDA_LIBRARY", judge.rollout_library_path())
+  if not torch.cuda.is_available() or not Path(library).is_file():
+    pytest.skip("需要四暗 CUDA 裁判")
+  args = SimpleNamespace(
+    library=library,
+    seed=17,
+    games=0,
+    history_limit=8,
+    legal_width=512,
+    max_ticks=8000,
+    scenarios=Path(__file__).resolve().parents[1] / "fixtures" / "flag-capture-inventory.json",
+  )
+  report = run_parity(args, torch.device("cuda", torch.cuda.current_device()), judge.CudaBatch)
+  assert report["completed_games"] == report["curated_games"] == 1
+  assert report["recorded_plies"] > 10
+
+
+def test_strided_action_column_uses_one_action_per_game(cuda_game):
+  ruleset, new_batch = cuda_game
+  batch = new_batch([11, 17], [0, 1])
+  reference = new_batch([11, 17], [0, 1])
+  _, legal, _ = batch.read()
+  chosen = legal[:, 0]
+  assert not chosen.is_contiguous()
+  if ruleset == "four-dark-v1":
+    with pytest.raises(ValueError):
+      batch.step(chosen)
+    return
+  reference.step(chosen.contiguous())
+  batch.step(chosen)
+  for viewer in (0, 1):
+    actual, _, _ = batch.read(viewer)
+    expected, _, _ = reference.read(viewer)
+    for key in actual:
+      torch.testing.assert_close(actual[key], expected[key])
+  batch.check()
+
+
+def test_partial_reset_rejects_invalid_openings_before_upload(cuda_game):
+  ruleset, new_batch = cuda_game
+  batch = new_batch([1, 2], [0, 1])
+  if ruleset != "two-dark-v1":
+    with pytest.raises(NotImplementedError):
+      batch.reset_at([], [], [])
+    return
+  layouts = np.stack([judge.random_layouts(i, ruleset=ruleset) for i in (3, 4)])
+  for indices, pieces, first in (
+    ([0, 0], layouts, [0, 1]),
+    ([0, 1 << 32], layouts, [0, 1]),
+    ([0, 1], layouts, [0, 256]),
+    ([0, 1], layouts, [0, 0.5]),
+    ([0, 1], layouts.astype(np.int32) + 256, [0, 1]),
+  ):
+    with pytest.raises(ValueError):
+      batch.reset_at(indices, pieces, first)
+  state, _, _ = batch.read()
+  assert (state["global"][:, 2] == 0).all()
+  batch.check()
