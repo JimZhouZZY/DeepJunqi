@@ -734,7 +734,7 @@ def main(argv=None):
   ruleset, argv = judge.split_ruleset_args(argv)
   if ruleset == two_dark.RULESET:
     return train_two_setup(argv)
-  parser = argparse.ArgumentParser(add_help=False)
+  parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
   parser.add_argument("--architecture", choices=("ataraxos", "tabular"), default="ataraxos")
   args, remaining = parser.parse_known_args(argv)
   trainer = train_neural if args.architecture == "ataraxos" else train_tabular

@@ -88,9 +88,11 @@ def sample_actions(logits, legal_ids):
 
 # 行棋策略：工厂、历史窗口适配与推理时的动作选择。
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
+  from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet
 
-  if architecture == "graph" and ruleset == RULESET:
+  two = is_two_dark(ruleset)
+  if architecture == "graph" and not two:
     return PolicyValueNet(**config)
   if architecture == "ataraxos":
     return AtaraxosMoveNet(ruleset=ruleset, **config)
@@ -129,8 +131,6 @@ class CheckpointPolicy:
     self.history_length = max(model_history, SEATS) if reversal_penalty else model_history
     if checkpoint.get("history_limit", model_history) != model_history:
       raise ValueError(f"inconsistent checkpoint history length: {path}")
-    if checkpoint.get("ruleset", RULESET) != RULESET:
-      raise ValueError(f"checkpoint ruleset does not match {RULESET!r}: {path}")
 
   def _forward(self, observation, ids, offsets, *, distribution=False):
     import torch
@@ -484,10 +484,14 @@ def load_setup_policy(path, device="cpu"):
 
 def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
   """根据规则集读取原快照的网络配置，返回模型及实际选用的权重字段。"""
-  from .judge import two_dark
+  from .judge import is_two_dark
+
+  two = is_two_dark(ruleset)
+  if checkpoint.get("ruleset", ruleset) != ruleset:
+    raise ValueError(f"checkpoint ruleset {checkpoint['ruleset']!r} does not match {ruleset!r}")
 
   key = "model"
-  if ruleset == two_dark.RULESET:
+  if two:
     saved = checkpoint["config"]
     config = dict(
       architecture="ataraxos",
@@ -498,10 +502,8 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
     )
     if use_ema and "ema_model" in checkpoint:
       key = "ema_model"
-  elif ruleset == RULESET:
-    config = checkpoint["model_config"]
   else:
-    raise ValueError(f"unknown ruleset: {ruleset}")
+    config = checkpoint["model_config"]
   model = make_move_network(ruleset=ruleset, **config).to(device)
   model.load_state_dict(checkpoint[key])
   return model.eval(), key
@@ -510,10 +512,12 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
 def load_move_model(path, device, *, ruleset=RULESET, use_ema=False):
   import torch
 
+  from .judge import is_two_dark
+
   checkpoint = (
-    read_checkpoint(path, inference=True)
-    if ruleset == RULESET
-    else torch.load(path, map_location=device, weights_only=False)
+    torch.load(path, map_location=device, weights_only=False)
+    if is_two_dark(ruleset)
+    else read_checkpoint(path, inference=True)
   )
   model, key = load_move_weights(checkpoint, device, ruleset=ruleset, use_ema=use_ema)
   return model, checkpoint, key

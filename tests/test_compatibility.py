@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,10 +15,11 @@ import numpy as np
 import pytest
 import torch
 
-from junqi import RULESET, Batch, arena, judge, move_train, setup_train
+from junqi import RULESET, Batch, agent, arena, judge, move_train, setup_train
 from junqi.agent import CheckpointPolicy, load_move_weights, pad_legal, tensor_observation
 from junqi.checkpoint import atomic_write, read_checkpoint, write_json
 from junqi.networks import AtaraxosMoveNet, AtaraxosSetupNet, AtaraxosTwoMoveNet, PolicyValueNet
+from utils import elo
 
 
 def fingerprint(value):
@@ -159,6 +161,58 @@ def test_shared_cli_selects_the_ruleset(module, four_option, two_option, ruleset
   help_text = capsys.readouterr().out
   assert (four_option in help_text) == (ruleset != "two-dark-v1")
   assert (two_option in help_text) == (ruleset == "two-dark-v1")
+
+
+@pytest.mark.parametrize(
+  ("module", "args"),
+  [
+    (move_train, ["--output-dir", "run"]),
+    (setup_train, ["--output", "setup.pt"]),
+    (arena, ["--candidate", "random"]),
+    (elo, ["--models", "a.pt", "b.pt", "--output", "ratings"]),
+  ],
+)
+@pytest.mark.parametrize(
+  "invalid",
+  [
+    ["--rule", "two-dark-v1"],
+    ["--r=two-dark-v1"],
+    ["--rulset=two-dark-v1"],
+    ["--rulesets", "four-dark-v1"],
+    ["--ruleset", "two-drak-v1"],
+    ["--ruleset=Four-dark-v1"],
+    ["--ruleset="],
+    ["--ruleset"],
+  ],
+)
+def test_shared_cli_rejects_misspelled_ruleset(
+  module, args, invalid, capsys, tmp_path, monkeypatch
+):
+  monkeypatch.chdir(tmp_path)
+  with pytest.raises(SystemExit) as error:
+    module.main([*args, *invalid])
+  assert error.value.code == 2
+  assert invalid[0].split("=")[0] in capsys.readouterr().err
+  assert not list(tmp_path.iterdir())
+
+
+def test_unknown_ruleset_fails_before_checkpoint_io_or_tournament_setup(monkeypatch):
+  def unexpected_read(*args, **kwargs):
+    pytest.fail("玩法无效时不应读取权重")
+
+  monkeypatch.setattr(agent, "read_checkpoint", unexpected_read)
+  monkeypatch.setattr(torch, "load", unexpected_read)
+  with pytest.raises(ValueError, match="unknown ruleset"):
+    agent.load_move_model("missing.pt", "cpu", ruleset="two-drak-v1")
+
+  with pytest.raises(ValueError, match="unknown ruleset"):
+    elo.run(Namespace(ruleset="four-drak-v1"))
+
+
+@pytest.mark.parametrize("ruleset", [RULESET, judge.two_dark.RULESET])
+def test_rejects_misspelled_ruleset_in_checkpoint(ruleset):
+  with pytest.raises(ValueError, match="checkpoint ruleset"):
+    load_move_weights({"ruleset": "two-drak-v1"}, "cpu", ruleset=ruleset)
 
 
 @pytest.mark.parametrize(

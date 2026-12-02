@@ -51,18 +51,25 @@ class Geometry(NamedTuple):
   slots: int
 
 
+def is_two_dark(ruleset):
+  """分派前校验玩法；只有明确指定四暗时才走四暗分支。"""
+  if ruleset == RULESET:
+    return False
+  if ruleset == two_dark.RULESET:
+    return True
+  raise ValueError(f"unknown ruleset: {ruleset!r} (expected {RULESET!r} or {two_dark.RULESET!r})")
+
+
 @lru_cache(maxsize=2)
 def geometry(ruleset=RULESET):
   """返回设备缓冲及网络投影使用的固定维度。"""
-  if ruleset == RULESET:
-    return Geometry(CELLS, SEATS, KINDS, LAYOUT_SIZE)
-  if ruleset == two_dark.RULESET:
+  if is_two_dark(ruleset):
     return Geometry(two_dark.CELLS, 2, two_dark.PIECE_KINDS, len(two_dark.DEPLOYMENT_CELLS))
-  raise ValueError(f"unknown ruleset: {ruleset}")
+  return Geometry(CELLS, SEATS, KINDS, LAYOUT_SIZE)
 
 
 def ruleset_parser(**options):
-  parser = argparse.ArgumentParser(**options)
+  parser = argparse.ArgumentParser(allow_abbrev=False, **options)
   parser.add_argument(
     "--ruleset", choices=(RULESET, two_dark.RULESET), default=RULESET, help="选择玩法，默认四暗"
   )
@@ -71,7 +78,7 @@ def ruleset_parser(**options):
 
 def split_ruleset_args(argv):
   """先选择规则集，再按该训练或评测模式解析其余参数。"""
-  args, remaining = ruleset_parser(add_help=False, allow_abbrev=False).parse_known_args(argv)
+  args, remaining = ruleset_parser(add_help=False).parse_known_args(argv)
   return args.ruleset, remaining
 
 
@@ -91,10 +98,8 @@ def compact_setup(setup):
 
 def random_layouts(seed=0, *, ruleset=RULESET):
   """从指定裁判生成一局可直接部署的阵型，默认四暗。"""
-  if ruleset == RULESET:
+  if not is_two_dark(ruleset):
     return _four_layouts(seed)
-  if ruleset != two_dark.RULESET:
-    raise ValueError(f"unknown ruleset: {ruleset}")
   environment = two_dark.Environment()
   environment.seed(int(seed))
   return np.stack(
@@ -109,6 +114,7 @@ __all__ = [
   "two_dark",
   "CudaBatch",
   "geometry",
+  "is_two_dark",
   "compact_setup",
   "fork",
   "game_from_layouts",
@@ -171,10 +177,8 @@ def _check_status(status, operation):
 
 def rollout_library_path(ruleset=RULESET):
   """选择对应裁判的动态库，供设备批量环境加载和评测清单校验。"""
-  if ruleset == RULESET:
+  if not is_two_dark(ruleset):
     return "build-cuda/libjunqi_cuda_rollout.so"
-  if ruleset != two_dark.RULESET:
-    raise ValueError(f"unknown ruleset: {ruleset}")
   if configured := os.environ.get("JUNQI_TWO_CUDA_LIBRARY"):
     return configured
   name = "libjunqi_two_cuda_rollout.so"

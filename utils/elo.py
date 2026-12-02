@@ -121,7 +121,7 @@ def _play_matches(jobs, players, args, total):
   from junqi.arena import evaluate, evaluate_two_models, prepare_layouts
 
   torch.set_num_threads(args.threads)
-  two = args.ruleset == judge.two_dark.RULESET
+  two = judge.is_two_dark(args.ruleset)
   if two:
     layouts = prepare_layouts(args.setup, args.pairs, args.seed)
   else:
@@ -182,7 +182,7 @@ def run(args):
 
   from junqi import networks
 
-  two = args.ruleset == judge.two_dark.RULESET
+  two = judge.is_two_dark(args.ruleset)
   if args.device is None:
     args.device = "cuda" if two else "cpu"
   if two and args.device != "cuda":
