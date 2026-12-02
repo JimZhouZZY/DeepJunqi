@@ -31,7 +31,7 @@ _JQL_KINDS = (
 
 
 def decode_jql(record):
-  """Decode the occupied cells of a 20-byte header plus 6×5 QQ board."""
+  """Keep the original 6×5 QQ deployment orientation after the 20-byte header."""
   if len(record) != 50 or not record.startswith(_JQL_HEADER):
     raise ValueError("expected a 50-byte QQ Game JQL file")
   grid = np.frombuffer(record[20:], dtype=np.uint8)

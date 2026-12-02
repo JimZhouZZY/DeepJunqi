@@ -22,6 +22,7 @@ const outcomes = ["移子", "进攻方存活", "防守方存活", "双亡"];
 const teams = ["北南", "东西"];
 const quietLimit = 70; // four-dark-v1
 const displayedCandidateCount = 4;
+const defaultDirection = -1;
 const theme = getComputedStyle(document.documentElement);
 const seatColors = seats.map((_, seat) => theme.getPropertyValue("--seat-" + seat).trim());
 const percent = (n) => (100 * n).toFixed(1) + "%";
@@ -668,7 +669,7 @@ function renderControls() {
   const live = isLive();
   const watching = current.mode === "watch";
   const external = current.mode === "external";
-  const direction = current.direction === -1 ? "逆时针" : "顺时针";
+  const direction = current.direction === -1 ? " · 逆时针" : current.direction === 1 ? " · 顺时针" : "";
   const playerTurn = canMove();
   const turn = frame.turn;
   const playingNow = playing && (Boolean(review) || live);
@@ -680,7 +681,7 @@ function renderControls() {
     ? frame.winner >= 0
       ? teams[frame.winner] + "队胜"
       : "和棋"
-    : seats[turn] + "方行棋" + (external ? " · " + direction : playerTurn ? " · 轮到你" : "");
+    : seats[turn] + "方行棋" + direction + (!external && playerTurn ? " · 轮到你" : "");
   const partner = el("partner-dot");
   const turnDot = el("turn-dot");
   turnDot.hidden = frame.done && frame.winner < 0;
@@ -1284,23 +1285,37 @@ function renderStartButton() {
 
 function renderFormation() {
   const grid = el("formation-grid");
+  const orientation = el("formation-orientation");
+  const loading = formationRequest !== null;
   grid.hidden = formation === null;
-  el("sample-formation").disabled = formationRequest !== null;
-  el("paste-formation").disabled = formationRequest !== null;
+  orientation.hidden = grid.hidden;
+  el("sample-formation").disabled = loading;
+  el("import-formation").disabled = loading;
+  el("paste-formation").disabled = loading;
   renderStartButton();
   if (!formation) return;
 
   const seat = Number(el("seat").value);
+  const first = 30 * seat;
+  // Draw the same cells in screen order as buildBoard. The saved layout uses deployment order.
+  const screenCells = Array.from({ length: 30 }, (_, local) => first + local).sort(
+    (left, right) => points[left][1] - points[right][1] || points[left][0] - points[right][0],
+  );
+  const columns = new Set(screenCells.map((cell) => points[cell][0])).size;
+  const front = ["下", "左", "上", "右"][seat];
+  orientation.textContent = "与分析棋盘同向，前排在" + front + "方。";
+  grid.style.setProperty("--formation-columns", columns);
   grid.style.setProperty("--formation-color", seatColors[seat]);
-  grid.setAttribute("aria-label", seats[seat] + "方阵型，从前排到后排");
+  grid.setAttribute("aria-label", seats[seat] + "方阵型");
   const deployment = config.deployment_cells[seat];
-  [...grid.children].forEach((button, localCell) => {
-    const cell = 30 * seat + localCell;
+  [...grid.children].forEach((button, position) => {
+    const cell = screenCells[position];
     const type = config.board.terrain[cell];
     const index = deployment.indexOf(cell);
     const kind = formation[index];
     const label = index < 0 ? terrain[type] : names[kind];
-    button.disabled = index < 0 || formationRequest !== null;
+    button.disabled = index < 0 || loading;
+    button.dataset.slot = index;
     button.dataset.hq = type === 2;
     button.textContent = label;
     button.title = coordinates(cell) + " · " + terrain[type];
@@ -1314,8 +1329,8 @@ function buildFormation() {
     const button = document.createElement("button");
     button.type = "button";
     button.addEventListener("click", () => {
-      const seat = Number(el("seat").value);
-      const index = config.deployment_cells[seat].indexOf(30 * seat + local);
+      const index = Number(button.dataset.slot);
+      if (!formation || formationRequest || index < 0) return;
       if (formationSource < 0) {
         formationSource = index;
       } else {
@@ -1329,25 +1344,51 @@ function buildFormation() {
   }
 }
 
-async function sampleFormation() {
+function validateFormation(value, seat) {
+  const counts = Array(config.kind_counts.length).fill(0);
+  if (!Array.isArray(value) || value.length !== config.deployment_cells[seat].length) {
+    throw new Error("请填入本席的 25 个棋种编号。");
+  }
+  for (const kind of value) {
+    if (!Number.isInteger(kind) || kind < 0 || kind >= counts.length) {
+      throw new Error("棋种编号必须是 0 至 " + (counts.length - 1) + " 的整数。");
+    }
+    counts[kind]++;
+  }
+  if (!counts.every((count, kind) => count === config.kind_counts[kind])) {
+    throw new Error("棋种数量与本席库存不符。");
+  }
+  return value;
+}
+
+async function loadFormation(file = null) {
   if (formationRequest) return;
   const token = Symbol();
+  const seat = Number(el("seat").value);
+  const action = file ? "导入 JQL" : "抽取阵型";
   formationRequest = token;
   formationSource = -1;
   setupError();
-  el("formation-status").textContent = "正在抽取阵型…";
+  el("formation-status").textContent = "正在" + action + "…";
   renderFormation();
   try {
-    const result = await request("/api/layouts", { seat: Number(el("seat").value) });
+    const body = { seat };
+    if (file) {
+      if (file.size !== 50) throw new Error("QQ 军棋阵型文件应为 50 字节。");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (formationRequest !== token) return;
+      body.jql = btoa(String.fromCharCode(...bytes));
+    }
+    const result = await request("/api/layouts", body);
     if (formationRequest !== token) return;
-    formation = result.layout;
-    el("formation-status").textContent = "已抽取本席阵型。上方为前排。";
+    formation = validateFormation(result.layout, seat);
+    el("formation-status").textContent = file ? "已导入本席阵型。" : "已抽取本席阵型。";
   } catch (exception) {
     if (formationRequest !== token) return;
     el("formation-status").textContent =
-      "抽取阵型失败。 " +
+      action + "失败。 " +
       exception.message +
-      (formation ? " 可以重抽，或使用已显示的阵型。" : " 可以重抽，或粘贴本席阵型。");
+      (formation ? " 可以继续使用已显示的阵型。" : " 可以重抽、导入或粘贴本席阵型。");
   } finally {
     if (formationRequest === token) {
       formationRequest = null;
@@ -1357,26 +1398,14 @@ async function sampleFormation() {
 }
 
 function pasteFormation() {
+  if (formationRequest) return;
   try {
     const value = JSON.parse(el("formation-json").value);
     const seat = Number(el("seat").value);
-    const counts = Array(config.kind_counts.length).fill(0);
-    if (!Array.isArray(value) || value.length !== config.deployment_cells[seat].length) {
-      throw new Error("请填入本席的 25 个棋种编号。");
-    }
-    for (const kind of value) {
-      if (!Number.isInteger(kind) || kind < 0 || kind >= counts.length) {
-        throw new Error("棋种编号必须是 0 至 " + (counts.length - 1) + " 的整数。");
-      }
-      counts[kind]++;
-    }
-    if (!counts.every((count, kind) => count === config.kind_counts[kind])) {
-      throw new Error("棋种数量与本席库存不符。");
-    }
-    formation = value;
+    formation = validateFormation(value, seat);
     formationSource = -1;
     setupError();
-    el("formation-status").textContent = "已应用阵型。上方为前排。";
+    el("formation-status").textContent = "已应用阵型。";
     renderFormation();
   } catch (exception) {
     setupError("无法应用阵型。 " + exception.message);
@@ -1387,6 +1416,7 @@ function renderSetupMode() {
   const mode = el("setup-mode").value;
   const external = mode === "external";
   el("seat-label").hidden = mode !== "human" && !external;
+  el("first-seat-label").hidden = !external;
   el("manual-setup").hidden = !external;
   el("temperature-label").hidden = external;
   const seatTeam = Number(el("seat").value) % 2;
@@ -1397,7 +1427,7 @@ function renderSetupMode() {
   el("quiet-urgency-help").textContent =
     "1.0 使用实际步数。数值越大，模型感到和棋越近。" +
     (external ? "线上终局按实际结果录入。" : "裁判仍按连续 70 步无交战判和。");
-  if (external && el("formation-editor").open && formation === null) sampleFormation();
+  if (external && el("formation-editor").open && formation === null) loadFormation();
   renderStartButton();
 }
 
@@ -1407,10 +1437,10 @@ function openSetup(mode) {
   clearTimeout(timer);
   el("setup-mode").value = mode;
   el("setup-quiet-alpha").value = current?.quiet_urgency_alpha ?? 1;
+  el("direction").value = defaultDirection;
   if (current?.mode === "external") {
     el("seat").value = current.seat;
     el("first-seat").value = current.first;
-    el("direction").value = current.direction;
   }
   formation = formationRequest = null;
   formationSource = -1;
@@ -1476,7 +1506,13 @@ el("manual-mode").addEventListener("click", () => openSetup("external"));
 el("scenario-mode").addEventListener("click", openScenarioPicker);
 el("new-game").addEventListener("click", () => openSetup(current?.mode || "watch"));
 el("setup-mode").addEventListener("change", () => {
-  if (el("setup-mode").value === "external") el("formation-editor").open = true;
+  if (el("setup-mode").value === "external") {
+    el("formation-editor").open = true;
+  } else if (formationRequest) {
+    formationRequest = null;
+    el("formation-status").textContent = "";
+    renderFormation();
+  }
   renderSetupMode();
 });
 el("seat").addEventListener("change", () => {
@@ -1492,7 +1528,7 @@ el("seat").addEventListener("change", () => {
 });
 el("close-setup").addEventListener("click", () => el("setup").close());
 el("setup").addEventListener("close", () => {
-  formationRequest = null;
+  if (!el("setup").open) formationRequest = null;
   schedule();
 });
 el("formation-editor").addEventListener("toggle", () => {
@@ -1502,11 +1538,17 @@ el("formation-editor").addEventListener("toggle", () => {
     el("formation-editor").open &&
     formation === null
   ) {
-    sampleFormation();
+    loadFormation();
   }
   renderStartButton();
 });
-el("sample-formation").addEventListener("click", sampleFormation);
+el("sample-formation").addEventListener("click", () => loadFormation());
+el("import-formation").addEventListener("click", () => el("formation-file").click());
+el("formation-file").addEventListener("change", (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file && el("setup").open && el("setup-mode").value === "external") loadFormation(file);
+});
 el("paste-formation").addEventListener("click", pasteFormation);
 el("close-scenario-picker").addEventListener("click", () => el("scenario-picker").close());
 el("scenario-picker").addEventListener("close", schedule);
@@ -1549,6 +1591,7 @@ el("setup-form").addEventListener("submit", async (event) => {
     const options = {
       mode,
       seat: Number(el("seat").value),
+      direction: Number(el("direction").value),
       north_south: el("north-south").value,
       east_west: el("east-west").value,
       temperature: mode === "external" ? 1 : Number(el("temperature").value),
@@ -1556,8 +1599,7 @@ el("setup-form").addEventListener("submit", async (event) => {
     };
     if (mode === "external") {
       options.first = Number(el("first-seat").value);
-      options.direction = Number(el("direction").value);
-      if (formation) options.layout = formation;
+      options.layout = formation;
     }
     await createGame(options);
     el("setup").close();
@@ -1688,6 +1730,7 @@ async function init() {
       await createGame({
         mode: "watch",
         seat: 2,
+        direction: defaultDirection,
         north_south: first.id,
         east_west: second.id,
         temperature: 1,

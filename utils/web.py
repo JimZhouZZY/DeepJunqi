@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+from base64 import b64decode
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,7 @@ from junqi.agent import (
   make_policy,
   softmax,
 )
+from utils.import_layouts import decode_jql
 from utils.replay import annotations
 
 _STATIC = {
@@ -277,6 +279,7 @@ class Session:
       "turn": self.game.turn,
       "ply": self.game.ply,
       **self.game.status(),
+      "direction": self.game.direction,
       "quiet": quiet,
       "first": int(status[11]),
       "quiet_urgency": self.quiet_urgency_alpha > 1,
@@ -289,8 +292,6 @@ class Session:
       "north_south": self.teams[0],
       "east_west": self.teams[1],
     }
-    if external:
-      state["direction"] = self.game.direction
     if multi_view:
       perspectives = []
       for seat in range(SEATS):
@@ -420,6 +421,22 @@ class Workbench:
       return self.opening_layouts(rng)[seat]
     return self.setup.sample(rng)
 
+  def layouts(self, data):
+    if "seat" not in data and "jql" not in data:
+      return {"layouts": self.opening_layouts(np.random.default_rng()).tolist()}
+    seat = data.get("seat")
+    if type(seat) is not int or not 0 <= seat < SEATS:
+      raise RequestError("请选择有效的布阵席位。")
+    if "jql" not in data:
+      return {"layout": self.opening_layout(np.random.default_rng(), seat).tolist()}
+    encoded = data["jql"]
+    if not isinstance(encoded, str):
+      raise RequestError("请选择有效的 QQ 军棋 JQL 阵型文件。")
+    try:
+      return {"layout": list(decode_jql(b64decode(encoded, validate=True)))}
+    except ValueError as error:
+      raise RequestError("JQL 格式或布阵无效，请检查棋子数量和位置。") from error
+
   def scenario(self, scenario_id):
     scenario = self.scenarios.get(scenario_id)
     if scenario is None:
@@ -474,6 +491,9 @@ class Workbench:
       raise RequestError("请更新裁判以使用手动录入。", HTTPStatus.SERVICE_UNAVAILABLE)
     if type(seat) is not int or not 0 <= seat < SEATS:
       raise RequestError("席位必须在 0 到 3 之间。")
+    direction = data.get("direction", -1)
+    if type(direction) is not int or direction not in (-1, 1):
+      raise RequestError("请选择顺时针或逆时针行棋。")
     teams = (data.get("north_south"), data.get("east_west"))
     if any(not isinstance(name, str) or name not in self.policies for name in teams):
       raise RequestError("请从模型列表中选择双方策略。")
@@ -490,11 +510,9 @@ class Workbench:
     rng = np.random.default_rng()
     reported_opening = None
     if mode == "external":
-      first, direction = data.get("first", 0), data.get("direction", 1)
+      first = data.get("first", 0)
       if type(first) is not int or not 0 <= first < SEATS:
         raise RequestError("请选择有效的先手席位。")
-      if type(direction) is not int or direction not in (-1, 1):
-        raise RequestError("请选择顺时针或逆时针行棋。")
       if "layouts" in data:
         raise RequestError("手动录入只接收自己的阵型。")
       layout = data.get("layout") if "layout" in data else self.opening_layout(rng, seat).tolist()
@@ -507,10 +525,7 @@ class Workbench:
         raise RequestError("本席阵型无效，请检查棋子数量和布阵位置。") from error
     else:
       first = int(rng.integers(SEATS))
-      if self.setup is None:
-        game = Game(int(rng.integers(2**63)), first=first)
-      else:
-        game = judge.game_from_layouts(self.opening_layouts(rng), first=first)
+      game = judge.game_from_layouts(self.opening_layouts(rng), first=first, direction=direction)
     session = Session(
       token_hex(16),
       game,
@@ -680,14 +695,7 @@ class Handler(BaseHTTPRequestHandler):
       app = self.server.app
       with app.lock:
         if path == "/api/layouts":
-          rng = np.random.default_rng()
-          if "seat" in data:
-            seat = data["seat"]
-            if type(seat) is not int or not 0 <= seat < SEATS:
-              raise RequestError("请选择有效的布阵席位。")
-            result = {"layout": app.opening_layout(rng, seat).tolist()}
-          else:
-            result = {"layouts": app.opening_layouts(rng).tolist()}
+          result = app.layouts(data)
         elif scenario:
           result = app.scenario_analysis(scenario[1], data)
         elif match:
