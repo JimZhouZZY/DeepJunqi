@@ -4,7 +4,7 @@
 
 ## 运行
 
-先按照 [Titan 环境](titan-training.md#环境) 构建引擎。训练、评测和棋谱都位于 Titan 的 `runs/titan-four-20261113/`。
+先按照 [Titan 环境](four-dark-titan-baseline.md#环境) 构建引擎。训练、评测和棋谱都位于 Titan 的 `runs/titan-four-20261113/`。
 
 四条单卡短跑从上轮冻结的 `titan-fork-20261113/checkpoint_0012.pt` 恢复，在 PPO 对局中分别混入 `greedy`、`tactical`、`strategic` 或 `random`。每条跑 10 次更新。四卡主跑用 `pilot-greedy/checkpoint_0022.pt` 热启动，并混合自博弈和对冻结的 `pilot-strategic/checkpoint_0022.pt` 的对局。热启动继承模型权重和架构，训练步数与优化器从新一轮开始计算。
 

@@ -15,7 +15,7 @@
 
 ## Titan 运行
 
-沿用 [Titan 环境](titan-training.md#环境)。重新编译 C++ 引擎后，检查 Python 观测包含 `piece_support`。本轮使用 TITAN Xp 的 FP32。
+沿用 [Titan 环境](four-dark-titan-baseline.md#环境)。重新编译 C++ 引擎后，检查 Python 观测包含 `piece_support`。本轮使用 TITAN Xp 的 FP32。
 
 ```sh
 PYTHON="$(command -v python3)"

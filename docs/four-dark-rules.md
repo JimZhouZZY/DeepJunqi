@@ -45,4 +45,4 @@
 
 JJ 平台还规定投降、5 次超时退出、全体在场用户同意和棋及第 50 步提醒。这些依赖会话、计时或玩家交互，当前自博弈环境没有相应操作入口。
 
-引擎分别记录各席的退场原因与整局结束原因。夺旗退场为 `FLAG_CAPTURED`，无棋可走退场为 `NO_LEGAL_MOVE`；整队退场终局为 `TEAM_ELIMINATED`，70 步无碰撞判和为 `NO_COLLISION_LIMIT`。这些字段记录现有结算结果，具体查询方式见 [状态与动作诊断](python-api.md#状态与动作诊断)。
+引擎分别记录各席的退场原因与整局结束原因。夺旗退场为 `FLAG_CAPTURED`，无棋可走退场为 `NO_LEGAL_MOVE`；整队退场终局为 `TEAM_ELIMINATED`，70 步无碰撞判和为 `NO_COLLISION_LIMIT`。这些字段记录现有结算结果，具体查询方式见 [状态与动作诊断](four-dark-python-api.md#状态与动作诊断)。

@@ -1,6 +1,6 @@
 # 双人暗棋 Warm-start 与布局库训练
 
-固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双人分支交接](two-dark-release-audit.md)。
+固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双人分支交接](two-dark-handoff.md)。
 
 1. `junqi.move_train --ruleset two-dark-v1 imitate` 使用合法随机布局和双人启发式教师做模仿学习。
 2. `utils/two_dark_page/build_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
@@ -31,7 +31,7 @@ python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT"
   --clip 0.2 --value-weight 0.5
 ```
 
-三条命令均在仓库根目录运行。先按 [交接文档](two-dark-release-audit.md) 安装 Python 包和构建 CUDA 库，并将 `JUNQI_GPU`、`JUNQI_GPUS` 和 `JUNQI_GPU_COUNT` 设为获分配的设备及其数量。
+三条命令均在仓库根目录运行。先按 [交接文档](two-dark-handoff.md) 安装 Python 包和构建 CUDA 库，并将 `JUNQI_GPU`、`JUNQI_GPUS` 和 `JUNQI_GPU_COUNT` 设为获分配的设备及其数量。
 
 布局库格式是 `[N, 2, 25] uint8`，其中每一行是已经通过 `two-dark-v1` 引擎验证的双方紧凑棋子布局。正式训练通过 `--layout-library` 均匀采样布局。省略该参数时仍然使用合法随机布局。
 

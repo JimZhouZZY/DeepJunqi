@@ -4,9 +4,9 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 ## 规则
 
-**双暗军棋**使用 12 行 5 列的棋盘，红黑双方各布置 25 枚棋子，轮流行动。夺得军旗或使对方无棋可走即胜。同一局面第三次出现、连续 200 个半回合无交战或对局达到 1000 个半回合时判和。[双暗规则与接口](docs/two-dark.md)
+**双暗军棋**使用 12 行 5 列的棋盘，红黑双方各布置 25 枚棋子，轮流行动。夺得军旗或使对方无棋可走即胜。同一局面第三次出现、连续 200 个半回合无交战或对局达到 1000 个半回合时判和。[双暗规则与接口](docs/two-dark-rules.md)
 
-**四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
+**四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/four-dark-rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
 ## 项目架构
 
@@ -113,11 +113,11 @@ ctest --test-dir build-native -C Release --output-on-failure
 python -m utils.two_dark_page.human_adapter
 ```
 
-也可双击 `utils/two_dark_page/open_human_adapter.cmd`。在页面录入布阵、走法和战果；添加 `--checkpoint 路径` 可查看模型的候选走法与胜和负概率。[手动对弈说明](docs/human-adapter.md)
+也可双击 `utils/two_dark_page/open_human_adapter.cmd`。在页面录入布阵、走法和战果；添加 `--checkpoint 路径` 可查看模型的候选走法与胜和负概率。[手动对弈说明](docs/two-dark-human-adapter.md)
 
 ### 训练：行棋 & 布阵
 
-双暗用 CUDA 裁判批量推进棋局。先构建共享库，固定布阵来源的行棋自博弈用支持 NCCL 的 PyTorch 启动。下面使用一张 GPU 采集两个片段，从第二个片段开始更新行棋网络。构建前按设备设置 `CUDA_ARCH`。[双暗构建与训练环境](docs/two-dark-release-audit.md)
+双暗用 CUDA 裁判批量推进棋局。先构建共享库，固定布阵来源的行棋自博弈用支持 NCCL 的 PyTorch 启动。下面使用一张 GPU 采集两个片段，从第二个片段开始更新行棋网络。构建前按设备设置 `CUDA_ARCH`。[双暗构建与训练环境](docs/two-dark-handoff.md)
 
 ```sh
 bash utils/build_cuda.sh --ruleset two-dark-v1
@@ -130,7 +130,7 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m junqi.move_tr
 python -m junqi.setup_train --ruleset two-dark-v1 --move-checkpoint runs/two-dark/latest.pt --output runs/two-dark/setup.pt --layout-bank runs/two-dark/layouts.npz --updates 1
 ```
 
-双暗还支持两条训练路径。`junqi.move_train --ruleset two-dark-v1 imitate` 用启发式教师预训练行棋网络；`junqi.joint_train` 用同一批自博弈对局学习布阵和行棋。[教师模仿与热启动](docs/two-dark-warmstart.md) · [联合训练与续训](docs/two-dark-release-audit.md)
+双暗还支持两条训练路径。`junqi.move_train --ruleset two-dark-v1 imitate` 用启发式教师预训练行棋网络；`junqi.joint_train` 用同一批自博弈对局学习布阵和行棋。[教师模仿与热启动](docs/two-dark-warm-start.md) · [联合训练与续训](docs/two-dark-handoff.md)
 
 ### 对战评估
 
@@ -148,7 +148,7 @@ python -m junqi.arena --ruleset two-dark-v1 --checkpoint runs/two-dark/latest.pt
 python -m utils.web
 ```
 
-打开本机工作台，选择人机对弈或模型互弈，可切换席位视角并检查候选走法。训练后，用 `--model "当前模型=runs/demo/train/latest.pt"` 载入权重，多个模型可重复添加。`--layouts` 可指定布阵策略或人类阵型池。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/workbench.md)
+打开本机工作台，选择人机对弈或模型互弈，可切换席位视角并检查候选走法。训练后，用 `--model "当前模型=runs/demo/train/latest.pt"` 载入权重，多个模型可重复添加。`--layouts` 可指定布阵策略或人类阵型池。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/four-dark-workbench.md)
 
 用北南队的强启发式与东西队的随机策略对弈，生成棋谱并导出可逐步播放的 HTML。
 
@@ -157,7 +157,7 @@ python -m junqi.arena --ruleset four-dark-v1 play --north-south strong --east-we
 python -m utils.replay runs/demo/game.json -o runs/demo/game.html
 ```
 
-网页的「手动录入」支持指定自己的席位、阵型、先手和行棋方向，按实战结果逐手记录与悔棋。[工作台说明](docs/workbench.md)
+网页的「手动录入」支持指定自己的席位、阵型、先手和行棋方向，按实战结果逐手记录与悔棋。[工作台说明](docs/four-dark-workbench.md)
 
 也可以直接打开仓库的示范棋谱，或用相同命令将其导出为 HTML。[示范棋谱](utils/assets/replays/ai-vs-random.json)
 
@@ -170,7 +170,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train -
 python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train --resume runs/demo/train/latest.pt --updates 1
 ```
 
-`metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态。要使用 Ataraxos 行棋网络，选择 `--architecture ataraxos`。四暗新训练默认读取 64 步历史和各棋子的累计吃子数。EIT 八卡配置、CUDA 采样、静默和棋奖励与冻结对手评测见[四暗 CUDA 训练](docs/cuda-rollout.md)。
+`metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态。要使用 Ataraxos 行棋网络，选择 `--architecture ataraxos`。四暗新训练默认读取 64 步历史和各棋子的累计吃子数。EIT 八卡配置、CUDA 采样、静默和棋奖励与冻结对手评测见[四暗 CUDA 训练](docs/four-dark-cuda-rollout.md)。
 
 ```sh
 python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
@@ -219,23 +219,23 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate strong --opponent railg
 python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teacher --teacher strong --imitation-updates 1 --opponent strong --envs 4 --updates 2 --device cpu
 ```
 
-双暗的启发式教师按敌子身份候选估计交换收益，并结合夺旗、护旗与行棋进展选招。它为双暗行棋提供模仿标签，也可作为固定评测对手。[双暗教师与训练](docs/two-dark-warmstart.md)
+双暗的启发式教师按敌子身份候选估计交换收益，并结合夺旗、护旗与行棋进展选招。它为双暗行棋提供模仿标签，也可作为固定评测对手。[双暗教师与训练](docs/two-dark-warm-start.md)
 
 ## 相关文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [代码哲学与开发约定](docs/PHILOSOPHY.md) | 目录组织、职责分离、去冗、兼容性与 Agent 开发原则 |
-| [规则](docs/rules.md) | `four-dark-v1` 棋盘、布阵、战斗、可见信息与终局约定 |
-| [Python 接口](docs/python-api.md) | 观测、动作、批量操作、终局原因与非法动作诊断 |
-| [工作台与复盘](docs/workbench.md) | 模型加载、候选走法、视角、例题和静默和棋观测 |
-| [基础设施记录](docs/milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |
-| [Titan 基础训练](docs/titan-training.md) | 环境、短跑和断点恢复 |
-| [四卡基础策略](docs/titan-four-gpu.md) | 图网络、自博弈、布阵与推理实验 |
-| [Ataraxos 训练](docs/titan-ataraxos.md) | Transformer、人类阵型、持续训练和评测交接 |
-| [双人暗棋](docs/two-dark.md) | 双人规则、观测差异与权重兼容性 |
-| [双人分支交接](docs/two-dark-release-audit.md) | 构建、验证、评测与文件来源 |
-| [双人教师预训练](docs/two-dark-warmstart.md) | 固定布局实验的模仿及热启动命令 |
-| [双人手动对弈](docs/human-adapter.md) | 布阵、战果录入、模型建议与复盘 |
-| [Elo 评测方法](docs/elo.md) | 两种玩法的换边赛程、评分基准与复核 |
-| [CUDA 采样与训练](docs/cuda-rollout.md) | 构建、裁判一致性验证、EIT 自博弈与冻结对手评测 |
+| 范围 | 文档 | 内容 |
+| --- | --- | --- |
+| 通用 | [代码哲学与开发约定](docs/PHILOSOPHY.md) | 模块边界、共享实现、权重兼容与行为验证 |
+| 通用 | [Elo 评测方法](docs/elo.md) | 换边赛程、评分基准与复核 |
+| 双暗 | [规则与模型接口](docs/two-dark-rules.md) | 规则、观测差异与权重兼容性 |
+| 双暗 | [手动对弈](docs/two-dark-human-adapter.md) | 布阵、战果录入、模型建议与复盘 |
+| 双暗 | [教师预训练与热启动](docs/two-dark-warm-start.md) | 固定布局实验的模仿及热启动命令 |
+| 双暗 | [开发交接记录](docs/two-dark-handoff.md) | 构建、验证、评测与文件来源 |
+| 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
+| 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
+| 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
+| 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
+| 四暗 | [基础设施里程碑](docs/four-dark-milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |
+| 四暗 | [Titan 训练基线](docs/four-dark-titan-baseline.md) | 环境、短跑与断点恢复 |
+| 四暗 | [Titan 四卡图网络训练](docs/four-dark-titan-graph-policy.md) | 自博弈、布阵与推理实验 |
+| 四暗 | [Titan Ataraxos 训练](docs/four-dark-titan-ataraxos.md) | Transformer、人类阵型、持续训练与评测交接 |

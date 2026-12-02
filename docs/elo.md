@@ -1,6 +1,6 @@
 # 军棋 Elo 评测方法
 
-`utils.elo` 按 `--ruleset` 选择四暗或双暗，对同一玩法的行棋权重做单循环换边评测。启动与续赛命令见 [README 的 Elo 示例](../README.md#elo-评测)。
+`utils.elo` 按 `--ruleset` 选择四暗或双暗，对同一玩法的行棋权重做单循环换边评测。启动与续赛命令见 [README 的 Elo 示例](../README.md#elo-联赛分)。
 
 ## 赛程与评分
 

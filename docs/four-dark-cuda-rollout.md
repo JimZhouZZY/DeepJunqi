@@ -6,7 +6,7 @@
 
 `capture_counts` 由 GPU 裁判随棋子维护，并随棋盘旋转输出为 `(batch, 129)` 的 `uint8` 张量。启用累计击败数的模型需要支持 `junqi_cuda_read_with_capture_counts` 的 CUDA 共享库。读取旧模型可以继续使用旧版 `junqi_cuda_read` 接口。
 
-双暗通过同一个 `junqi.judge.CudaBatch` 接口和 `ruleset="two-dark-v1"` 使用独立的 CUDA 裁判，历史环为 64 步。[双暗构建与训练](two-dark-release-audit.md)
+双暗通过同一个 `junqi.judge.CudaBatch` 接口和 `ruleset="two-dark-v1"` 使用独立的 CUDA 裁判，历史环为 64 步。[双暗构建与训练](two-dark-handoff.md)
 
 ## 运行
 
