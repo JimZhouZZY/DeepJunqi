@@ -5,7 +5,7 @@ import json
 import os
 import re
 from base64 import b64decode
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +43,8 @@ _STATIC = {
 }
 _UI = Path(__file__).with_name("assets") / "web_ui"
 _GAME_ROUTE = re.compile(
-  r"/api/games/([0-9a-f]{32})(?:/(move|advance|analysis|quiet-urgency|undo))?"
+  r"/api/games/([0-9a-f]{32})"
+  r"(?:/(move|move-options|pass|resign|amend|advance|analysis|quiet-urgency|undo))?"
 )
 _SCENARIO_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 _SCENARIO_ROUTE = re.compile(rf"/api/scenarios/({_SCENARIO_ID})(/analysis)?")
@@ -52,7 +53,9 @@ _MAX_SESSIONS = 64
 _MAX_BODY = 4096
 _TOP_MOVES = 10
 _QUIET_LIMIT = 70  # four-dark-v1
-_EXTERNAL_PLAY = hasattr(judge, "reported_game")
+_ORANGE_SEAT = 0
+_PASS_LIMIT = 5
+_EXTERNAL_PLAY = callable(judge.reported_move_options)
 
 
 class RequestError(Exception):
@@ -115,8 +118,8 @@ class MoveReport:
       raise RequestError("终局结果无效。")
     return cls(action, outcome, tuple(flags), flag_captured, eliminated, winner)
 
-  def apply(self, game):
-    judge.report_step(
+  def apply(self, game, *, details=False):
+    return judge.report_step(
       game,
       self.action,
       self.outcome,
@@ -124,6 +127,29 @@ class MoveReport:
       self.flag_captured,
       self.no_move_eliminated,
       self.winner,
+      include_no_move=details,
+    )
+
+
+@dataclass(frozen=True)
+class PassReport:
+  seat: int
+  no_move_eliminated: int = 0
+  winner: int | None = None
+
+  def apply(self, game, *, details=False):
+    return judge.report_pass(game, self.no_move_eliminated, self.winner, include_no_move=details)
+
+
+@dataclass(frozen=True)
+class ResignReport:
+  seat: int
+  no_move_eliminated: int = 0
+  winner: int | None = None
+
+  def apply(self, game, *, details=False):
+    return judge.report_resign(
+      game, self.seat, self.no_move_eliminated, self.winner, include_no_move=details
     )
 
 
@@ -250,7 +276,11 @@ class Session:
   quiet_urgency_alpha: float = 1.0
   decision: Decision | None = None
   reported_opening: ReportedOpening | None = None
-  reports: list[MoveReport] = field(default_factory=list)
+  reports: list[MoveReport | PassReport | ResignReport] = field(default_factory=list)
+  report_preview: tuple[int, list] | None = None
+  last_flag_options: list = field(default_factory=list)
+  last_no_move_seats: list = field(default_factory=list)
+  pass_remaining: list[int] = field(default_factory=lambda: [_PASS_LIMIT] * SEATS)
 
   def human_turn(self):
     return self.mode == "human" and self.game.turn == self.seat and not self.game.done
@@ -305,6 +335,10 @@ class Session:
         )
       state["perspectives"] = perspectives
       cells[:, 2] = -1
+    if external:
+      state["report_flags"] = self.last_flag_options
+      state["report_retire"] = self.last_no_move_seats
+      state["pass_remaining"] = self.pass_remaining.copy()
     state["cells"] = cells.tolist()
     return state
 
@@ -312,18 +346,66 @@ class Session:
     self.game.step(action, canonical=canonical)
     self.decision = None
 
-  def report(self, move):
-    move.apply(self.game)
-    self.reports.append(move)
+  def move_options(self, action):
+    if self.report_preview is None or self.report_preview[0] != action:
+      self.report_preview = (action, judge.reported_move_options(self.game, action))
+    return self.report_preview[1]
+
+  def _commit_report(self, game, move):
+    options = []
+    if isinstance(move, MoveReport) and move.outcome:
+      options = (
+        self.move_options(move.action)
+        if game is self.game
+        else judge.reported_move_options(game, move.action)
+      )
+    no_move_seats = move.apply(game, details=True)
+    self.game = game
+    self.last_no_move_seats = no_move_seats if move.winner is None else []
+    self.last_flag_options = [
+      option["flag_cells"]
+      for option in options
+      if option["outcome"] == move.outcome
+      and option["flag_captured"] == move.flag_captured
+      and tuple(option["flag_cells"]) != move.flag_cells
+      and all(
+        recorded < 0 or recorded == proposed
+        for recorded, proposed in zip(move.flag_cells, option["flag_cells"])
+      )
+    ]
+    self.report_preview = None
     self.decision = None
+
+  def report(self, move):
+    self._commit_report(self.game, move)
+    self.reports.append(move)
+    if isinstance(move, PassReport):
+      self.pass_remaining[move.seat] -= 1
+
+  def _replay_reports(self, reports):
+    game = self.reported_opening.start()
+    for move in reports:
+      move.apply(game)
+    return game
+
+  def amend(self, move):
+    game = self._replay_reports(self.reports[:-1])
+    self._commit_report(game, move)
+    self.reports[-1] = move
 
   def undo(self):
     # 只在撤回时重放，走子时无需为每步另外存一份裁判状态。
-    game = self.reported_opening.start()
-    for move in self.reports[:-1]:
-      move.apply(game)
-    self.game = game
-    self.reports.pop()
+    if len(self.reports) == 1:
+      self.game = self.reported_opening.start()
+      self.last_flag_options = []
+      self.last_no_move_seats = []
+    else:
+      game = self._replay_reports(self.reports[:-2])
+      self._commit_report(game, self.reports[-2])
+    undone = self.reports.pop()
+    if isinstance(undone, PassReport):
+      self.pass_remaining[undone.seat] += 1
+    self.report_preview = None
     self.decision = None
 
   # 分析与出招共用该局面缓存；观测指数只影响模型输入中的静默步数。
@@ -405,6 +487,8 @@ class Workbench:
       "deployment_cells": topology["deployment_cells"].tolist(),
       "kind_counts": list(INVENTORY),
       "external_play": _EXTERNAL_PLAY,
+      "pass_limit": _PASS_LIMIT if callable(judge.report_pass) else 0,
+      "resign_supported": callable(judge.report_resign),
       "scenarios": [
         {key: item.metadata[key] for key in ("id", "title", "category", "target_ply")}
         for item in self.scenarios.values()
@@ -494,6 +578,9 @@ class Workbench:
     direction = data.get("direction", -1)
     if type(direction) is not int or direction not in (-1, 1):
       raise RequestError("请选择顺时针或逆时针行棋。")
+    first = data.get("first", _ORANGE_SEAT)
+    if type(first) is not int or not 0 <= first < SEATS:
+      raise RequestError("请选择有效的先手颜色。")
     teams = (data.get("north_south"), data.get("east_west"))
     if any(not isinstance(name, str) or name not in self.policies for name in teams):
       raise RequestError("请从模型列表中选择双方策略。")
@@ -510,9 +597,6 @@ class Workbench:
     rng = np.random.default_rng()
     reported_opening = None
     if mode == "external":
-      first = data.get("first", 0)
-      if type(first) is not int or not 0 <= first < SEATS:
-        raise RequestError("请选择有效的先手席位。")
       if "layouts" in data:
         raise RequestError("手动录入只接收自己的阵型。")
       layout = data.get("layout") if "layout" in data else self.opening_layout(rng, seat).tolist()
@@ -524,7 +608,6 @@ class Workbench:
       except (TypeError, ValueError, OverflowError) as error:
         raise RequestError("本席阵型无效，请检查棋子数量和布阵位置。") from error
     else:
-      first = int(rng.integers(SEATS))
       game = judge.game_from_layouts(self.opening_layouts(rng), first=first, direction=direction)
     session = Session(
       token_hex(16),
@@ -562,8 +645,59 @@ class Workbench:
         raise RequestError("当前没有可以撤回的走法。", HTTPStatus.CONFLICT)
       session.undo()
       return session.state()
+    if operation == "amend":
+      if not external or not session.reports:
+        raise RequestError("当前没有可补录的走法。", HTTPStatus.CONFLICT)
+      move = session.reports[-1]
+      if "flag_cells" in data:
+        flag_cells = data["flag_cells"]
+        if flag_cells not in session.last_flag_options or any(
+          type(cell) is not int for cell in flag_cells
+        ):
+          raise RequestError("这个亮旗结果与最新一手不一致。")
+        move = replace(move, flag_cells=tuple(flag_cells))
+      elif "no_move_eliminated" in data:
+        retired = data["no_move_eliminated"]
+        allowed = sum(1 << seat for seat in session.last_no_move_seats)
+        if type(retired) is not int or not retired or retired & ~allowed:
+          raise RequestError("这些席位不能录为无棋可走。")
+        move = replace(move, no_move_eliminated=move.no_move_eliminated | retired)
+      elif "winner" in data:
+        winner = data["winner"]
+        if game.done or type(winner) is not int or winner not in (-1, 0, 1):
+          raise RequestError("这个终局结果与最新一手不一致。")
+        move = replace(move, winner=winner)
+      else:
+        raise RequestError("请选择需要补录的结果。")
+      try:
+        session.amend(move)
+      except ValueError as error:
+        raise RequestError("补录结果与最新一手不一致。") from error
+      return session.state()
     if game.done:
       raise RequestError("本局已结束。", HTTPStatus.CONFLICT)
+    if operation == "pass":
+      if not external:
+        raise RequestError("只有手动录入对局可记录跳过。", HTTPStatus.FORBIDDEN)
+      if not callable(judge.report_pass):
+        raise RequestError("请更新裁判以使用跳过。", HTTPStatus.SERVICE_UNAVAILABLE)
+      if not session.pass_remaining[game.turn]:
+        raise RequestError("当前颜色已用完本局的跳过次数。", HTTPStatus.CONFLICT)
+      session.report(PassReport(game.turn))
+      return session.state()
+    if operation == "resign":
+      if not external:
+        raise RequestError("只有手动录入对局可记录投降。", HTTPStatus.FORBIDDEN)
+      if not callable(judge.report_resign):
+        raise RequestError("请更新裁判以录入投降。", HTTPStatus.SERVICE_UNAVAILABLE)
+      seat = data.get("seat", game.turn)
+      if type(seat) is not int or not 0 <= seat < SEATS:
+        raise RequestError("请选择投降的颜色。")
+      try:
+        session.report(ResignReport(seat))
+      except ValueError as error:
+        raise RequestError("该颜色已退场。", HTTPStatus.CONFLICT) from error
+      return session.state()
     if operation == "quiet-urgency":
       alpha = _read_quiet_urgency_alpha(data)
       if alpha != session.quiet_urgency_alpha:
@@ -571,12 +705,16 @@ class Workbench:
         session.decision = None
       return session.state()
     human_turn = session.human_turn()
-    if operation == "move":
+    if operation in ("move", "move-options"):
       if not (external or human_turn):
         raise RequestError("当前轮到 AI 行棋。", HTTPStatus.CONFLICT)
       action = data.get("action")
       if type(action) is not int or not 0 <= action < CELLS**2:
         raise RequestError("走法编号无效。")
+      if operation == "move-options":
+        if not external:
+          raise RequestError("只有手动录入对局需要战果选项。", HTTPStatus.FORBIDDEN)
+        return {"options": session.move_options(action)}
       try:
         if external:
           session.report(MoveReport.from_data(action, data))

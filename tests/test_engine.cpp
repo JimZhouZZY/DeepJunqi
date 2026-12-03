@@ -1443,6 +1443,168 @@ void seeded_oracle_and_replay() {
             << " complete games.\n";
 }
 
+void reported_move_options() {
+  auto layout = random_layouts(27)[0];
+  std::swap(layout[4], *std::ranges::find(layout, Kind::Marshal));
+  const Cell own_flag =
+    Board::get().deployment_cells(0)[std::ranges::find(layout, Kind::Flag) - layout.begin()];
+  auto game = Game::reported_game(layout, 0, 0, 1);
+  const auto initial = observe(game, 0, 8, false);
+  const auto inventory = game.remaining_inventory(0);
+  const auto action = id(4, 30);
+  const auto options = game.reported_move_options(action);
+  require(
+    options ==
+      std::vector<ReportedMoveOption>{
+        {Outcome::AttackerWins, false},
+        {Outcome::BothRemoved, false, {own_flag, 56, kNoCell, kNoCell}},
+        {Outcome::BothRemoved, false, {own_flag, 58, kNoCell, kNoCell}},
+      },
+    "a front-row opponent can lose to the known marshal or remove both and reveal both flags");
+  require(game.history().empty() && observe(game, 0, 8, false) == initial &&
+            game.remaining_inventory(0) == inventory,
+          "querying report options must preserve the game and candidate evidence");
+  require(game.reported_move_options(id(30, 4)).empty(),
+          "out-of-turn preview must offer no options");
+
+  std::vector<Seat> immobile{0};
+  constexpr std::array<Cell, kSeats> no_reveals{kNoCell, kNoCell, kNoCell, kNoCell};
+  require_rejected(
+    [&] {
+      game.report_step(action, Outcome::BothRemoved, no_reveals, false, 0, std::nullopt, &immobile);
+    },
+    "a missing marshal reveal must not be accepted");
+  require(game.history().empty() && immobile == std::vector<Seat>{0},
+          "a rejected report must leave the game and the retirement options untouched");
+
+  const auto &accepted = options.back();
+  game.report_step(action, accepted.outcome, accepted.flag_cells, accepted.flag_captured, 0,
+                   std::nullopt, &immobile);
+  require(game.ply() == 1 && game.history().back().revealed_flags == accepted.flag_cells,
+          "a previewed branch must commit exactly once");
+  require(immobile.empty(), "known legal moves must rule out every opening retirement");
+}
+
+void reported_pass() {
+  const auto layouts = random_layouts(27);
+  auto regular = Game(layouts);
+  require_rejected([&] { regular.report_pass(); }, "ordinary games must not accept a pass");
+  require(regular.ply() == 0 && regular.history().empty(), "rejecting a pass must be atomic");
+
+  auto game = Game::reported_game(layouts[0], 0, 1, -1);
+  const auto before = game.state();
+  const auto support = game.piece_support(0);
+  const auto inventory = game.remaining_inventory(0);
+  std::vector<Seat> immobile{0};
+  game.report_pass(0, std::nullopt, &immobile);
+  auto expected = before;
+  expected.turn = 0;
+  expected.ply = 1;
+  expected.quiet_plies = 1;
+  require(game.state() == expected && game.piece_support(0) == support &&
+            game.remaining_inventory(0) == inventory && immobile.empty(),
+          "a standalone pass must only advance the turn, ply, and quiet count");
+  require(game.history() == std::vector<Event>{{1, {kNoCell, kNoCell}, Outcome::Quiet}},
+          "a pass needs a public event with no origin or destination");
+  constexpr std::array<std::int16_t, kEventFeatures> absolute{1, -1, -1, 0, -1, -1, -1, -1, 0, -1};
+  auto canonical = absolute;
+  canonical[0] = 0;
+  require(std::ranges::equal(observe(game, 1, 1, false).history, absolute) &&
+            std::ranges::equal(observe(game, 1, 1, true).history, canonical),
+          "both OBS views must preserve the missing pass endpoints");
+
+  auto quiet_game = game;
+  const auto actions = quiet_game.reported_actions();
+  const auto quiet = std::ranges::find_if(actions, [&](ActionId action) {
+    return quiet_game.state().board[decode_action(action).dst].seat == kNoSeat;
+  });
+  require(quiet != actions.end(), "an opening must offer an empty destination");
+  constexpr std::array<Cell, kSeats> no_reveals{kNoCell, kNoCell, kNoCell, kNoCell};
+  quiet_game.report_step(*quiet, Outcome::Quiet, no_reveals, false, 0);
+  quiet_game.report_pass();
+  const auto view = observe(quiet_game, 0, 3, true);
+  const auto probabilities = position_probabilities(view.cells, view.piece_support);
+  const auto position = public_position(view.cells, probabilities, view.history);
+  require(position.own_positions.size() == 1 && position.own_positions[0] == position.tokens,
+          "a later pass must preserve earlier quiet positions used by the policy");
+
+  const auto settled = game.state();
+  const auto enemy_seats = (1U << 1) | (1U << 3);
+  require_rejected([&] { game.report_pass(enemy_seats, -1, &immobile); },
+                   "a conflicting winner must reject the full pass report");
+  require(game.state() == settled && game.history().size() == 1 && immobile.empty(),
+          "rejecting a pass report must keep the game and retirement candidates unchanged");
+  game.report_pass(1U << 3);
+  require(game.turn() == 2 && game.ply() == 2 && game.history().back().eliminated == (1U << 3),
+          "a reported pass advances past an explicitly eliminated seat");
+
+  for (unsigned ply = game.ply(); ply < kQuietLimit; ++ply) {
+    game.report_pass();
+  }
+  require(!game.done() && game.state().quiet_plies == kQuietLimit,
+          "external pass records must preserve the exact quiet count pending the external verdict");
+  game.report_pass(0, -1);
+  require(game.done() && game.winner() == -1 && game.history().back().done &&
+            game.state().terminal_reason == TerminalReason::Reported,
+          "an explicit draw can conclude a pass report");
+  require_rejected([&] { game.report_pass(); }, "concluded games must not accept a pass");
+}
+
+void reported_resignation() {
+  const auto layouts = random_layouts(27);
+  auto regular = Game(layouts);
+  require_rejected([&] { regular.report_resign(0); }, "ordinary games must not accept resignation");
+
+  auto game = Game::reported_game(layouts[0], 0, 0, -1);
+  const auto actions = game.reported_actions();
+  const auto quiet = std::ranges::find_if(actions, [&](ActionId action) {
+    return game.state().board[decode_action(action).dst].seat == kNoSeat;
+  });
+  require(quiet != actions.end(), "an opening must offer an empty destination");
+  constexpr std::array<Cell, kSeats> no_reveals{kNoCell, kNoCell, kNoCell, kNoCell};
+  game.report_step(*quiet, Outcome::Quiet, no_reveals, false, 0);
+
+  std::vector<Seat> immobile{0};
+  game.report_resign(1, 0, std::nullopt, &immobile);
+  require(game.turn() == 3 && !game.done() && game.ply() == 2 && game.state().quiet_plies == 1 &&
+            immobile.empty(),
+          "out-of-turn resignation must preserve the living turn and quiet count");
+  require(!game.state().alive[1] &&
+            game.state().elimination_reasons[1] == EliminationReason::Resigned &&
+            std::ranges::none_of(game.state().board, [](Piece piece) { return piece.seat == 1; }),
+          "resignation must remove all of that seat's pieces with its own reason");
+  const Event expected{1, {kNoCell, kNoCell}, Outcome::Quiet, no_reveals, 1U << 1};
+  require(game.history().back() == expected, "resignation must record the seat and its removal");
+  const auto view = observe(game, 0, 2, true);
+  constexpr std::array<std::int16_t, kEventFeatures> record{1, -1, -1, 0, -1, -1, -1, -1, 2, -1};
+  require(std::ranges::equal(std::span(view.history).last(kEventFeatures), record),
+          "OBS must preserve the missing endpoints and removal mask");
+  const auto probabilities = position_probabilities(view.cells, view.piece_support);
+  require(public_position(view.cells, probabilities, view.history).own_positions.empty(),
+          "quiet repetition history must stop at a resignation");
+
+  const auto before = game.state();
+  require_rejected([&] { game.report_resign(kNoSeat); }, "an invalid seat must be rejected");
+  require_rejected([&] { game.report_resign(1); }, "an eliminated seat must be rejected");
+  require_rejected([&] { game.report_resign(3, 1U << 3); },
+                   "the resigning seat cannot also retire for no legal move");
+  require_rejected([&] { game.report_resign(3, 0, 1, &immobile); },
+                   "a conflicting reported winner must be rejected");
+  require(game.state() == before && game.history().size() == 2 && immobile.empty(),
+          "rejecting a resignation must keep the game and retirement candidates unchanged");
+  game.report_resign(3);
+  require(game.done() && game.winner() == 0 && game.ply() == 3 && game.state().quiet_plies == 1 &&
+            game.history().back().done && game.history().back().winner == 0,
+          "resignation of the last teammate must settle the winner without an extra turn");
+  require_rejected([&] { game.report_resign(0); }, "concluded games must not accept resignation");
+
+  auto advance = Game::reported_game(layouts[0], 0, 0, -1);
+  advance.report_resign(3);
+  advance.report_resign(0);
+  require(advance.turn() == 2 && !advance.done() && advance.state().quiet_plies == 0,
+          "a current player's resignation must advance past dead seats in the game direction");
+}
+
 void batch_isolation() {
   Batch batch(4, 3621);
   const auto legal = batch.legal_actions();
@@ -1513,6 +1675,9 @@ int main() {
     certain_identity_deductions();
     public_capture_and_turn_deductions();
     seeded_oracle_and_replay();
+    reported_move_options();
+    reported_pass();
+    reported_resignation();
     batch_isolation();
     std::cout << "All native Junqi validation checks passed.\n";
   } catch (const std::exception &error) {

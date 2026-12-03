@@ -1,7 +1,7 @@
 "use strict";
 
 const el = (id) => document.getElementById(id);
-const seats = ["北", "东", "南", "西"];
+const seats = ["橙", "蓝", "绿", "紫"];
 const names = [
   "工兵",
   "排长",
@@ -19,9 +19,10 @@ const names = [
 const glyphs = ["工", "排", "连", "营", "团", "旅", "师", "军", "司", "雷", "炸", "旗"];
 const terrain = ["兵站", "行营", "大本营", "中央铁路"];
 const outcomes = ["移子", "进攻方存活", "防守方存活", "双亡"];
-const teams = ["北南", "东西"];
+const teams = ["橙绿", "紫蓝"];
 const quietLimit = 70; // four-dark-v1
 const displayedCandidateCount = 4;
+const defaultSeat = 0;
 const defaultDirection = -1;
 const theme = getComputedStyle(document.documentElement);
 const seatColors = seats.map((_, seat) => theme.getPropertyValue("--seat-" + seat).trim());
@@ -38,6 +39,7 @@ base.width = base.height = canvas.width;
 
 let config;
 let points = [];
+let boardRotation;
 let buttons = [];
 let frames = [];
 let current = null;
@@ -53,11 +55,13 @@ let hints = false;
 let moveOverlay = false;
 let moveCount = displayedCandidateCount;
 let timer = null;
+const storedFormationKey = "junqi.four-dark.manual-layout.v1";
 let formation = null;
 let formationSource = -1;
 let formationRequest = null;
 let startingGame = false;
-let reportedAction = null;
+let reportAnchor = -1;
+let reportFlagCells = [];
 const analyses = new Map();
 const pending = new Set();
 
@@ -104,11 +108,32 @@ async function request(path, body) {
   return payload;
 }
 
+function rotationForSeat(seat) {
+  // 把指定颜色转到棋盘下方，裁判格点编号保持不变。
+  return (2 - seat + seats.length) % seats.length;
+}
+
+function screenPoint([x, y], rotation) {
+  const a = x + 1;
+  const b = y + 1;
+  if (rotation === 1) return [extent - b, a];
+  if (rotation === 2) return [extent - a, extent - b];
+  if (rotation === 3) return [b, extent - a];
+  return [a, b];
+}
+
 // 棋盘连通关系来自裁判导出的拓扑；绘图坐标只用于展示。
-function buildBoard(board) {
-  points = board.coordinates.map(([x, y]) => [x + 1, y + 1]);
+function orientBoard() {
+  const choice = el("perspective").value;
+  const fallback = current.mode === "watch" ? defaultSeat : current.seat;
+  const rotation = rotationForSeat(/^\d$/.test(choice) ? Number(choice) : fallback);
+  if (rotation === boardRotation) return;
+  boardRotation = rotation;
+  const board = config.board;
+  points = board.coordinates.map((point) => screenPoint(point, rotation));
+  const seatAt = (side) => (side - rotation + seats.length) % seats.length;
   const map = base.getContext("2d");
-  map.scale(scale, scale);
+  map.setTransform(scale, 0, 0, scale, 0, 0);
   map.fillStyle = "#f4ead6";
   map.fillRect(0, 0, extent, extent);
   map.strokeStyle = "#c6ae85";
@@ -125,10 +150,10 @@ function buildBoard(board) {
     map.beginPath();
     map.roundRect(x, y, w, h, 0.23);
     map.save();
-    map.fillStyle = seatColors[side];
+    map.fillStyle = seatColors[seatAt(side)];
     map.globalAlpha = 0.08;
     map.fill();
-    map.strokeStyle = seatColors[side];
+    map.strokeStyle = seatColors[seatAt(side)];
     map.globalAlpha = 0.4;
     map.stroke();
     map.restore();
@@ -180,22 +205,27 @@ function buildBoard(board) {
     [14.65, 14.78],
     [3.35, 14.78],
   ].forEach(([x, y], side) => {
-    map.fillStyle = seatColors[side];
+    const seat = seatAt(side);
+    map.fillStyle = seatColors[seat];
     map.font = '700 .53px "Songti SC", "PingFang SC", serif';
-    map.fillText(seats[side] + "方", x, y);
+    map.fillText(seats[seat] + "方", x, y);
   });
 
-  buttons = points.map(([x, y], index) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "cell";
+  if (!buttons.length) {
+    buttons = points.map((_, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "cell";
+      button.addEventListener("click", () => selectCell(index));
+      return button;
+    });
+    el("cells").replaceChildren(...buttons);
+  }
+  points.forEach(([x, y], index) => {
+    const button = buttons[index];
     button.style.left = (100 * x) / extent + "%";
     button.style.top = (100 * y) / extent + "%";
-    button.addEventListener("click", () => selectCell(index));
-    return button;
   });
-  el("cells").replaceChildren(...buttons);
-  drawArrows();
 }
 
 const moveRouteTopology = new WeakMap();
@@ -209,7 +239,7 @@ function railBend(points, src, dst) {
   const corner = src % 30 === 4 ? src : dst;
   const [x, y] = points[corner];
   const [nx, ny] = points[corner === src ? dst : src];
-  return sector(corner) % 2 ? [nx, y] : [x, ny];
+  return (sector(corner) + boardRotation) % 2 ? [nx, y] : [x, ny];
 }
 
 function routeTopology(board) {
@@ -472,7 +502,7 @@ function drawArrows(moves = []) {
   const frame = frames[viewedPly];
   const last = frame?.history.at(-1);
   if (moves.length) drawCandidates(frame, moves);
-  else if (last) {
+  else if (last?.[1] >= 0) {
     const before = frames[viewedPly - 1];
     const action = last[1] * points.length + last[2];
     const route = moveWaypoints(before ?? frame, action);
@@ -501,13 +531,33 @@ function canMove() {
 }
 
 function canAskForHints() {
-  return canMove() && (current.mode !== "external" || current.turn === current.seat);
+  return canMove() && hasPrivateView(current) && current.turn === current.seat;
+}
+
+function hasPrivateView(frame) {
+  return Boolean(frame.perspectives) || el("perspective").value === String(frame.seat);
+}
+
+function setupPerspective(frame) {
+  const select = el("perspective");
+  const multiView = Boolean(frame.perspectives);
+  for (const value of ["actor", "referee"]) {
+    const option = select.querySelector('[value="' + value + '"]');
+    option.hidden = option.disabled = !multiView;
+  }
+  seats.forEach((color, seat) => {
+    const label = multiView ? "" : seat === frame.seat ? " · 我方" : " · 公开";
+    select.querySelector('[value="' + seat + '"]').textContent = color + "色" + label;
+  });
+  select.value = multiView ? "actor" : String(frame.seat);
+  el("perspective-label").hidden = false;
 }
 
 function overlayMoves() {
   if (!moveOverlay) return [];
   const frame = frames[viewedPly];
-  if (frame.done || (!frame.perspectives && frame.turn !== frame.seat)) return [];
+  if (frame.done || !hasPrivateView(frame) || (!frame.perspectives && frame.turn !== frame.seat))
+    return [];
   return analyses.get(viewedPly)?.moves?.slice(0, moveCount) ?? [];
 }
 
@@ -520,7 +570,7 @@ function candidateStrength(probability) {
 function visibleKind(frame, index) {
   const [, owner, own, publicKind] = frame.cells[index];
   const choice = el("perspective").value;
-  let kind = own;
+  let kind = hasPrivateView(frame) ? own : -1;
   if (frame.perspectives && choice !== "public") {
     const viewer = choice === "actor" ? frame.turn : choice === "referee" ? owner : Number(choice);
     kind = frame.perspectives?.[viewer]?.kinds[index] ?? -1;
@@ -529,7 +579,7 @@ function visibleKind(frame, index) {
 }
 
 function visibleSupport(frame, index) {
-  if (!frame.perspectives) return frame.support[index];
+  if (!frame.perspectives) return hasPrivateView(frame) ? frame.support[index] : 0;
   const choice = el("perspective").value;
   if (choice === "public" || choice === "referee") return 0;
   const viewer = choice === "actor" ? frame.turn : Number(choice);
@@ -538,8 +588,13 @@ function visibleSupport(frame, index) {
 
 function chooseMove(action) {
   if (!canMove() || busy || !current.legal.includes(action)) return;
-  if (current.mode === "external") openMoveReport(action);
-  else apply("move", { action });
+  if (current.mode === "external") {
+    const [, dst] = unpack(action);
+    if (current.cells[dst][1] < 0) apply("move", { action, outcome: 0 });
+    else chooseCombat(action, dst);
+  } else {
+    apply("move", { action });
+  }
 }
 
 function selectCell(index) {
@@ -572,7 +627,7 @@ function renderBoard() {
       .map(([, dst]) => dst),
   );
   const moves = overlayMoves();
-  const analysis = analyses.get(viewedPly);
+  const analysis = hasPrivateView(frame) ? analyses.get(viewedPly) : undefined;
   const analysisMoves = analysis?.moves ?? [];
   const candidate = preview ?? pinned;
   const [origin, destination] = candidate === null ? [] : unpack(candidate);
@@ -674,9 +729,6 @@ function renderControls() {
   const turn = frame.turn;
   const playingNow = playing && (Boolean(review) || live);
   document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
-  el("board-view").hidden = Boolean(frame.perspectives);
-  el("board-view").textContent = (external ? "本席 · " : "") + seats[current.seat] + "方视角";
-  el("perspective-label").hidden = !frame.perspectives;
   el("turn").textContent = frame.done
     ? frame.winner >= 0
       ? teams[frame.winner] + "队胜"
@@ -698,8 +750,25 @@ function renderControls() {
   el("next").disabled = review
     ? live || playingNow
     : live && (!watching || busy || frame.done || playingNow);
+  const pass = el("pass");
+  const remaining = frame.pass_remaining?.[turn] ?? 0;
+  pass.hidden = !external || !config.pass_limit || !live || frame.done;
+  pass.disabled = pass.hidden || busy || !remaining;
+  pass.textContent = remaining ? "跳过（剩 " + remaining + " 次）" : "跳过（已用完）";
+  const resign = el("resign");
+  resign.hidden = !external || !config.resign_supported || !live || frame.done;
+  resign.disabled = resign.hidden || busy;
   el("undo").hidden = !external;
   el("undo").disabled = !external || !live || current.ply === 0 || busy;
+  el("supplement-flag").hidden = !external || !live || !current.report_flags?.length;
+  el("supplement-result").hidden =
+    !external || !live || !current.ply || (current.done && !current.report_retire?.length);
+  el("supplement-result").textContent = current.report_retire?.length
+    ? current.done
+      ? "补录退场"
+      : "补录退场或终局"
+    : "补录终局";
+  el("supplement-flag").disabled = el("supplement-result").disabled = busy;
   el("play").hidden = !watching;
   el("play").disabled = review ? current.ply === 0 : !live || frame.done || (busy && !playingNow);
   el("play").setAttribute("aria-pressed", String(playingNow));
@@ -729,6 +798,10 @@ function renderControls() {
     " 步";
 }
 
+function nonMoveLabel(frame, actor) {
+  return frame.elimination_reasons[actor] === "RESIGNED" ? "投降" : "跳过";
+}
+
 function renderHistory() {
   const log = el("history");
   const previousScroll = log.scrollTop;
@@ -739,17 +812,19 @@ function renderHistory() {
   const items = [];
   const from = review ? 0 : Math.max(0, current.ply - 32);
   for (let ply = current.ply; ply > from; ply--) {
-    const entry = frames[ply]?.history.at(-1);
+    const frame = frames[ply];
+    const entry = frame?.history.at(-1);
     if (!entry) continue;
     const [actor, src, dst, outcome] = entry;
     const button = document.createElement("button");
     button.type = "button";
     if (ply === viewedPly) button.setAttribute("aria-current", "step");
+    const detail = src < 0 ? nonMoveLabel(frame, actor) : coordinates(src) + " → " + coordinates(dst);
     button.append(
       span(String(ply), "muted numbers"),
-      span(seats[actor] + " · " + coordinates(src) + " → " + coordinates(dst)),
-      span(outcomes[outcome], "muted"),
+      span(seats[actor] + " · " + detail),
     );
+    if (src >= 0) button.append(span(outcomes[outcome], "muted"));
     button.addEventListener("click", () => seek(ply));
     items.push(button);
   }
@@ -978,7 +1053,7 @@ function renderAnalysis() {
   el("request-analysis").hidden = !canAsk;
   el("request-analysis").textContent = hints ? "隐藏候选列表" : "显示候选列表";
   const status = el("analysis-status");
-  const data = frame.mode !== "watch" && !hints ? undefined : result;
+  const data = frame.mode === "watch" || (hints && hasPrivateView(frame)) ? result : undefined;
   const available = data && !data.error;
   status.hidden = Boolean(available);
   el("analysis-seat").textContent = available
@@ -1009,13 +1084,15 @@ function renderAnalysis() {
       data?.error ||
       (frame.done
         ? "对局已结束。"
-        : !live && !review
-          ? "这一步没有保存分析。"
-          : want
-            ? "正在计算…"
-            : canAsk
-              ? "可以查看当前席位的模型建议。"
-              : "轮到你时可查看提示。");
+        : !hasPrivateView(frame)
+          ? "当前只显示公开信息。切回" + seats[frame.seat] + "色查看我方建议。"
+          : !live && !review
+            ? "这一步没有保存分析。"
+            : want
+              ? "正在计算…"
+              : canAsk
+                ? "可以查看我方的模型建议。"
+                : "轮到你时可查看提示。");
     return;
   }
 
@@ -1057,6 +1134,7 @@ function renderAnalysis() {
 
 function render() {
   if (!current) return;
+  orientBoard();
   renderControls();
   renderMatchup();
   renderAnalysis();
@@ -1124,6 +1202,7 @@ function resetSelection() {
 
 function seek(ply, pause = true) {
   if (!current || !frames[ply]) return;
+  closeMoveReport();
   if (pause || ply === current.ply) playing = false;
   viewedPly = ply;
   resetSelection();
@@ -1137,98 +1216,286 @@ function reportError(message = "") {
   el("report-error").textContent = message;
 }
 
-function canBeFlag(cell) {
-  const flag = names.length - 1;
-  const kind = visibleKind(current, cell);
-  return (
-    config.board.terrain[cell] === 2 &&
-    (kind === flag || (kind < 0 && (visibleSupport(current, cell) & (1 << flag)) !== 0))
-  );
-}
-
-function renderReportBattle() {
-  const [src, dst] = unpack(reportedAction);
-  const attacker = current.cells[src][1];
-  const defender = current.cells[dst][1];
-  const outcome = Number(el("report-outcome").value);
-  const attackerLost = outcome === 2 || outcome === 3;
-  const defenderLost = outcome === 1 || outcome === 3;
-  const capture = el("report-capture");
-  const canCapture = defenderLost && canBeFlag(dst);
-  const knownFlag = canCapture && visibleKind(current, dst) === names.length - 1;
-  el("report-collision").hidden = defender < 0 || outcome === 0;
-  el("report-capture-label").hidden = !canCapture;
-  capture.disabled = !canCapture || knownFlag;
-  capture.checked = canCapture && (knownFlag || capture.checked);
-
-  const flags = el("report-flags");
-  const selectedFlags = new Map(
-    [...flags.querySelectorAll("select")].map((select) => [Number(select.dataset.seat), select.value]),
-  );
-  flags.replaceChildren();
-  for (const [seat, lost, removedCell] of [
-    [attacker, attackerLost, src],
-    [defender, defenderLost && !capture.checked, dst],
-  ]) {
-    if (!lost || seat < 0) continue;
-    const candidates = [];
-    let alreadyRevealed = false;
-    current.cells.forEach(([, owner, , publicKind], cell) => {
-      if (owner !== seat || cell === removedCell || !canBeFlag(cell)) return;
-      if (publicKind === names.length - 1) alreadyRevealed = true;
-      candidates.push(cell);
-    });
-    if (!candidates.length || alreadyRevealed) continue;
-    const label = document.createElement("label");
-    const select = document.createElement("select");
-    select.dataset.seat = seat;
-    select.add(new Option("未亮旗", "-1"));
-    for (const cell of candidates) select.add(new Option(coordinates(cell), String(cell)));
-    select.value = selectedFlags.get(seat) ?? "-1";
-    label.append(seats[seat] + "方亮旗", select);
-    flags.append(label);
-  }
-  for (const input of el("report-eliminations").querySelectorAll("input")) {
-    input.disabled = capture.checked && Number(input.value) === defender;
-    if (input.disabled) input.checked = false;
+function previewReportFlags(selected = []) {
+  for (const cell of reportFlagCells) {
+    buttons[cell].dataset.flagReveal = selected.includes(cell) ? "selected" : "possible";
   }
 }
 
-function openMoveReport(action) {
-  reportedAction = action;
-  const [src, dst] = unpack(action);
-  const collision = current.cells[dst][1] >= 0;
-  el("move-report-form").reset();
-  el("report-flags").replaceChildren();
-  el("report-route").textContent = coordinates(src) + " → " + coordinates(dst);
-  el("report-quiet").hidden = collision;
-  el("report-outcome-label").hidden = !collision;
-  el("report-outcome").disabled = !collision;
-  el("report-extra").open = false;
-  const fieldset = el("report-eliminations");
-  const legend = fieldset.querySelector("legend");
-  fieldset.replaceChildren(legend);
-  current.alive.forEach((alive, seat) => {
-    if (!alive) return;
-    const label = document.createElement("label");
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.value = seat;
-    label.append(checkbox, seats[seat] + "方");
-    fieldset.append(label);
-  });
+function markReportFlags(cells) {
+  for (const cell of reportFlagCells) {
+    delete buttons[cell].dataset.flagReveal;
+    buttons[cell].style.removeProperty("--flag-color");
+  }
+  reportFlagCells = [...new Set(cells.filter((cell) => cell >= 0))];
+  for (const cell of reportFlagCells) {
+    buttons[cell].style.setProperty("--flag-color", seatColors[Math.floor(cell / 30)]);
+  }
+  previewReportFlags();
+  el("report-flag-guide").hidden = !reportFlagCells.length;
+}
+
+function closeMoveReport(restoreFocus = false) {
+  if (restoreFocus && reportAnchor >= 0) buttons[reportAnchor].focus({ preventScroll: true });
+  reportAnchor = -1;
+  markReportFlags([]);
+  el("move-report").hidden = true;
+}
+
+function positionMoveReport() {
+  if (reportAnchor < 0) return;
+  const panel = el("move-report");
+  const board = el("board");
+  const target = buttons[reportAnchor];
+  const gap = target.offsetWidth / 2 + 6;
+  const { offsetWidth: width, offsetHeight: height } = panel;
+  const { offsetLeft: x, offsetTop: y } = target;
+  const maxLeft = board.clientWidth - width - 6;
+  const maxTop = board.clientHeight - height - 6;
+  const sides = [
+    [x + gap, y - 18],
+    [x - gap - width, y - 18],
+  ];
+  if (sides[0][0] > maxLeft) sides.reverse();
+  const positions = [
+    ...sides,
+    [x - width / 2, y - gap - height],
+    [x - width / 2, y + gap],
+    [6, 6],
+    [maxLeft, 6],
+    [6, maxTop],
+    [maxLeft, maxTop],
+  ].map(([left, top]) => [Math.max(6, Math.min(left, maxLeft)), Math.max(6, Math.min(top, maxTop))]);
+  const covered = ([left, top]) =>
+    reportFlagCells.filter((cell) => {
+      const { offsetLeft: flagX, offsetTop: flagY } = buttons[cell];
+      return (
+        flagX + 14 > left &&
+        flagX - 14 < left + width &&
+        flagY + 10 > top &&
+        flagY - 27 < top + height
+      );
+    }).length;
+  const [left, top] = positions.reduce((best, pos) => (covered(pos) < covered(best) ? pos : best));
+  panel.style.left = left + "px";
+  panel.style.top = top + "px";
+}
+
+function reportButton(text, onClick) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = text;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function showMoveReport(dst, title, choices, flagCells = []) {
+  const panel = el("move-report");
+  reportAnchor = dst;
+  el("move-report-title").textContent = title;
+  el("report-choices").replaceChildren(...choices);
+  markReportFlags(flagCells);
   reportError();
-  renderReportBattle();
-  el("move-report").showModal();
+  panel.hidden = false;
+  positionMoveReport();
+  panel.scrollIntoView({ block: "nearest", inline: "nearest" });
+  el("report-choices")
+    .querySelector("button:not(:disabled), select, input")
+    ?.focus({ preventScroll: true });
+  previewReportFlags();
+}
+
+function flagPosition(cell) {
+  const seat = Math.floor(cell / 30);
+  const first = seat * 30;
+  const paired = config.board.terrain.findIndex(
+    (type, index) => type === 2 && index >= first && index < first + 30 && index !== cell,
+  );
+  const [x, y] = points[cell];
+  const [otherX, otherY] = points[paired];
+  const side = x === otherX ? (y < otherY ? "上" : "下") : x < otherX ? "左" : "右";
+  return seats[seat] + "方" + side + "侧大本营";
+}
+
+function flagLabel(flags) {
+  return (
+    flags
+      .filter((cell) => cell >= 0)
+      .map(flagPosition)
+      .join("、") || "未亮旗"
+  );
+}
+
+function combatChoices(action, options) {
+  const grouped = new Map();
+  for (const option of options) {
+    const key = option.outcome + ":" + option.flag_captured;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(option);
+  }
+  return [...grouped.values()].map((variants) => {
+    const first = variants[0];
+    const row = document.createElement("div");
+    row.className = "report-choice";
+    const caption =
+      (first.flag_captured ? "夺旗 · " : "") +
+      (first.outcome === 3 ? "双方同归于尽" : outcomes[first.outcome]);
+    const noReveal = variants.findIndex(({ flag_cells }) => flag_cells.every((cell) => cell < 0));
+    const flags = document.createElement("select");
+    const pick = reportButton(caption, () =>
+      apply("move", { action, ...variants[Number(flags.value)] }),
+    );
+    const showFlags = () =>
+      previewReportFlags(flags.value === "" ? [] : variants[Number(flags.value)].flag_cells);
+    flags.setAttribute("aria-label", caption + "时军旗出现的位置");
+    if (noReveal < 0 && variants.length > 1) {
+      const placeholder = new Option("军旗出现在哪一格？", "");
+      placeholder.disabled = true;
+      flags.add(placeholder);
+      pick.disabled = true;
+      flags.addEventListener("change", () => (pick.disabled = false));
+    }
+    variants.forEach(({ flag_cells }, index) => {
+      flags.add(new Option(flagLabel(flag_cells), index));
+    });
+    flags.value = noReveal >= 0 ? String(noReveal) : variants.length > 1 ? "" : "0";
+    flags.addEventListener("focus", showFlags);
+    pick.addEventListener("focus", showFlags);
+    row.addEventListener("pointerenter", showFlags);
+    row.append(pick);
+    if (variants.length > 1) {
+      const summary = span("", "report-flag-summary muted");
+      summary.hidden = true;
+      flags.addEventListener("change", () => {
+        showFlags();
+        const cells = flags.value === "" ? [] : variants[Number(flags.value)].flag_cells;
+        summary.hidden = cells.filter((cell) => cell >= 0).length < 2;
+        summary.textContent = summary.hidden ? "" : flagLabel(cells);
+        positionMoveReport();
+      });
+      row.append(flags, summary);
+    } else if (noReveal < 0) {
+      row.append(span(flagLabel(first.flag_cells) + "亮旗", "muted"));
+    }
+    return row;
+  });
+}
+
+async function chooseCombat(action, dst) {
+  const frame = current;
+  const { id, ply } = frame;
+  error();
+  busy = true;
+  renderControls();
+  let options;
+  try {
+    ({ options } = await request("/api/games/" + id + "/move-options", { action, ply }));
+  } catch (exception) {
+    error("无法取得战果选项。 " + exception.message);
+  } finally {
+    busy = false;
+    renderControls();
+  }
+  if (!options || current !== frame || !canMove() || el("setup").open || el("scenario-picker").open)
+    return;
+  if (options.length === 1) {
+    apply("move", { action, ...options[0] });
+    return;
+  }
+  if (options.length) {
+    showMoveReport(
+      dst,
+      coordinates(dst) + " · 碰子结果",
+      combatChoices(action, options),
+      options.flatMap(({ flag_cells }) => flag_cells),
+    );
+  }
+}
+
+function supplementFlag() {
+  const [, , dst, , ...recordedFlags] = current.history.at(-1);
+  const flagCells = [];
+  const choices = current.report_flags.map((flags) => {
+    const additions = flags.map((cell, seat) => (recordedFlags[seat] < 0 ? cell : -1));
+    flagCells.push(...additions);
+    const pick = reportButton(flagLabel(additions), () => apply("amend", { flag_cells: flags }));
+    const showFlags = () => previewReportFlags(additions);
+    pick.addEventListener("focus", showFlags);
+    pick.addEventListener("pointerenter", showFlags);
+    return pick;
+  });
+  showMoveReport(dst, "补录军旗出现的位置", choices, flagCells);
+}
+
+function chooseResignation() {
+  if (!canMove() || busy || current.mode !== "external") return;
+  const { turn, direction, alive } = current;
+  const choices = seats
+    .map((_, offset) => (turn + direction * offset + seats.length) % seats.length)
+    .filter((seat) => alive[seat])
+    .map((seat) => {
+      const pick = reportButton(seats[seat] + "方投降", () => apply("resign", { seat }));
+      const dot = document.createElement("i");
+      dot.className = "dot resign-dot";
+      dot.dataset.seat = seat;
+      dot.setAttribute("aria-hidden", "true");
+      pick.prepend(dot);
+      return pick;
+    });
+  showMoveReport(turn * 30 + 27, "记录哪一方投降？", choices);
+}
+
+function supplementResult() {
+  const [actor, , dst] = current.history.at(-1);
+  const choices = [];
+  if (current.report_retire.length) {
+    const field = document.createElement("fieldset");
+    field.className = "report-eliminations";
+    const legend = document.createElement("legend");
+    legend.textContent = "无棋可走";
+    const selectedSeats = new Set();
+    const confirm = reportButton("记录退场", () => {
+      const mask = [...selectedSeats].reduce((value, seat) => value | (1 << seat), 0);
+      apply("amend", { no_move_eliminated: mask });
+    });
+    confirm.disabled = true;
+    field.append(legend);
+    for (const seat of current.report_retire) {
+      const label = document.createElement("label");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.addEventListener("change", () => {
+        if (input.checked) selectedSeats.add(seat);
+        else selectedSeats.delete(seat);
+        confirm.disabled = !selectedSeats.size;
+      });
+      label.append(input, seats[seat] + "方");
+      field.append(label);
+    }
+    field.append(confirm);
+    choices.push(field);
+  }
+  if (!current.done) {
+    choices.push(
+      ...["和棋", ...teams.map((team) => team + "队胜")].map((label, index) =>
+        reportButton(label, () => apply("amend", { winner: index - 1 })),
+      ),
+    );
+  }
+  // 跳过和投降没有落点，菜单停靠在对应颜色的底排中央。
+  const anchor = dst < 0 ? actor * 30 + 27 : dst;
+  const label = dst < 0 ? seats[actor] + "方" + nonMoveLabel(current, actor) : coordinates(dst);
+  showMoveReport(anchor, label + " · 补录线上结果", choices);
 }
 
 async function apply(path, data = {}) {
   const undo = path === "undo";
+  const amend = path === "amend";
   if (
     review ||
     !isLive() ||
     busy ||
-    (current.done && !undo) ||
+    (current.done && !undo && !amend) ||
     el("setup").open ||
     el("scenario-picker").open
   )
@@ -1242,10 +1509,11 @@ async function apply(path, data = {}) {
   try {
     const state = await request("/api/games/" + id + "/" + path, { ...data, ply });
     if (current.id !== id) return;
+    closeMoveReport();
     const followed = viewedPly === ply;
     current = state;
-    if (undo) {
-      // 悔棋后的同一步可能走出不同分支，丢弃原分支的局面和分析。
+    if (undo || amend) {
+      // 撤回或补录使该步的观测失效，清除对应的缓存。
       frames.length = state.ply + 1;
       for (const step of analyses.keys()) {
         if (step >= state.ply) analyses.delete(step);
@@ -1258,8 +1526,9 @@ async function apply(path, data = {}) {
     }
     if (state.done) playing = false;
   } catch (exception) {
-    const displayError = el("move-report").open ? reportError : error;
-    displayError((undo ? "悔棋失败。 " : "走子失败。 ") + exception.message);
+    const displayError = el("move-report").hidden ? error : reportError;
+    const message = { undo: "悔棋", amend: "补录", pass: "跳过", resign: "投降" }[path] ?? "走子";
+    displayError(message + "失败。 " + exception.message);
     playing = false;
     return;
   } finally {
@@ -1297,19 +1566,20 @@ function renderFormation() {
 
   const seat = Number(el("seat").value);
   const first = 30 * seat;
-  // Draw the same cells in screen order as buildBoard. The saved layout uses deployment order.
-  const screenCells = Array.from({ length: 30 }, (_, local) => first + local).sort(
-    (left, right) => points[left][1] - points[right][1] || points[left][0] - points[right][0],
-  );
-  const columns = new Set(screenCells.map((cell) => points[cell][0])).size;
-  const front = ["下", "左", "上", "右"][seat];
-  orientation.textContent = "与分析棋盘同向，前排在" + front + "方。";
-  grid.style.setProperty("--formation-columns", columns);
+  const rotation = rotationForSeat(seat);
+  // 用开局后的视角显示阵型，保存时仍按裁判的布阵格序。
+  const screen = config.board.coordinates.slice(first, first + 30).map((point, local) => {
+    const [x, y] = screenPoint(point, rotation);
+    return { cell: first + local, x, y };
+  });
+  screen.sort((left, right) => left.y - right.y || left.x - right.x);
+  orientation.textContent = "上方为前排，与开局后的棋盘同向。";
+  grid.style.setProperty("--formation-columns", 5);
   grid.style.setProperty("--formation-color", seatColors[seat]);
   grid.setAttribute("aria-label", seats[seat] + "方阵型");
   const deployment = config.deployment_cells[seat];
   [...grid.children].forEach((button, position) => {
-    const cell = screenCells[position];
+    const { cell } = screen[position];
     const type = config.board.terrain[cell];
     const index = deployment.indexOf(cell);
     const kind = formation[index];
@@ -1346,12 +1616,22 @@ function buildFormation() {
 
 function validateFormation(value, seat) {
   const counts = Array(config.kind_counts.length).fill(0);
-  if (!Array.isArray(value) || value.length !== config.deployment_cells[seat].length) {
+  const deployment = config.deployment_cells[seat];
+  if (!Array.isArray(value) || value.length !== deployment.length) {
     throw new Error("请填入本席的 25 个棋种编号。");
   }
-  for (const kind of value) {
+  for (const [slot, kind] of value.entries()) {
     if (!Number.isInteger(kind) || kind < 0 || kind >= counts.length) {
       throw new Error("棋种编号必须是 0 至 " + (counts.length - 1) + " 的整数。");
+    }
+    const cell = deployment[slot];
+    const rank = Math.floor((cell % 30) / 5);
+    if (
+      (kind === 11 && config.board.terrain[cell] !== 2) ||
+      (kind === 9 && rank < 4) ||
+      (kind === 10 && rank === 0)
+    ) {
+      throw new Error("军旗须在大本营，地雷须在后两排，炸弹不能在前排。");
     }
     counts[kind]++;
   }
@@ -1359,6 +1639,30 @@ function validateFormation(value, seat) {
     throw new Error("棋种数量与本席库存不符。");
   }
   return value;
+}
+
+function keepFormation(layout) {
+  try {
+    localStorage.setItem(storedFormationKey, JSON.stringify(layout));
+  } catch {
+    // 浏览器禁用本地存储时，仍可开局。
+  }
+}
+
+function ensureFormation() {
+  if (formation !== null || formationRequest !== null) return;
+  try {
+    const saved = localStorage.getItem(storedFormationKey);
+    if (saved !== null) formation = validateFormation(JSON.parse(saved), Number(el("seat").value));
+  } catch {
+    // 无法读取或验证旧阵型时，按通常流程抽取。
+  }
+  if (formation === null) {
+    loadFormation();
+    return;
+  }
+  el("formation-status").textContent = "已恢复上次开局使用的阵型。";
+  renderFormation();
 }
 
 async function loadFormation(file = null) {
@@ -1416,32 +1720,30 @@ function renderSetupMode() {
   const mode = el("setup-mode").value;
   const external = mode === "external";
   el("seat-label").hidden = mode !== "human" && !external;
-  el("first-seat-label").hidden = !external;
   el("manual-setup").hidden = !external;
   el("temperature-label").hidden = external;
   const seatTeam = Number(el("seat").value) % 2;
   el("north-south-label").hidden = external && seatTeam !== 0;
   el("east-west-label").hidden = external && seatTeam !== 1;
-  el("north-south-caption").textContent = external ? "本席模型" : "北南队模型";
-  el("east-west-caption").textContent = external ? "本席模型" : "东西队模型";
+  el("north-south-caption").textContent = external ? "我方模型" : "橙绿队模型";
+  el("east-west-caption").textContent = external ? "我方模型" : "紫蓝队模型";
   el("quiet-urgency-help").textContent =
     "1.0 使用实际步数。数值越大，模型感到和棋越近。" +
     (external ? "线上终局按实际结果录入。" : "裁判仍按连续 70 步无交战判和。");
-  if (external && el("formation-editor").open && formation === null) loadFormation();
+  if (external && el("formation-editor").open) ensureFormation();
   renderStartButton();
 }
 
 function openSetup(mode) {
   if (!config) return;
+  closeMoveReport();
   playing = false;
   clearTimeout(timer);
   el("setup-mode").value = mode;
   el("setup-quiet-alpha").value = current?.quiet_urgency_alpha ?? 1;
   el("direction").value = defaultDirection;
-  if (current?.mode === "external") {
-    el("seat").value = current.seat;
-    el("first-seat").value = current.first;
-  }
+  el("seat").value = current?.mode === mode ? current.seat : defaultSeat;
+  el("first-seat").value = defaultSeat;
   formation = formationRequest = null;
   formationSource = -1;
   el("formation-editor").open = mode === "external";
@@ -1466,6 +1768,7 @@ async function createGame(options) {
   current = state;
   frames = [state];
   viewedPly = state.ply;
+  setupPerspective(state);
   resetSelection();
   analyses.clear();
   hints = state.mode === "external" || (state.mode === "human" && moveOverlay);
@@ -1478,6 +1781,7 @@ async function createGame(options) {
 
 function openScenarioPicker() {
   if (!config?.scenarios?.length) return;
+  closeMoveReport();
   playing = false;
   clearTimeout(timer);
   el("scenario-picker").showModal();
@@ -1493,7 +1797,7 @@ async function loadScenario(id, model) {
   resetSelection();
   analyses.clear();
   playing = false;
-  el("perspective").value = "actor";
+  setupPerspective(current);
   el("more-moves").open = false;
   renderScenario(metadata);
   render();
@@ -1532,13 +1836,8 @@ el("setup").addEventListener("close", () => {
   schedule();
 });
 el("formation-editor").addEventListener("toggle", () => {
-  if (
-    el("setup").open &&
-    el("setup-mode").value === "external" &&
-    el("formation-editor").open &&
-    formation === null
-  ) {
-    loadFormation();
+  if (el("setup").open && el("setup-mode").value === "external" && el("formation-editor").open) {
+    ensureFormation();
   }
   renderStartButton();
 });
@@ -1591,6 +1890,7 @@ el("setup-form").addEventListener("submit", async (event) => {
     const options = {
       mode,
       seat: Number(el("seat").value),
+      first: Number(el("first-seat").value),
       direction: Number(el("direction").value),
       north_south: el("north-south").value,
       east_west: el("east-west").value,
@@ -1598,10 +1898,10 @@ el("setup-form").addEventListener("submit", async (event) => {
       quiet_urgency_alpha: el("setup-quiet-alpha").valueAsNumber,
     };
     if (mode === "external") {
-      options.first = Number(el("first-seat").value);
-      options.layout = formation;
+      options.layout = formation.slice();
     }
     await createGame(options);
+    if (mode === "external") keepFormation(options.layout);
     el("setup").close();
   } catch (exception) {
     setupError("无法开始对局。 " + exception.message);
@@ -1610,42 +1910,25 @@ el("setup-form").addEventListener("submit", async (event) => {
     renderStartButton();
   }
 });
-el("cancel-move-report").addEventListener("click", () => el("move-report").close());
-el("move-report").addEventListener("cancel", (event) => {
-  if (busy) event.preventDefault();
+el("cancel-move-report").addEventListener("click", () => closeMoveReport(true));
+el("supplement-flag").addEventListener("click", supplementFlag);
+el("supplement-result").addEventListener("click", supplementResult);
+document.addEventListener("pointerdown", (event) => {
+  if (
+    reportAnchor >= 0 &&
+    !busy &&
+    !el("move-report").contains(event.target) &&
+    !event.target.closest("#supplement-flag, #supplement-result")
+  ) {
+    closeMoveReport();
+  }
 });
-el("report-outcome").addEventListener("change", renderReportBattle);
-el("report-capture").addEventListener("change", renderReportBattle);
-el("move-report-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (busy || !canMove() || current.mode !== "external") return;
-  const submit = el("submit-move-report");
-  const cancel = el("cancel-move-report");
-  submit.disabled = cancel.disabled = true;
-  const flagCells = [-1, -1, -1, -1];
-  for (const select of el("report-flags").querySelectorAll("select")) {
-    flagCells[Number(select.dataset.seat)] = Number(select.value);
-  }
-  let noMoveEliminated = 0;
-  for (const input of el("report-eliminations").querySelectorAll("input:checked")) {
-    noMoveEliminated |= 1 << Number(input.value);
-  }
-  const payload = {
-    action: reportedAction,
-    outcome: el("report-outcome").disabled ? 0 : Number(el("report-outcome").value),
-    flag_cells: flagCells,
-    flag_captured: el("report-capture").checked,
-    no_move_eliminated: noMoveEliminated,
-  };
-  if (el("report-winner").value !== "") payload.winner = Number(el("report-winner").value);
-  try {
-    if (await apply("move", payload)) el("move-report").close();
-  } finally {
-    submit.disabled = cancel.disabled = false;
-  }
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && reportAnchor >= 0 && !busy) closeMoveReport(true);
 });
 window.addEventListener("resize", () => {
   if (el("setup").open) renderSetupQuiet();
+  positionMoveReport();
 });
 el("move-overlay").addEventListener("change", (event) => {
   moveOverlay = event.target.checked;
@@ -1677,8 +1960,10 @@ el("close-piece").addEventListener("click", () => {
   renderPiece();
 });
 el("perspective").addEventListener("change", () => {
-  renderBoard();
-  renderPiece();
+  closeMoveReport();
+  resetSelection();
+  render();
+  analyze();
 });
 el("play").addEventListener("click", () => {
   if (review && isLive() && !playing) seek(0);
@@ -1692,6 +1977,8 @@ el("next").addEventListener("click", () => {
   else seek(viewedPly + 1);
 });
 el("undo").addEventListener("click", () => apply("undo"));
+el("pass").addEventListener("click", () => apply("pass"));
+el("resign").addEventListener("click", chooseResignation);
 el("return-live").addEventListener("click", () => seek(current.ply));
 el("timeline").addEventListener("input", (event) => seek(Number(event.target.value)));
 el("speed").addEventListener("change", schedule);
@@ -1699,7 +1986,6 @@ el("speed").addEventListener("change", schedule);
 async function init() {
   try {
     config = await request("/api/config");
-    buildBoard(config.board);
     if (
       config.external_play === true &&
       Array.isArray(config.deployment_cells) &&
@@ -1729,7 +2015,8 @@ async function init() {
     } else {
       await createGame({
         mode: "watch",
-        seat: 2,
+        seat: defaultSeat,
+        first: defaultSeat,
         direction: defaultDirection,
         north_south: first.id,
         east_west: second.id,

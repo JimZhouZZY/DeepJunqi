@@ -132,8 +132,18 @@ __all__ = [
 
 reported_game = junqi_four_dark._reported_game
 reported_actions = junqi_four_dark._reported_actions
+reported_move_options = getattr(junqi_four_dark, "_reported_move_options", None)
 report_step = junqi_four_dark._report_step
-__all__ += ["reported_game", "reported_actions", "report_step"]
+report_pass = getattr(junqi_four_dark, "_report_pass", None)
+report_resign = getattr(junqi_four_dark, "_report_resign", None)
+__all__ += [
+  "reported_game",
+  "reported_actions",
+  "reported_move_options",
+  "report_step",
+  "report_pass",
+  "report_resign",
+]
 
 HISTORY_CAPACITY = 128
 DEFAULT_LEGAL_WIDTH = 640

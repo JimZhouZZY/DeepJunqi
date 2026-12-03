@@ -498,12 +498,83 @@ class ExternalTests(unittest.TestCase):
       cells = np.asarray(opening["cells"])
       self.assertEqual(cells[self.app.config["deployment_cells"][self.seat], 2].tolist(), layout)
 
-  def test_new_workbench_games_default_to_counterclockwise(self):
+  def test_new_workbench_games_default_to_orange_first_and_counterclockwise(self):
     for mode in ("external", "human", "watch"):
       options = {"mode": mode, "seat": self.seat, "north_south": "model-1", "east_west": "model-1"}
       opening = self.app.create(options)
-      self.assertEqual(opening["direction"], -1)
+      self.assertEqual((opening["first"], opening["turn"], opening["direction"]), (0, 0, -1))
+      configured = self.app.create({**options, "first": 3, "direction": 1})
+      self.assertEqual(
+        (configured["first"], configured["turn"], configured["direction"]), (3, 3, 1)
+      )
       self.assertEqual(self.app.create({**options, "direction": 1})["direction"], 1)
+
+  def test_external_pass_limit_is_per_color_and_undo_restores_it(self):
+    opening = self.create(judge.random_layouts(73)[self.seat].tolist(), self.seat, direction=-1)
+    game_id = opening["id"]
+    self.assertEqual(self.app.config["pass_limit"], 5)
+    remaining = [5] * SEATS
+    states = [opening]
+    for ply in range(5 * SEATS):
+      actor = (self.seat - ply) % SEATS
+      remaining[actor] -= 1
+      state = self.app.update(game_id, "pass", {"ply": ply})
+      self.assertEqual(state["history"][0][:4], [actor, -1, -1, 0])
+      self.assertEqual(state["cells"], opening["cells"])
+      self.assertEqual(
+        (state["ply"], state["quiet"], state["turn"]), (ply + 1, ply + 1, (actor - 1) % SEATS)
+      )
+      self.assertEqual(state["pass_remaining"], remaining)
+      states.append(state)
+    exhausted = states[-1]
+    with self.assertRaises(RequestError) as refused:
+      self.app.update(game_id, "pass", {"ply": exhausted["ply"]})
+    self.assertEqual(refused.exception.status, 409)
+    self.assertEqual(self.app.get(game_id).state(), exhausted)
+    self.assertTrue(self.app.update(game_id, "analysis", {"ply": exhausted["ply"]})["moves"])
+    ordinary = self.app.update(game_id, "move", self.quiet_report(exhausted))
+    self.assertEqual(ordinary["pass_remaining"], remaining)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": ordinary["ply"]}), exhausted)
+
+    ended = self.app.update(game_id, "amend", {"ply": exhausted["ply"], "winner": -1})
+    self.assertTrue(ended["done"])
+    self.assertEqual(ended["ply"], exhausted["ply"])
+    previous = self.app.update(game_id, "undo", {"ply": exhausted["ply"]})
+    self.assertEqual(previous, states[-2])
+    self.assertEqual(self.app.update(game_id, "pass", {"ply": previous["ply"]}), exhausted)
+
+  def test_external_resignation_records_exit_and_preserves_other_turns(self):
+    opening = self.create(judge.random_layouts(73)[self.seat].tolist(), first=0, direction=-1)
+    game_id = opening["id"]
+    self.assertTrue(self.app.config["resign_supported"])
+    passed = self.app.update(game_id, "pass", {"ply": 0})
+    state = self.app.update(game_id, "resign", {"ply": 1, "seat": 1})
+    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (2, 3, 1))
+    self.assertEqual(state["pass_remaining"], passed["pass_remaining"])
+    self.assertEqual(state["elimination_reasons"][1], "RESIGNED")
+    self.assertEqual(state["history"][0][:4], [1, -1, -1, 0])
+    self.assertEqual(state["history"][0][8], 1 << 1)
+    self.assertEqual(state["alive"], [True, False, True, True])
+    for before, after in zip(passed["cells"], state["cells"]):
+      if before[1] == 1:
+        self.assertEqual(after[1], -1)
+      else:
+        self.assertEqual(after, before)
+    with self.assertRaises(RequestError) as refused:
+      self.app.update(game_id, "resign", {"ply": 2, "seat": 1})
+    self.assertEqual(refused.exception.status, 409)
+    self.assertEqual(self.app.get(game_id).state(), state)
+
+    terminal = self.app.update(game_id, "resign", {"ply": 2, "seat": 3})
+    self.assertTrue(terminal["done"])
+    self.assertEqual(terminal["winner"], 0)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 3}), state)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 2}), passed)
+
+    next_turn = self.app.update(game_id, "resign", {"ply": 1, "seat": 3})
+    self.assertFalse(next_turn["done"])
+    self.assertEqual(next_turn["turn"], self.seat)
+    self.assertTrue(self.app.update(game_id, "analysis", {"ply": 2})["moves"])
 
   def test_ccw_analysis_matches_a_mirrored_clockwise_game(self):
     fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
@@ -668,10 +739,46 @@ class ExternalTests(unittest.TestCase):
     self.assertTrue(reference.done)
     self.assertEqual(state["quiet"], 70)
     self.assertFalse(state["done"])
-    self.assertEqual(self.app.update(game_id, "undo", {"ply": 70}), previous)
-    terminal = self.app.update(game_id, "move", {**report, "winner": -1})
+    terminal = self.app.update(game_id, "amend", {"ply": 70, "winner": -1})
+    self.assertEqual(terminal["ply"], 70)
     self.assertTrue(terminal["done"])
     self.assertEqual(terminal["winner"], -1)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 70}), previous)
+
+  def test_only_compatible_flags_are_offered_and_can_be_added_to_the_last_move(self):
+    self.seat = 3
+    layout = judge.random_layouts(30)[self.seat].tolist()
+    opening = self.create(layout, 2, direction=-1)
+    game_id = opening["id"]
+    # South captures East's front-rank piece, then the East and South marshals collide.
+    first_battle = 60 * CELLS + 34
+    self.app.update(
+      game_id, "move", {"ply": 0, "action": first_battle, "outcome": int(Outcome.ATTACKER_WINS)}
+    )
+    before = self.app.get(game_id).state()
+    action = 39 * CELLS + 34
+    options = self.app.update(game_id, "move-options", {"ply": 1, "action": action})["options"]
+    self.assertEqual(self.app.get(game_id).state(), before)
+    self.assertEqual({option["outcome"] for option in options}, {1, 2, 3})
+    self.assertFalse(any(option["flag_captured"] for option in options))
+    no_reveal = [-1] * SEATS
+    initial = {
+      "outcome": int(Outcome.BOTH_REMOVED),
+      "flag_cells": no_reveal,
+      "flag_captured": False,
+    }
+    self.assertIn(initial, options)
+    state = self.app.update(game_id, "move", {"ply": 1, "action": action, **initial})
+    flags = [-1, 58, 86, -1]
+    self.assertIn(flags, state["report_flags"])
+    with self.assertRaises(RequestError):
+      self.app.update(game_id, "amend", {"ply": 2, "flag_cells": [0, -1, -1, -1]})
+    self.assertEqual(self.app.get(game_id).state(), state)
+    amended = self.app.update(game_id, "amend", {"ply": 2, "flag_cells": flags})
+    self.assertEqual(amended["ply"], 2)
+    self.assertEqual(amended["history"][0][4:8], flags)
+    self.assertEqual(amended["report_flags"], [])
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 2}), before)
 
   def test_public_referee_reports_reproduce_fixed_viewer_and_legal_moves(self):
     fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"

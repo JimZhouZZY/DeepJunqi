@@ -13,8 +13,8 @@
   --gold: #eab663;
   --seat-0: #a14616;
   --seat-1: #255d9e;
-  --seat-2: #754585;
-  --seat-3: #46651f;
+  --seat-2: #46651f;
+  --seat-3: #754585;
   --piece-letter: #fff8e9;
   font:
     14px/1.45 "Instrument Sans",
@@ -324,6 +324,35 @@ button:hover:not(:disabled) {
 .cell[data-preview="destination"][data-owner="-1"] {
   background: color-mix(in srgb, var(--actor-color) 18%, #fff8e9);
 }
+.cell[data-flag-reveal] {
+  outline: 2px dashed var(--flag-color);
+  outline-offset: 2px;
+  z-index: 3;
+}
+.cell[data-flag-reveal]::before {
+  position: absolute;
+  bottom: calc(100% + 3px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 4px;
+  border: 1px solid var(--flag-color);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--flag-color);
+  content: "旗？";
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.cell[data-flag-reveal="selected"] {
+  outline-style: solid;
+}
+.cell[data-flag-reveal="selected"]::before {
+  background: var(--flag-color);
+  color: var(--piece-letter);
+  content: "亮旗";
+}
 .cell:focus-visible {
   outline: 2px solid #1f513a;
   outline-offset: 2px;
@@ -393,6 +422,7 @@ button:hover:not(:disabled) {
 }
 .transport {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .transport button {
@@ -761,41 +791,77 @@ dialog::backdrop {
 #setup-error {
   margin-bottom: 0;
 }
-.report-route {
-  padding: 8px 10px;
-  background: var(--green-pale);
-  border-radius: 7px;
-  font-weight: 700;
+.move-report {
+  position: absolute;
+  z-index: 4;
+  width: max-content;
+  max-width: calc(100% - 12px);
+  max-height: calc(100% - 12px);
+  overflow: auto;
+  padding: 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 5px 20px #3d2b2847;
 }
-.report-details,
-.report-flags {
+.move-report .section-head {
+  margin-bottom: 5px;
+}
+#report-flag-guide {
+  max-width: 250px;
+  margin-bottom: 6px;
+}
+.report-close {
+  min-width: 32px;
+  min-height: 32px;
+  font-size: 17px;
+}
+.report-choices {
   display: grid;
   gap: 6px;
 }
-.report-flags label,
-.report-winner {
+.resign-dot {
+  margin-inline-end: 6px;
+  vertical-align: 0.05em;
+}
+.report-choice {
   display: grid;
-  grid-template-columns: minmax(84px, auto) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+.report-choice select {
+  min-width: 0;
+  max-width: min(38vw, 170px);
+  grid-column: 2;
+  grid-row: 1;
+}
+.report-flag-summary {
+  grid-column: 1 / -1;
+}
+.report-choice button {
+  grid-column: 1;
+  grid-row: 1;
+  text-align: left;
+  white-space: normal;
 }
 .report-eliminations {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 12px;
-  margin: 4px 0 8px;
-  padding: 5px 8px 7px;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 5px;
   border: 1px solid var(--line);
   border-radius: 7px;
 }
-.report-eliminations label,
-#report-capture-label {
+.report-eliminations label {
   display: flex;
   align-items: center;
   gap: 5px;
 }
 #report-error {
-  margin-bottom: 0;
+  margin: 6px 0 0;
 }
 #scenario-select {
   min-width: 0;
