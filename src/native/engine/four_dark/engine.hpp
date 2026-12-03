@@ -74,7 +74,7 @@ std::bitset<kCells> movement_destinations(std::span<const Piece, kCells> positio
                                           Piece mover, bool use_engineer = true);
 
 enum class TerminalReason : std::uint8_t { None, TeamEliminated, NoCollisionLimit, Reported };
-enum class EliminationReason : std::uint8_t { None, FlagCaptured, NoLegalMove, Unknown };
+enum class EliminationReason : std::uint8_t { None, FlagCaptured, NoLegalMove, Unknown, Resigned };
 enum class ActionError : std::uint8_t {
   None,
   GameFinished,
@@ -138,6 +138,13 @@ struct Event {
   auto operator<=>(const Event &) const = default;
 };
 
+struct ReportedMoveOption {
+  Outcome outcome;
+  bool flag_captured;
+  std::array<Cell, kSeats> flag_cells{kNoCell, kNoCell, kNoCell, kNoCell};
+  auto operator<=>(const ReportedMoveOption &) const = default;
+};
+
 class Game {
 public:
   explicit Game(const Layouts &layouts, Seat first = 0, bool immediate_no_move_elimination = true,
@@ -173,9 +180,18 @@ public:
   [[nodiscard]] ActionError check_action(ActionId action) const;
   void step(ActionId action);
   [[nodiscard]] std::vector<ActionId> reported_actions() const;
+  // 可录入的战果和同时公开的亮旗。每一项均按正常录入流程校验。
+  [[nodiscard]] std::vector<ReportedMoveOption> reported_move_options(ActionId action) const;
+  // 需要退场候选时，使用落子结算后、下一席行棋信息产生前的盘面。
   void report_step(ActionId action, Outcome outcome, const std::array<Cell, kSeats> &flag_cells,
                    bool flag_captured, std::uint8_t no_move_eliminated,
-                   std::optional<int> winner = std::nullopt);
+                   std::optional<int> winner = std::nullopt,
+                   std::vector<Seat> *no_move_seats = nullptr);
+  void report_pass(std::uint8_t no_move_eliminated = 0, std::optional<int> winner = std::nullopt,
+                   std::vector<Seat> *no_move_seats = nullptr);
+  void report_resign(Seat seat, std::uint8_t no_move_eliminated = 0,
+                     std::optional<int> winner = std::nullopt,
+                     std::vector<Seat> *no_move_seats = nullptr);
 
 private:
   Game() = default;
@@ -186,6 +202,15 @@ private:
   void update_turn_support(Seat seat);
   std::bitset<kCells> reported_destinations(Cell source) const;
   void narrow_reported_turn();
+  [[nodiscard]] std::vector<Seat> reported_can_have_no_move() const;
+  [[nodiscard]] Game reported_after_step(ActionId action, Outcome outcome,
+                                         const std::array<Cell, kSeats> &flag_cells,
+                                         bool flag_captured, std::uint8_t no_move_eliminated,
+                                         std::optional<int> winner,
+                                         std::vector<Seat> *no_move_seats = nullptr) const;
+  void validate_report(std::uint8_t no_move_eliminated, std::optional<int> winner) const;
+  void settle_reported_event(bool played_turn, std::uint8_t no_move_eliminated,
+                             std::optional<int> winner, std::vector<Seat> *no_move_seats);
   void update_piece_support(const Event &event, bool engineer_move, Seat defender);
   void propagate_support(Seat owner);
   void apply(Move move);

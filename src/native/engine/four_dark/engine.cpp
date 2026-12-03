@@ -221,8 +221,8 @@ std::string_view reason_code(TerminalReason reason) {
 }
 
 std::string_view reason_code(EliminationReason reason) {
-  constexpr std::array<std::string_view, 4> names{"NONE", "FLAG_CAPTURED", "NO_LEGAL_MOVE",
-                                                  "UNKNOWN"};
+  constexpr std::array<std::string_view, 5> names{"NONE", "FLAG_CAPTURED", "NO_LEGAL_MOVE",
+                                                  "UNKNOWN", "RESIGNED"};
   return names.at(static_cast<std::size_t>(reason));
 }
 
@@ -996,15 +996,158 @@ void Game::apply(Move move) {
   event.winner = winner();
 }
 
-void Game::report_step(ActionId action, Outcome outcome, const std::array<Cell, kSeats> &flag_cells,
-                       bool flag_captured, std::uint8_t no_move_eliminated,
-                       std::optional<int> winner) {
+std::vector<ReportedMoveOption> Game::reported_move_options(ActionId action) const {
+  if (!is_reported()) {
+    throw std::invalid_argument("reported move options require an external game");
+  }
+  const auto [src, dst] = decode_action(action);
+  const Seat attacker = state_.board[src].seat;
+  if (done() || attacker != turn() || !reported_destinations(src)[dst]) {
+    return {};
+  }
+
+  std::vector<ReportedMoveOption> options;
+  const auto append_if_valid = [&](const ReportedMoveOption &option) {
+    try {
+      (void)reported_after_step(action, option.outcome, option.flag_cells, option.flag_captured, 0,
+                                std::nullopt);
+      options.push_back(option);
+    } catch (const std::invalid_argument &) {
+      // 战斗兼容性与全席库存约束由同一套实战录入校验。
+    }
+  };
+  const Seat defender = state_.board[dst].seat;
+  if (defender == kNoSeat) {
+    append_if_valid({Outcome::Quiet, false});
+    return options;
+  }
+
+  const auto &support = support_[reported_viewer_];
+  const auto reveal_choices = [&](Seat seat, Cell casualty) {
+    std::vector<Cell> flags{kNoCell};
+    if (state_.revealed_flags[seat] == kNoCell && (support[casualty] & kind_bit(Kind::Marshal))) {
+      for (Cell cell = 0; cell < kCells; ++cell) {
+        if (cell != src && cell != dst && state_.board[cell].seat == seat &&
+            (support[cell] & kind_bit(Kind::Flag))) {
+          flags.push_back(cell);
+        }
+      }
+    }
+    return flags;
+  };
+  const auto attacker_flags = reveal_choices(attacker, src);
+  const auto defender_flags = reveal_choices(defender, dst);
+  for (const auto outcome : {Outcome::AttackerWins, Outcome::DefenderWins, Outcome::BothRemoved}) {
+    const auto attack_reveals = std::span<const Cell>{attacker_flags}.first(
+      outcome == Outcome::AttackerWins ? 1 : attacker_flags.size());
+    const auto defend_reveals = std::span<const Cell>{defender_flags}.first(
+      outcome == Outcome::DefenderWins ? 1 : defender_flags.size());
+    for (const Cell attacker_flag : attack_reveals) {
+      ReportedMoveOption option{outcome, false};
+      option.flag_cells[attacker] = attacker_flag;
+      for (const Cell defender_flag : defend_reveals) {
+        option.flag_cells[defender] = defender_flag;
+        append_if_valid(option);
+      }
+    }
+    if (outcome != Outcome::DefenderWins && (support[dst] & kind_bit(Kind::Flag))) {
+      // 夺旗的战斗只能移除军旗及可能同归于尽的炸弹。
+      append_if_valid({outcome, true});
+    }
+  }
+  return options;
+}
+
+std::vector<Seat> Game::reported_can_have_no_move() const {
+  std::vector<Seat> seats;
+  constexpr auto engineer = kind_bit(Kind::Engineer);
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    if (!state_.alive[seat]) {
+      continue;
+    }
+    auto supports = support_[reported_viewer_];
+    std::array<Cell, kLayoutSize> occupied{};
+    std::size_t count = 0;
+    for (Cell cell = 0; cell < kCells; ++cell) {
+      if (state_.board[cell].seat != seat) {
+        continue;
+      }
+      occupied[count++] = cell;
+      auto &mask = supports[cell];
+      if ((mask & kMovableKinds) == 0) {
+        continue;
+      }
+      if (movement_destinations(state_.board, cell, {seat, Kind::Platoon}, false).any()) {
+        mask &= ~kMovableKinds;
+      } else if ((mask & engineer) &&
+                 movement_destinations(state_.board, cell, {seat, Kind::Engineer}).any()) {
+        mask &= ~engineer;
+      }
+    }
+    // 假设该席所有棋子都无步，由现有库存约束排除不成立的假设。
+    if (support_rules::propagate_inventory(supports.data(), occupied.data(), count,
+                                           remaining_[reported_viewer_][seat].data(), true)) {
+      seats.push_back(seat);
+    }
+  }
+  return seats;
+}
+
+void Game::validate_report(std::uint8_t no_move_eliminated, std::optional<int> winner) const {
   if (!is_reported() || done()) {
     throw std::invalid_argument("a report requires an unfinished external game");
   }
-  if (outcome > Outcome::BothRemoved || no_move_eliminated >= (1u << kSeats) ||
-      (winner && (*winner < -1 || *winner > 1))) {
-    throw std::invalid_argument("invalid reported outcome, retired-seat mask or winner");
+  if (no_move_eliminated >= (1u << kSeats) || (winner && (*winner < -1 || *winner > 1))) {
+    throw std::invalid_argument("invalid reported retired-seat mask or winner");
+  }
+}
+
+void Game::settle_reported_event(bool played_turn, std::uint8_t no_move_eliminated,
+                                 std::optional<int> winner, std::vector<Seat> *no_move_seats) {
+  auto &event = history_.back();
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    if (!(no_move_eliminated & (1U << seat))) {
+      continue;
+    }
+    if (!state_.alive[seat]) {
+      throw std::invalid_argument("reported no-move exit repeats an elimination");
+    }
+    eliminate(seat, EliminationReason::NoLegalMove, event);
+  }
+
+  auto immobile = no_move_seats == nullptr ? std::vector<Seat>{} : reported_can_have_no_move();
+  ++state_.ply;
+  if (played_turn) {
+    state_.quiet_plies = event.outcome == Outcome::Quiet ? state_.quiet_plies + 1 : 0;
+  }
+  if (finish_if_eliminated()) {
+    if (winner && this->winner() != *winner) {
+      throw std::invalid_argument("reported winner contradicts the retired teams");
+    }
+  } else if (winner) {
+    finish(TerminalReason::Reported, *winner);
+  } else {
+    if (played_turn || !state_.alive[state_.turn]) {
+      do {
+        state_.turn = next_seat(state_.turn);
+      } while (!state_.alive[state_.turn]);
+    }
+    narrow_reported_turn();
+  }
+  event.done = done();
+  event.winner = this->winner();
+  if (no_move_seats != nullptr) {
+    *no_move_seats = std::move(immobile);
+  }
+}
+
+Game Game::reported_after_step(ActionId action, Outcome outcome,
+                               const std::array<Cell, kSeats> &flag_cells, bool flag_captured,
+                               std::uint8_t no_move_eliminated, std::optional<int> winner,
+                               std::vector<Seat> *no_move_seats) const {
+  validate_report(no_move_eliminated, winner);
+  if (outcome > Outcome::BothRemoved) {
+    throw std::invalid_argument("invalid reported outcome");
   }
   const auto move = decode_action(action);
   const auto [src, dst] = move;
@@ -1029,10 +1172,6 @@ void Game::report_step(ActionId action, Outcome outcome, const std::array<Cell, 
   }
   const auto &support = support_[reported_viewer_];
   for (Seat seat = 0; seat < kSeats; ++seat) {
-    if ((no_move_eliminated & (1U << seat)) &&
-        (!state_.alive[seat] || (report.eliminated & (1U << seat)))) {
-      throw std::invalid_argument("reported no-move exit repeats an elimination");
-    }
     const Cell flag = flag_cells[seat];
     if (flag == kNoCell) {
       continue;
@@ -1072,30 +1211,36 @@ void Game::report_step(ActionId action, Outcome outcome, const std::array<Cell, 
     updated.eliminate(defender.seat, EliminationReason::FlagCaptured, event);
   }
   updated.update_piece_support(event, reveal_engineer, defender.seat);
-  for (Seat seat = 0; seat < kSeats; ++seat) {
-    if (no_move_eliminated & (1U << seat)) {
-      updated.eliminate(seat, EliminationReason::NoLegalMove, event);
-    }
-  }
+  updated.settle_reported_event(true, no_move_eliminated, winner, no_move_seats);
+  return updated;
+}
 
-  ++updated.state_.ply;
-  updated.state_.quiet_plies = quiet ? updated.state_.quiet_plies + 1 : 0;
-  if (updated.finish_if_eliminated()) {
-    if (winner && updated.winner() != *winner) {
-      throw std::invalid_argument("reported winner contradicts the retired teams");
-    }
-  } else if (winner) {
-    updated.finish(TerminalReason::Reported, *winner);
-  } else {
-    Seat next = next_seat(attacker.seat);
-    while (!updated.state_.alive[next]) {
-      next = next_seat(next);
-    }
-    updated.state_.turn = next;
-    updated.narrow_reported_turn();
+void Game::report_step(ActionId action, Outcome outcome, const std::array<Cell, kSeats> &flag_cells,
+                       bool flag_captured, std::uint8_t no_move_eliminated,
+                       std::optional<int> winner, std::vector<Seat> *no_move_seats) {
+  *this = reported_after_step(action, outcome, flag_cells, flag_captured, no_move_eliminated,
+                              winner, no_move_seats);
+}
+
+void Game::report_pass(std::uint8_t no_move_eliminated, std::optional<int> winner,
+                       std::vector<Seat> *no_move_seats) {
+  validate_report(no_move_eliminated, winner);
+  auto updated = *this;
+  updated.history_.push_back(Event{turn(), Move{}, Outcome::Quiet});
+  updated.settle_reported_event(true, no_move_eliminated, winner, no_move_seats);
+  *this = std::move(updated);
+}
+
+void Game::report_resign(Seat seat, std::uint8_t no_move_eliminated, std::optional<int> winner,
+                         std::vector<Seat> *no_move_seats) {
+  validate_report(no_move_eliminated, winner);
+  if (seat >= kSeats || !state_.alive[seat]) {
+    throw std::invalid_argument("a resignation requires a living seat");
   }
-  event.done = updated.done();
-  event.winner = updated.winner();
+  auto updated = *this;
+  auto &event = updated.history_.emplace_back(Event{seat, Move{}, Outcome::Quiet});
+  updated.eliminate(seat, EliminationReason::Resigned, event);
+  updated.settle_reported_event(false, no_move_eliminated, winner, no_move_seats);
   *this = std::move(updated);
 }
 

@@ -306,6 +306,26 @@ std::array<Cell, kSeats> parse_flag_cells(py::sequence values) {
   return flags;
 }
 
+template <typename Apply>
+py::object apply_report(py::handle retired_value, py::handle winner_value,
+                        py::handle include_no_move, Apply apply) {
+  const int retired = exact_integer<int>(retired_value);
+  if (retired < 0 || retired >= (1 << kSeats)) {
+    throw std::invalid_argument("invalid reported retired-seat mask");
+  }
+  std::optional<int> winner;
+  if (!winner_value.is_none()) {
+    winner = exact_integer<int>(winner_value);
+  }
+  const bool include_candidates = exact_boolean(include_no_move, "include_no_move");
+  std::vector<Seat> no_move_seats;
+  apply(static_cast<std::uint8_t>(retired), winner, include_candidates ? &no_move_seats : nullptr);
+  if (include_candidates) {
+    return py::cast(std::move(no_move_seats));
+  }
+  return py::none();
+}
+
 py::array_t<std::uint8_t> encode_layouts(const Layouts &layouts) {
   py::array_t<std::uint8_t> result(
     {static_cast<py::ssize_t>(kSeats), static_cast<py::ssize_t>(kLayoutSize)});
@@ -760,26 +780,68 @@ PYBIND11_MODULE(junqi_four_dark, module) {
     [](const Game &game) { return copy_vector<ActionId>(game.reported_actions()); },
     py::arg("game"));
   module.def(
+    "_reported_move_options",
+    [](const Game &game, py::handle action) {
+      py::list results;
+      for (const auto &option : game.reported_move_options(exact_integer<ActionId>(action))) {
+        py::list flags;
+        for (const Cell cell : option.flag_cells) {
+          flags.append(cell == kNoCell ? -1 : int(cell));
+        }
+        py::dict result;
+        result["outcome"] = static_cast<int>(option.outcome);
+        result["flag_captured"] = option.flag_captured;
+        result["flag_cells"] = std::move(flags);
+        results.append(std::move(result));
+      }
+      return results;
+    },
+    py::arg("game"), py::arg("action"));
+  module.def(
     "_report_step",
     [](Game &game, py::handle action, py::handle outcome_value, py::sequence flag_cells,
-       py::handle flag_captured, py::handle retired_value, py::handle winner_value) {
+       py::handle flag_captured, py::handle retired_value, py::handle winner_value,
+       py::handle include_no_move) -> py::object {
       const int outcome = exact_integer<int>(outcome_value);
-      const int retired = exact_integer<int>(retired_value);
-      if (outcome < 0 || outcome > static_cast<int>(Outcome::BothRemoved) || retired < 0 ||
-          retired >= (1 << kSeats)) {
-        throw std::invalid_argument("invalid reported outcome or retired-seat mask");
+      if (outcome < 0 || outcome > static_cast<int>(Outcome::BothRemoved)) {
+        throw std::invalid_argument("invalid reported outcome");
       }
       const auto captured = exact_boolean(flag_captured, "flag_captured");
-      std::optional<int> winner;
-      if (!winner_value.is_none()) {
-        winner = exact_integer<int>(winner_value);
-      }
-      game.report_step(exact_integer<ActionId>(action), static_cast<Outcome>(outcome),
-                       parse_flag_cells(flag_cells), captured, static_cast<std::uint8_t>(retired),
-                       winner);
+      return apply_report(retired_value, winner_value, include_no_move,
+                          [&](auto retired, auto winner, auto *immobile) {
+                            game.report_step(
+                              exact_integer<ActionId>(action), static_cast<Outcome>(outcome),
+                              parse_flag_cells(flag_cells), captured, retired, winner, immobile);
+                          });
     },
     py::arg("game"), py::arg("action"), py::arg("outcome"), py::arg("flag_cells"),
-    py::arg("flag_captured"), py::arg("no_move_eliminated"), py::arg("winner") = py::none());
+    py::arg("flag_captured"), py::arg("no_move_eliminated"), py::arg("winner") = py::none(),
+    py::kw_only(), py::arg("include_no_move") = false);
+  module.def(
+    "_report_pass",
+    [](Game &game, py::handle retired_value, py::handle winner_value, py::handle include_no_move) {
+      return apply_report(retired_value, winner_value, include_no_move,
+                          [&](auto retired, auto winner, auto *immobile) {
+                            game.report_pass(retired, winner, immobile);
+                          });
+    },
+    py::arg("game"), py::arg("no_move_eliminated") = 0, py::arg("winner") = py::none(),
+    py::kw_only(), py::arg("include_no_move") = false);
+  module.def(
+    "_report_resign",
+    [](Game &game, py::handle seat_value, py::handle retired_value, py::handle winner_value,
+       py::handle include_no_move) {
+      const int seat = exact_integer<int>(seat_value);
+      if (seat < 0 || seat >= kSeats) {
+        throw std::invalid_argument("invalid resigned seat");
+      }
+      return apply_report(retired_value, winner_value, include_no_move,
+                          [&](auto retired, auto winner, auto *immobile) {
+                            game.report_resign(static_cast<Seat>(seat), retired, winner, immobile);
+                          });
+    },
+    py::arg("game"), py::arg("seat"), py::arg("no_move_eliminated") = 0,
+    py::arg("winner") = py::none(), py::kw_only(), py::arg("include_no_move") = false);
   module.def(
     "_reset_layouts",
     [](Batch &batch, py::sequence layouts) {
