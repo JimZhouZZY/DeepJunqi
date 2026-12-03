@@ -31,6 +31,8 @@ struct PlayerView {
   bool done;
   int winner;
   std::array<bool, kSeats> alive;
+  bool allow_pass{};
+  PassRemaining pass_remaining{};
 };
 
 // The view borrows the event log. Use it before mutating or destroying the game.
@@ -42,6 +44,8 @@ struct Observation {
   std::array<std::int32_t, kGlobalFeatures> global;
   PieceSupport piece_support;
   CaptureCounts capture_counts;
+  std::vector<std::int8_t> pass_history;
+  PassRemaining pass_remaining{};
   bool operator==(const Observation &) const = default;
 };
 

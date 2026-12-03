@@ -1,7 +1,8 @@
 #pragma once
 
-#include "../../engine/four_dark/support_rules.hpp"
 #include "device.cuh"
+
+#include "../../engine/four_dark/support_rules.hpp"
 #include "../legal.cuh"
 
 namespace step_detail {
@@ -123,8 +124,15 @@ __device__ inline bool finish_if_eliminated(DeviceGame &game) {
 
 __device__ inline bool has_move_from(const DeviceGame &game, const DeviceBoard &board, int seat,
                                      int source) {
-  return legal_detail::movable_source(game, board, seat, source) &&
-         legal_detail::has_open_neighbor(game, board, seat, source);
+  if (!legal_detail::movable_source(game, board, seat, source)) {
+    return false;
+  }
+  if (game.allow_pass) {
+    // 跳过模式允许暂时堵住的棋子等待，将大本营和本身不可移动的棋子排除。
+    return board.road_offsets[source] != board.road_offsets[source + 1] ||
+           board.rail_offsets[source] != board.rail_offsets[source + 1];
+  }
+  return legal_detail::has_open_neighbor(game, board, seat, source);
 }
 
 __device__ inline void eliminate_no_legal_moves(DeviceGame &game, const DeviceBoard &board,
@@ -369,7 +377,50 @@ __device__ inline bool advance_turn(DeviceGame &game, const DeviceBoard &board, 
     candidate = (candidate + 1) % seats;
   }
   game.turn = candidate;
-  return step_detail::update_turn_support(game, board, candidate);
+  return game.allow_pass || step_detail::update_turn_support(game, board, candidate);
+}
+
+__device__ inline bool settle_turn(DeviceGame &game, const DeviceBoard &board, int candidate,
+                                   DeviceEvent &event) {
+  if (step_detail::finish_if_eliminated(game)) {
+    return true;
+  }
+  step_detail::eliminate_no_legal_moves(game, board, event);
+  if (step_detail::finish_if_eliminated(game)) {
+    return true;
+  }
+  if (game.quiet_plies == step_detail::quiet_limit) {
+    game.done = 1;
+    game.turn = no_cell;
+    return true;
+  }
+  return advance_turn(game, board, candidate);
+}
+
+__device__ inline DeviceEvent &begin_event(DeviceGame &game, int actor, int source, int target,
+                                           step_detail::Result result) {
+  auto &event = game.events[game.ply % history_capacity];
+  event.actor = actor;
+  event.src = source;
+  event.dst = target;
+  event.outcome = result;
+  event.eliminated = 0;
+  for (int seat = 0; seat < seats; ++seat)
+    event.revealed_flags[seat] = no_cell;
+  return event;
+}
+
+__device__ inline void apply_pass(DeviceGame &game, const DeviceBoard &board) {
+  using namespace step_detail;
+  const int actor = game.turn;
+  auto &event = begin_event(game, actor, no_cell, no_cell, quiet);
+  ++game.ply;
+  ++game.quiet_plies;
+  if (++game.passes[actor] == DeviceGame::pass_limit) {
+    eliminate(game, actor, event);
+  }
+  settle_turn(game, board, (actor + 1) % seats, event);
+  event.winner = game.winner;
 }
 
 // The caller validates legality before applying the action.
@@ -381,14 +432,7 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   const int defender = game.kind[target];
   const int defender_seat = game.owner[target];
   const Result result = defender_seat == no_cell ? quiet : combat(attacker, defender);
-  auto &event = game.events[game.ply % history_capacity];
-  event.actor = attacker_seat;
-  event.src = source;
-  event.dst = target;
-  event.outcome = result;
-  event.eliminated = 0;
-  for (int seat = 0; seat < seats; ++seat)
-    event.revealed_flags[seat] = no_cell;
+  auto &event = begin_event(game, attacker_seat, source, target, result);
 
   const bool reveal_engineer =
     attacker == engineer && (game.known_engineer[source] ||
@@ -425,23 +469,16 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
 
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
-  if (!finish_if_eliminated(game)) {
-    eliminate_no_legal_moves(game, board, event);
-    if (!finish_if_eliminated(game)) {
-      if (game.quiet_plies == quiet_limit) {
-        game.done = 1;
-        game.turn = no_cell;
-      } else if (!advance_turn(game, board, (attacker_seat + 1) % seats)) {
-        return false;
-      }
-    }
-  } else if (flag_captured && !team_has_move(game, board, attacker_seat % 2)) {
+  if (flag_captured && !game.alive[(defender_seat + seats / 2) % seats] &&
+      !team_has_move(game, board, attacker_seat % 2)) {
     for (int seat = attacker_seat % 2; seat < seats; seat += 2) {
       if (game.alive[seat]) {
         eliminate(game, seat, event);
       }
     }
-    finish_if_eliminated(game);
+  }
+  if (!settle_turn(game, board, (attacker_seat + 1) % seats, event)) {
+    return false;
   }
   event.winner = game.winner;
   return true;

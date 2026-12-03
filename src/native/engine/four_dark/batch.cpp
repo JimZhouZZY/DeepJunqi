@@ -16,15 +16,16 @@ std::uint64_t seed_for_index(std::uint64_t seed, std::size_t index) {
 
 } // namespace
 
-Batch::Batch(std::size_t size, std::uint64_t seed) {
+Batch::Batch(std::size_t size, std::uint64_t seed, bool allow_pass) : allow_pass_(allow_pass) {
   games_.reserve(size);
   for (std::size_t i = 0; i < size; ++i) {
-    games_.push_back(Game::random(seed_for_index(seed, i), static_cast<Seat>(i % kSeats)));
+    games_.push_back(
+      Game::random(seed_for_index(seed, i), static_cast<Seat>(i % kSeats), 1, allow_pass_));
   }
 }
 
 void Batch::reset(std::uint64_t seed) {
-  *this = Batch(games_.size(), seed);
+  *this = Batch(games_.size(), seed, allow_pass_);
 }
 
 void Batch::reset(std::span<const Layouts> layouts) {
@@ -34,13 +35,13 @@ void Batch::reset(std::span<const Layouts> layouts) {
   std::vector<Game> replacement;
   replacement.reserve(games_.size());
   for (std::size_t i = 0; i < layouts.size(); ++i) {
-    replacement.emplace_back(layouts[i], static_cast<Seat>(i % kSeats));
+    replacement.emplace_back(layouts[i], static_cast<Seat>(i % kSeats), true, 1, true, allow_pass_);
   }
   games_.swap(replacement);
 }
 
 void Batch::reset_at(std::size_t index, std::uint64_t seed, Seat first) {
-  games_.at(index) = Game::random(seed, first);
+  games_.at(index) = Game::random(seed, first, 1, allow_pass_);
 }
 
 // 批量环境允许已结束的槽位提交 NO_ACTION，单局 step 仍不接受空动作。
@@ -62,7 +63,7 @@ void Batch::step(std::span<const ActionId> actions) {
   }
   for (std::size_t i = 0; i < actions.size(); ++i) {
     if (actions[i] != kNoAction) {
-      games_[i].apply(decode_action(actions[i]));
+      games_[i].apply(actions[i]);
     }
   }
 }
@@ -82,6 +83,7 @@ LegalBatch Batch::legal_actions() const {
 
 Batch Batch::fork(std::span<const std::size_t> indices) const {
   Batch result;
+  result.allow_pass_ = allow_pass_;
   result.games_.reserve(indices.size());
   for (const auto index : indices) {
     result.games_.push_back(games_.at(index));

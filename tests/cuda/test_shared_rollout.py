@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from junqi import judge
+from junqi import NO_ACTION, PASS_ACTION, PASS_LIMIT, judge
 from junqi.networks import AtaraxosMoveNet
 
 
@@ -110,6 +110,40 @@ def test_four_dark_inventory_record_matches_cpu():
   report = run_parity(args, torch.device("cuda", torch.cuda.current_device()), judge.CudaBatch)
   assert report["completed_games"] == report["curated_games"] == 1
   assert report["recorded_plies"] > 10
+
+
+@pytest.mark.parametrize("history_limit", [0, 3])
+def test_four_dark_pass_actions_and_observation_match_cpu(history_limit):
+  from check_rollout import GameCase, compare_position, initialize_cases
+
+  library = os.environ.get("JUNQI_FOUR_CUDA_LIBRARY", judge.rollout_library_path())
+  if not torch.cuda.is_available() or not Path(library).is_file():
+    pytest.skip("需要四暗 CUDA 裁判")
+  device = torch.device("cuda", torch.cuda.current_device())
+  args = SimpleNamespace(library=library, history_limit=history_limit, legal_width=640)
+  cases = [
+    GameCase(f"pass-from-{first}", judge.random_layouts(seed), first)
+    for first, seed in ((1, 59), (3, 61))
+  ]
+  batch, games = initialize_cases(args, device, judge.CudaBatch, cases, allow_pass=True)
+  for tick in range(4 * PASS_LIMIT + 2):
+    rows, _ = compare_position(batch, cases, games, tick, history_limit, args.legal_width, device)
+    if all(game.done for game in games):
+      break
+    moves = np.full(len(games), NO_ACTION, dtype=np.int32)
+    for index, (game, legal) in enumerate(zip(games, rows, strict=True)):
+      if not game.done:
+        assert legal[-1] == PASS_ACTION
+        # 一局全用跳过，另一局混入正常走子，核对历史中两类事件。
+        moves[index] = int(legal[0]) if index == 1 and tick == 0 else PASS_ACTION
+        game.step(int(moves[index]), canonical=True)
+    batch.step(torch.as_tensor(moves, device=device))
+    batch.check()
+  assert all(game.done for game in games)
+  terminal, _, counts = batch.read(viewer=0)
+  assert terminal["pass_remaining"][0].tolist() == [1, 0, 0, 0]
+  assert terminal["global"][0, 3].item() == 19
+  assert (counts == 0).all()
 
 
 def test_strided_action_column_uses_one_action_per_game(cuda_game):

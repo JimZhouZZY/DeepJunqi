@@ -12,6 +12,7 @@ from . import (
   KINDS,
   LAYOUT_SIZE,
   NO_ACTION,
+  PASS_ACTION,
   RULESET,
   SEATS,
   Kind,
@@ -70,6 +71,9 @@ def tensor_observation(observation, device, *, include_capture_counts=True):
     )
   if include_capture_counts and "capture_counts" in observation:
     tensors["capture_counts"] = torch.as_tensor(observation["capture_counts"], device=device)
+  for key in ("pass_history", "pass_remaining"):
+    if key in observation:
+      tensors[key] = torch.as_tensor(observation[key], device=device)
   return tensors
 
 
@@ -114,6 +118,9 @@ def _mirror_four_dark_observation(view, cells, seats, masks):
       reflected[field] = view[field][cell_order]
   if "remaining_inventory" in view:
     reflected["remaining_inventory"] = view["remaining_inventory"][seat_order]
+  if "pass_remaining" in view:
+    reflected["pass_remaining"] = view["pass_remaining"][seat_order]
+    reflected["pass_history"] = seats[view["pass_history"]].astype(view["pass_history"].dtype)
 
   history = view["history"].copy()
   history[:, 0] = seats[history[:, 0]]
@@ -137,7 +144,10 @@ def four_dark_policy_inputs(game, history_length):
 
   # 转到本席朝北后做左右镜像，交换东、西。队伍归属与历史时间顺序保持原样。
   cells, seats, masks = _four_dark_mirror()
-  mirrored_actions = cells[actions // CELLS] * CELLS + cells[actions % CELLS]
+  mirrored_actions = actions.copy()
+  board_actions = actions != PASS_ACTION
+  moves = actions[board_actions]
+  mirrored_actions[board_actions] = cells[moves // CELLS] * CELLS + cells[moves % CELLS]
   order = np.argsort(mirrored_actions)
   view = _mirror_four_dark_observation(view, cells, seats, masks)
   return view, mirrored_actions[order], actions[order]
@@ -205,6 +215,10 @@ class CheckpointPolicy:
       if available > model_history:
         # Preserve the engine's unpadded event count when cropping.
         policy_observation["history"] = history[:, available - model_history :]
+        if "pass_history" in observation:
+          policy_observation["pass_history"] = observation["pass_history"][
+            :, available - model_history :
+          ]
         global_features = observation["global"].copy()
         global_features[:, 10] = np.minimum(global_features[:, 10], model_history)
         policy_observation["global"] = global_features
@@ -214,6 +228,12 @@ class CheckpointPolicy:
           ((0, 0), (model_history - available, 0), (0, 0)),
           constant_values=-1,
         )
+        if "pass_history" in observation:
+          policy_observation["pass_history"] = np.pad(
+            observation["pass_history"],
+            ((0, 0), (model_history - available, 0)),
+            constant_values=-1,
+          )
     padded = pad_legal(ids, offsets)
     legal = torch.as_tensor(padded, device=self.device)
     inputs = tensor_observation(
@@ -614,7 +634,10 @@ def select_actions(model, observation, legal, counts, mask, deterministic, devic
   # 同场模型可使用不同的历史窗口，每个模型读取与训练时相同的最近若干步。
   history_length = getattr(model, "history_length", None)
   if history_length is not None and view["history"].shape[1] > history_length:
-    view["history"] = view["history"][:, view["history"].shape[1] - history_length :]
+    start = view["history"].shape[1] - history_length
+    view["history"] = view["history"][:, start:]
+    if "pass_history" in view:
+      view["pass_history"] = view["pass_history"][:, start:]
     view["global"][:, 10].clamp_(max=history_length)
   logits, _ = model(
     view,

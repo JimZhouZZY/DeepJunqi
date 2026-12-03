@@ -34,6 +34,8 @@ Each output is owned by Python and survives later calls, resets, and destruction
 | `capture_counts` | `uint8` | `(129,)` | cumulative enemy pieces directly defeated by the piece on each cell, zero for an empty cell |
 | `global` | `int32` | `(12,)` | viewer, turn, ply, quiet plies, done, winner, four alive flags in seat order, unpadded event count, first seat |
 | `remaining_inventory` | `uint8` | `(4, 12)` | CPU-side upper bounds by seat and kind from the viewer's known casualties |
+| `pass_history` | `int8` | `(history_limit,)` | Actor for each pass, or `-1` for a different event or padding. Present with `allow_pass=True`. |
+| `pass_remaining` | `uint8` | `(4,)` | Public remaining passes by seat. Present with `allow_pass=True`. |
 
 Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The observation limit is configurable from 0 to `MAX_HISTORY` (128). The judge's full replay retains all moves.
 
@@ -98,6 +100,10 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `Game.legal_actions()` returns a sorted `int32` vector. `Batch.legal_actions()` returns sorted IDs per game packed into one `int32` vector plus `int64` offsets of length `len(batch) + 1`. For game `i` the IDs are `ids[offsets[i]:offsets[i+1]]`. `legal_mask()` provides the equivalent dense boolean mask of length `CELLS**2` per game.
 
+`Game`, `Batch`, and the four-dark `judge.CudaBatch` accept `allow_pass=True`. With it, `PASS_ACTION == CELLS**2` is a distinct legal action, invariant under rotation and reflection. CPU legal masks gain one slot and enabled CPU replay records carry `allow_pass: true`. A pass uses `-1` for both coordinates in `history`. Use `pass_history` for its actor. The `Game.pass_remaining` property uses absolute seat order, and canonical observations rotate the quota and history actor alongside other seat data.
+
+旧权重直接支持启用跳过的推理。普通走法分数采用原网络输出，只有跳过可走时选跳过。另有普通走法时，跳过相对最佳走法使用固定的保守先验，且次数越少，先验越低。以温度 1 为例，满额时跳过的权重为最佳普通走法的 1/100。贪心推理优先普通走法，采样推理可以主动跳过。权重的层名、形状和训练配置保持原样。
+
 `deployment_mask(seat, prefix)` returns a bit per `Kind` for the next deployment cell. Fill in the order given by `board()["deployment_cells"][seat]`. A full legal prefix returns zero. The simulation driver can combine four layouts and submit them through `judge.game_from_layouts` or `judge.reset_layouts`. Give each deployment policy only its own partial layout.
 
 ## 状态与动作诊断
@@ -108,7 +114,7 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 | --- | --- |
 | `done` / `winner` | 是否终局及获胜队伍，与现有属性一致。 |
 | `terminal_reason` | `NONE`：未结束；`TEAM_ELIMINATED`：至少一队全部退场；`NO_COLLISION_LIMIT`：连续 70 步无碰撞判和。`REPORTED` 表示手动录入的外部终局。 |
-| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：该席在局面结算时无合法走法。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
+| `elimination_reasons` | 四席各自的原因：`NONE`：仍在场；`FLAG_CAPTURED`：军旗被夺；`NO_LEGAL_MOVE`：该席无棋可走；`PASS_LIMIT`：该席累计跳过五次。无历史的裁判中盘用例可用 `UNKNOWN` 表示此前退场原因未知。 |
 
 一席退场后队友可以继续作战，因此淘汰原因和整局终局原因分别记录。原因随分支复制，由重放恢复，重置后清空。裁判快照、网页状态和导出的回放帧也包含这两个原因字段。
 

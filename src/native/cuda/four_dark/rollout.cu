@@ -1,4 +1,5 @@
 #include "step.cuh"
+
 #include "../rollout.cuh"
 
 #include <cstddef>
@@ -6,7 +7,8 @@
 namespace {
 
 __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
-                           const unsigned char *layouts, const unsigned char *first, int count) {
+                           const unsigned char *layouts, const unsigned char *first, int count,
+                           bool allow_pass) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
@@ -15,6 +17,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   // The host zero-initializes the state allocation before the first launch.
   game.first = first[index];
   game.winner = -1;
+  game.allow_pass = allow_pass;
   for (int cell = 0; cell < cells; ++cell) {
     game.owner[cell] = no_cell;
     game.kind[cell] = 12;
@@ -22,6 +25,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   }
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
+    game.passes[seat] = 0;
     game.revealed_flags[seat] = no_cell;
     game.movable_witness[seat] = no_cell;
     for (int viewer = 0; viewer < seats; ++viewer) {
@@ -41,10 +45,7 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
     }
   }
   DeviceEvent opening{};
-  step_detail::eliminate_no_legal_moves(game, board, opening);
-  if (!step_detail::finish_if_eliminated(game)) {
-    advance_turn(game, board, game.first);
-  }
+  settle_turn(game, board, game.first, opening);
 }
 
 } // namespace
@@ -62,7 +63,30 @@ extern "C" int junqi_cuda_history_capacity() {
 extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topology,
                                      const unsigned char *layouts, const unsigned char *first,
                                      int count, cudaStream_t stream) {
-  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, count);
+  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, count, false);
+  return cudaGetLastError();
+}
+
+extern "C" int junqi_cuda_initialize_with_pass(DeviceGame *games, const DeviceBoard *topology,
+                                               const unsigned char *layouts,
+                                               const unsigned char *first, int count,
+                                               cudaStream_t stream) {
+  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, count, true);
+  return cudaGetLastError();
+}
+
+extern "C" int junqi_cuda_read_with_pass(const DeviceGame *games, const DeviceBoard *topology,
+                                         int count, int limit, int width, int viewer,
+                                         short *features, short *history, int *global, int *support,
+                                         int *legal, int *counts, int *errors, cudaStream_t stream,
+                                         unsigned char *capture_counts, signed char *pass_history,
+                                         unsigned char *pass_remaining) {
+  if (limit < 0 || limit > history_capacity) {
+    return cudaErrorInvalidValue;
+  }
+  read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
+                                                history, global, support, legal, counts, errors,
+                                                capture_counts, pass_history, pass_remaining);
   return cudaGetLastError();
 }
 
@@ -70,13 +94,9 @@ extern "C" int junqi_cuda_read_with_capture_counts(
   const DeviceGame *games, const DeviceBoard *topology, int count, int limit, int width, int viewer,
   short *features, short *history, int *global, int *support, int *legal, int *counts, int *errors,
   cudaStream_t stream, unsigned char *capture_counts) {
-  if (limit < 0 || limit > history_capacity) {
-    return cudaErrorInvalidValue;
-  }
-  read_positions<<<count, threads, 0, stream>>>(games, topology, limit, width, viewer, features,
-                                                history, global, support, legal, counts, errors,
-                                                capture_counts);
-  return cudaGetLastError();
+  return junqi_cuda_read_with_pass(games, topology, count, limit, width, viewer, features, history,
+                                   global, support, legal, counts, errors, stream, capture_counts,
+                                   nullptr, nullptr);
 }
 
 extern "C" int junqi_cuda_read(const DeviceGame *games, const DeviceBoard *topology, int count,

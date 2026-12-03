@@ -21,6 +21,45 @@ __device__ int relative_cell(int cell, const unsigned char *rotation) {
   return cell == no_cell ? -1 : rotation[cell];
 }
 
+template <class State> __device__ bool can_pass(const State &game) {
+  if constexpr (seats == 4) {
+    return game.allow_pass && !game.done && game.alive[game.turn] &&
+           game.passes[game.turn] < State::pass_limit;
+  }
+  return false;
+}
+
+template <class State> __device__ bool try_pass(State &game, const DeviceBoard &board, int action) {
+  if constexpr (seats == 4) {
+    if (action == cells * cells && can_pass(game)) {
+      apply_pass(game, board);
+      return true;
+    }
+  }
+  return false;
+}
+
+template <class State>
+__device__ void observe_passes(const State &game, int viewer, int count, int lane, int limit,
+                               signed char *history, unsigned char *remaining) {
+  if constexpr (seats == 4) {
+    if (remaining && lane == 0) {
+      for (int seat = 0; seat < seats; ++seat) {
+        remaining[relative_seat(seat, viewer)] = State::pass_limit - game.passes[seat];
+      }
+    }
+    if (history && lane < limit) {
+      history[lane] = -1;
+      if (lane >= limit - count) {
+        const auto &event = game.events[(game.ply - limit + lane) % history_capacity];
+        if (event.src == no_cell && event.dst == no_cell) {
+          history[lane] = relative_seat(event.actor, viewer);
+        }
+      }
+    }
+  }
+}
+
 template <class State>
 __device__ void observe_cell(const State &game, const DeviceBoard &board, int viewer, int cell,
                              short *features, int *support, unsigned char *capture_counts) {
@@ -74,7 +113,9 @@ __device__ void observe_event(const DeviceGame &game, const unsigned char *rotat
 __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topology, int limit,
                                int width, int requested_viewer, short *features, short *history,
                                int *global, int *support, int *legal, int *counts, int *errors,
-                               unsigned char *capture_counts = nullptr) {
+                               unsigned char *capture_counts = nullptr,
+                               signed char *pass_history = nullptr,
+                               unsigned char *pass_remaining = nullptr) {
   using Scan = cub::BlockScan<int, threads>;
   __shared__ Scan::TempStorage scratch;
 
@@ -110,6 +151,9 @@ __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topol
   if (lane < limit) {
     observe_event(game, rotation, viewer, count, lane, limit, history + index * limit * 10);
   }
+  observe_passes(game, viewer, count, lane, limit,
+                 pass_history ? pass_history + index * limit : nullptr,
+                 pass_remaining ? pass_remaining + index * seats : nullptr);
 
   const auto *legal_rotation = board.rotation[(seats - acting) % seats];
   // 每个线程负责连续的一组起点，扫描后按起点、落点递增写入合法动作。
@@ -127,12 +171,17 @@ __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topol
   }
   int offset, total;
   Scan(scratch).ExclusiveSum(size, offset, total);
+  const int move_count = total;
+  const bool pass = can_pass(game);
+  total += pass;
+  int *actions = legal + index * width;
   if (lane == 0) {
     counts[index] = total;
     if (total > width)
       atomicOr(errors, 1);
+    if (pass && move_count < width)
+      actions[move_count] = cells * cells;
   }
-  int *actions = legal + index * width;
   for (int i = total + lane; i < width; i += threads)
     actions[i] = -1;
   for (int i = 0; i < sources; ++i) {
@@ -156,6 +205,8 @@ __global__ void step_positions(DeviceGame *games, const DeviceBoard *topology, c
   const DeviceBoard &board = *topology;
   const int action = actions[index];
   if (game.done && action == -1)
+    return;
+  if (try_pass(game, board, action))
     return;
   if (game.done || action < 0 || action >= cells * cells) {
     atomicOr(errors, 2);
