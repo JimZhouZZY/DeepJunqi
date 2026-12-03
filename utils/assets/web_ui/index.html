@@ -39,16 +39,15 @@
               ></span>
               <span id="turn">正在加载棋盘…</span>
             </div>
-            <span class="muted" id="board-view" hidden></span>
             <label id="perspective-label" class="muted perspective" hidden
               >视角
               <select id="perspective" aria-label="棋盘视角">
-                <option value="public">公开视角</option>
                 <option value="actor" selected>跟随行棋方</option>
-                <option value="0">北方</option>
-                <option value="1">东方</option>
-                <option value="2">南方</option>
-                <option value="3">西方</option>
+                <option value="0">橙色</option>
+                <option value="3">紫色</option>
+                <option value="2">绿色</option>
+                <option value="1">蓝色</option>
+                <option value="public">公开视角</option>
                 <option value="referee">查看全部棋子</option>
               </select>
             </label>
@@ -58,6 +57,30 @@
               <canvas id="map" width="1200" height="1200" aria-hidden="true"></canvas>
               <div id="cells" class="cell-layer"></div>
               <canvas id="candidate-map" width="1200" height="1200" aria-hidden="true"></canvas>
+              <section
+                class="move-report"
+                id="move-report"
+                role="dialog"
+                aria-labelledby="move-report-title"
+                hidden
+              >
+                <div class="section-head">
+                  <h3 id="move-report-title"></h3>
+                  <button
+                    id="cancel-move-report"
+                    type="button"
+                    class="text-button report-close"
+                    aria-label="关闭录入菜单"
+                  >
+                    ×
+                  </button>
+                </div>
+                <p id="report-flag-guide" class="muted" hidden>
+                  对照线上翻旗的位置，选带旗标的大本营。
+                </p>
+                <div id="report-choices" class="report-choices"></div>
+                <p id="report-error" class="error" role="alert" hidden></p>
+              </section>
             </div>
           </div>
           <div class="board-controls">
@@ -91,7 +114,11 @@
                 <button id="next" type="button" disabled>
                   下一步 <span aria-hidden="true">→</span>
                 </button>
+                <button id="pass" type="button" hidden disabled>跳过</button>
+                <button id="resign" type="button" hidden disabled>投降</button>
                 <button id="undo" type="button" hidden disabled>悔棋</button>
+                <button id="supplement-flag" type="button" hidden>补录亮旗</button>
+                <button id="supplement-result" type="button" hidden>补录退场或终局</button>
               </div>
               <label id="speed-label" class="speed muted"
                 >速度
@@ -140,7 +167,7 @@
                   ><span class="seat-dots" aria-hidden="true"
                     ><i class="dot" data-seat="0"></i><i class="dot" data-seat="2"></i
                   ></span>
-                  北南</span
+                  橙绿队</span
                 ><strong id="team-a">—</strong>
               </div>
               <div class="team" id="team-b-display">
@@ -148,7 +175,7 @@
                   ><span class="seat-dots" aria-hidden="true"
                     ><i class="dot" data-seat="1"></i><i class="dot" data-seat="3"></i
                   ></span>
-                  东西</span
+                  紫蓝队</span
                 ><strong id="team-b">—</strong>
               </div>
             </div>
@@ -233,21 +260,21 @@
           </select></label
         >
         <label id="seat-label"
-          >我的席位
+          >我的颜色
           <select id="seat">
-            <option value="0">北方</option>
-            <option value="1">东方</option>
-            <option value="2" selected>南方</option>
-            <option value="3">西方</option>
+            <option value="0" selected>橙色</option>
+            <option value="3">紫色</option>
+            <option value="2">绿色</option>
+            <option value="1">蓝色</option>
           </select></label
         >
-        <label id="first-seat-label" hidden>
-          首手
+        <label>
+          先手颜色
           <select id="first-seat">
-            <option value="0">北方</option>
-            <option value="1">东方</option>
-            <option value="2" selected>南方</option>
-            <option value="3">西方</option>
+            <option value="0" selected>橙色</option>
+            <option value="3">紫色</option>
+            <option value="2">绿色</option>
+            <option value="1">蓝色</option>
           </select>
         </label>
         <label>
@@ -258,11 +285,11 @@
           </select>
         </label>
         <label id="north-south-label">
-          <span id="north-south-caption">北南队模型</span>
+          <span id="north-south-caption">橙绿队模型</span>
           <select id="north-south" required></select>
         </label>
         <label id="east-west-label">
-          <span id="east-west-caption">东西队模型</span>
+          <span id="east-west-caption">紫蓝队模型</span>
           <select id="east-west" required></select>
         </label>
         <label id="temperature-label"
@@ -328,48 +355,6 @@
         </div>
         <p class="error" id="setup-error" role="alert" hidden></p>
         <button class="primary start" id="start" type="submit">开始对局</button>
-      </form>
-    </dialog>
-    <dialog id="move-report" aria-labelledby="move-report-title">
-      <form id="move-report-form" class="setup-form">
-        <div class="section-head">
-          <h2 id="move-report-title">记录线上走子</h2>
-          <button id="cancel-move-report" type="button" class="text-button">取消</button>
-        </div>
-        <p id="report-route" class="report-route"></p>
-        <p id="report-quiet" class="muted" hidden>未交战</p>
-        <label id="report-outcome-label">
-          碰子结果
-          <select id="report-outcome" required>
-            <option value="" disabled selected>选择线上战果</option>
-            <option value="1">进攻方存活</option>
-            <option value="2">防守方存活</option>
-            <option value="3">双方同归于尽</option>
-          </select>
-        </label>
-        <div class="report-details" id="report-collision" hidden>
-          <label id="report-capture-label" hidden>
-            <input id="report-capture" type="checkbox" /> 夺取防守方军旗
-          </label>
-          <div id="report-flags" class="report-flags"></div>
-        </div>
-        <details id="report-extra">
-          <summary>无棋可走退场或终局</summary>
-          <fieldset class="report-eliminations" id="report-eliminations">
-            <legend>无合法走法的退场席位</legend>
-          </fieldset>
-          <label class="report-winner">
-            线上终局
-            <select id="report-winner">
-              <option value="">按已录入结果推断</option>
-              <option value="-1">和棋</option>
-              <option value="0">北南队胜</option>
-              <option value="1">东西队胜</option>
-            </select>
-          </label>
-        </details>
-        <p id="report-error" class="error" role="alert" hidden></p>
-        <button class="primary start" id="submit-move-report" type="submit">确认记录</button>
       </form>
     </dialog>
     <dialog id="scenario-picker" aria-labelledby="scenario-picker-title">

@@ -165,15 +165,18 @@ PublicPosition public_position(std::span<const std::int16_t, kCells * kCellFeatu
       break;
     }
     const int src = event[1], dst = event[2];
-    if (src < 0 || src >= kCells || dst < 0 || dst >= kCells || previous[dst] < 0 ||
-        previous[src] >= 0) {
+    const bool pass = src == -1 && dst == -1;
+    if (!pass && (src < 0 || src >= kCells || dst < 0 || dst >= kCells || previous[dst] < 0 ||
+                  previous[src] >= 0)) {
       break;
     }
     if (event[0] == 0) {
       position.own_positions.push_back(previous);
     }
-    previous[src] = previous[dst];
-    previous[dst] = -1;
+    if (!pass) {
+      previous[src] = previous[dst];
+      previous[dst] = -1;
+    }
   }
   return position;
 }
