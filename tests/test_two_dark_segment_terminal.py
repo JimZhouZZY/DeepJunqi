@@ -101,3 +101,21 @@ def test_frozen_opponent_can_end_an_empty_segment_without_linking_reset_game():
   assert merged["td_game_done"].tolist() == [True, False]
   assert merged["td_trajectories"][0] != merged["td_trajectories"][1]
   torch.testing.assert_close(_targets(merged), torch.tensor([[1.0, 0.0, 0.0], [0.2, 0.5, 0.3]]))
+
+
+@pytest.mark.parametrize(
+  "frozen_seat,winner,games,wins,draws",
+  [(1, 1, 1, 1, 0), (1, 0, 1, 0, 0), (1, -1, 1, 0, 1), (-1, 1, 0, 0, 0)],
+)
+def test_opponent_stats_count_each_finished_game_once(frozen_seat, winner, games, wins, draws):
+  batch = ScriptedBatch(first=1, winner=winner, length=3)
+  config = SimpleNamespace(max_plies=2, train_every_per_player=1)
+  model = torch.nn.Identity()
+  opponent = model if frozen_seat >= 0 else None
+
+  # 三段依次覆盖尚未结束、本段首手终局、再次读到同一终局。
+  for update, expected in enumerate([(0, 0, 0), (games, wins, draws), (0, 0, 0)]):
+    _, _, _, stats, _ = move_train.collect_segment(
+      model, opponent, batch, config, "cpu", batch.first, torch.tensor([frozen_seat]), update
+    )
+    assert (stats["opponent_games"], stats["opponent_wins"], stats["opponent_draws"]) == expected
