@@ -164,7 +164,7 @@ def load_rollout_library(path, prefix):
   }
   if prefix == "junqi_two_cuda_":
     symbols["reset_at"] = (_I, [_P, _P, _P, _P, _P, _I, _P])
-  else:
+  elif prefix == "junqi_cuda_":
     optional = {
       "initialize_with_pass": symbols["initialize"],
       "read_with_pass": (_I, [*symbols["read"][1], _P, _P, _P]),
