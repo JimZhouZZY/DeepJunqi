@@ -125,7 +125,7 @@ def reconcile_metrics(path, update):
 
 
 @contextmanager
-def _lock_training_output(output, resume):
+def _lock_training_output(output, resume, fork):
   output.mkdir(parents=True, exist_ok=True)
   with (output / ".train.lock").open("a") as lock:
     try:
@@ -143,6 +143,8 @@ def _lock_training_output(output, resume):
 
     latest = output / "latest.pt"
     metrics = output / "metrics.jsonl"
+    if fork and any(path.name != ".train.lock" for path in output.iterdir()):
+      raise ValueError("fork-opponent requires a new empty output directory")
     if latest.exists() or latest.is_symlink():
       if resume is None or Path(resume).resolve() != latest.resolve():
         raise ValueError(
@@ -150,11 +152,17 @@ def _lock_training_output(output, resume):
         )
     elif metrics.exists() and metrics.stat().st_size:
       raise ValueError("output contains training metrics without latest.pt; choose a new directory")
+    elif any(output.glob("checkpoint_*.pt")):
+      raise ValueError("output contains snapshots without latest.pt; choose a new directory")
+    elif (output / "initial.pt").exists() and (
+      resume is None or Path(resume).resolve() != (output / "initial.pt").resolve()
+    ):
+      raise ValueError("output contains initial.pt; resume it or choose a new directory")
     yield
 
 
 @contextmanager
-def training_output(output, resume=None):
+def training_output(output, resume=None, *, fork=False):
   """启动时只由主进程锁定目录和检查断点，所有进程共享校验结果。"""
   import torch.distributed as dist
 
@@ -163,7 +171,7 @@ def training_output(output, resume=None):
     error = [None]
     if not distributed or dist.get_rank() == 0:
       try:
-        stack.enter_context(_lock_training_output(output, resume))
+        stack.enter_context(_lock_training_output(output, resume, fork))
       except (OSError, ValueError) as exception:
         error[0] = str(exception)
     if distributed:

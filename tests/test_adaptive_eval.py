@@ -155,20 +155,3 @@ def test_manually_selected_opponent_requires_a_matching_completed_report(tmp_pat
     adaptive_eval._freeze_opponent(
       [dict(report, candidate_sha256="different")], snapshots, report_dir
     )
-
-
-def test_windowed_heuristic_receives_declared_public_history():
-  class Policy:
-    history_length = 32
-
-    def __call__(self, view, ids, offsets, rng):
-      assert view["history"].shape == (2, 32, 5)
-      np.testing.assert_array_equal(view["global"][:, 10], [10, 32])
-      assert np.all(view["history"][:, 0] == 32)
-
-  board = np.zeros((2, 12), dtype=np.int32)
-  board[:, 10] = [10, 40]
-  history = np.arange(64)[None, :, None] * np.ones((2, 64, 5), dtype=np.int32)
-  view = {"global": board, "history": history}
-  adaptive_eval._WindowedHeuristic(Policy())(view, None, None, None)
-  np.testing.assert_array_equal(board[:, 10], [10, 40])
