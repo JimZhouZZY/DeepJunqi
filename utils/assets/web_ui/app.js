@@ -85,6 +85,18 @@ function unpack(action) {
   return [Math.floor(action / points.length), action % points.length];
 }
 
+function isPassAction(action) {
+  return action === config.pass_action;
+}
+
+function moveLabel(action, frame) {
+  if (isPassAction(action)) {
+    return frame.pass_remaining?.[frame.turn] === 1 ? "跳过（退场）" : "跳过";
+  }
+  const [src, dst] = unpack(action);
+  return coordinates(src) + " → " + coordinates(dst);
+}
+
 function error(message = "") {
   el("error").hidden = !message;
   el("error").textContent = message;
@@ -558,7 +570,8 @@ function overlayMoves() {
   const frame = frames[viewedPly];
   if (frame.done || !hasPrivateView(frame) || (!frame.perspectives && frame.turn !== frame.seat))
     return [];
-  return analyses.get(viewedPly)?.moves?.slice(0, moveCount) ?? [];
+  const moves = analyses.get(viewedPly)?.moves ?? [];
+  return moves.filter(({ action }) => !isPassAction(action)).slice(0, moveCount);
 }
 
 function candidateStrength(probability) {
@@ -588,7 +601,9 @@ function visibleSupport(frame, index) {
 
 function chooseMove(action) {
   if (!canMove() || busy || !current.legal.includes(action)) return;
-  if (current.mode === "external") {
+  if (isPassAction(action)) {
+    apply("pass");
+  } else if (current.mode === "external") {
     const [, dst] = unpack(action);
     if (current.cells[dst][1] < 0) apply("move", { action, outcome: 0 });
     else chooseCombat(action, dst);
@@ -606,7 +621,7 @@ function selectCell(index) {
       chooseMove(action);
       return;
     }
-    const isSource = current.legal.some((id) => unpack(id)[0] === index);
+    const isSource = current.legal.some((id) => !isPassAction(id) && unpack(id)[0] === index);
     selected = isSource && selected !== index ? index : -1;
   }
   inspected = frame.cells[index][1] >= 0 ? index : -1;
@@ -618,7 +633,7 @@ function selectCell(index) {
 
 function renderBoard() {
   const frame = frames[viewedPly];
-  const sourceMoves = canMove() ? current.legal : [];
+  const sourceMoves = canMove() ? current.legal.filter((id) => !isPassAction(id)) : [];
   const sources = new Set(sourceMoves.map((id) => unpack(id)[0]));
   const destinations = new Set(
     sourceMoves
@@ -629,7 +644,8 @@ function renderBoard() {
   const moves = overlayMoves();
   const analysis = hasPrivateView(frame) ? analyses.get(viewedPly) : undefined;
   const analysisMoves = analysis?.moves ?? [];
-  const candidate = preview ?? pinned;
+  const previewed = preview ?? pinned;
+  const candidate = isPassAction(previewed) ? null : previewed;
   const [origin, destination] = candidate === null ? [] : unpack(candidate);
   const shown = moves.slice();
   const expected =
@@ -752,9 +768,14 @@ function renderControls() {
     : live && (!watching || busy || frame.done || playingNow);
   const pass = el("pass");
   const remaining = frame.pass_remaining?.[turn] ?? 0;
-  pass.hidden = !external || !config.pass_limit || !live || frame.done;
-  pass.disabled = pass.hidden || busy || !remaining;
-  pass.textContent = remaining ? "跳过（剩 " + remaining + " 次）" : "跳过（已用完）";
+  pass.hidden = !playerTurn || !config.pass_limit || !frame.pass_remaining;
+  const canPass = config.pass_action == null || frame.legal.includes(config.pass_action);
+  pass.disabled = pass.hidden || busy || !remaining || !canPass;
+  pass.textContent = remaining > 1
+    ? "跳过（剩 " + remaining + " 次）"
+    : remaining === 1
+      ? "跳过（剩 1 次，退场）"
+      : "跳过（已用完）";
   const resign = el("resign");
   resign.hidden = !external || !config.resign_supported || !live || frame.done;
   resign.disabled = resign.hidden || busy;
@@ -799,7 +820,10 @@ function renderControls() {
 }
 
 function nonMoveLabel(frame, actor) {
-  return frame.elimination_reasons[actor] === "RESIGNED" ? "投降" : "跳过";
+  const reason = frame.elimination_reasons[actor];
+  if (reason === "RESIGNED") return "投降";
+  if (reason === "PASS_LIMIT") return "跳过 · 退场";
+  return "跳过";
 }
 
 function renderHistory() {
@@ -902,9 +926,8 @@ function renderScenario(metadata) {
   const expected = el("scenario-expected");
   expected.replaceChildren(
     ...metadata.expected_actions.map((action) => {
-      const [src, dst] = unpack(action);
       const button = marker(
-        coordinates(src) + " → " + coordinates(dst),
+        moveLabel(action, frames[target]),
         "在关键局面预览参考走法",
         () => {
           if (viewedPly !== target) seek(target);
@@ -1007,17 +1030,21 @@ function renderSetupQuiet() {
 }
 
 function policyButton(move, frame) {
-  const [src, dst] = unpack(move.action);
   const adoptable = canMove() && current.legal.includes(move.action);
   const button = document.createElement("button");
   button.type = "button";
   button.className = "policy-move";
   button.dataset.action = move.action;
   button.style.setProperty("--mass", percent(move.probability));
-  if (adoptable) button.title = current.mode === "external" ? "填写线上战果" : "采纳此走法";
-  else button.setAttribute("aria-pressed", String(pinned === move.action));
+  if (adoptable) {
+    button.title = current.mode === "external" && !isPassAction(move.action)
+      ? "填写线上战果"
+      : "采纳此走法";
+  } else {
+    button.setAttribute("aria-pressed", String(pinned === move.action));
+  }
   button.append(
-    span(coordinates(src) + " → " + coordinates(dst)),
+    span(moveLabel(move.action, frame)),
     span(roundedPercent(move.probability), "numbers"),
   );
   const showPreview = (action) => {

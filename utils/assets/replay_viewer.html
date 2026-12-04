@@ -683,7 +683,12 @@
         }
 
         function eventDetail(event) {
+          if (event.pass) return "跳过";
           return labelCell(event.src) + " → " + labelCell(event.dst);
+        }
+
+        function moveDetail(event) {
+          return event.pass ? "跳过" : eventDetail(event) + " · " + outcomes[event.outcome];
         }
 
         function stepButton(index, className) {
@@ -710,7 +715,7 @@
           button.append(span("num", String(index).padStart(3, "0")));
           if (event) {
             const actor = span("side-" + (event.actor % 2 ? "b" : "a"), seats[event.actor] + "方");
-            const detail = span("move-detail", eventDetail(event) + " · " + outcomes[event.outcome]);
+            const detail = span("move-detail", moveDetail(event));
             button.append(actor, detail);
           } else {
             button.append(span("move-detail", "布阵"));
@@ -852,7 +857,7 @@
         function drawMove(event) {
           context.setTransform(1, 0, 0, 1, 0, 0);
           context.drawImage(base, 0, 0);
-          if (!event) return;
+          if (!event || event.pass) return;
           context.setTransform(scale, 0, 0, scale, 0, 0);
           const from = points[event.src],
             to = points[event.dst];
@@ -923,8 +928,7 @@
             const [, actor, detail] = moves[index].children;
             const event = frames[index].event;
             actor.textContent = index <= limit ? seats[event.actor] + "方" : "";
-            detail.textContent =
-              index <= limit ? eventDetail(event) + " · " + outcomes[event.outcome] : "";
+            detail.textContent = index <= limit ? moveDetail(event) : "";
           }
           visibleLogEnd = limit;
         }
@@ -949,7 +953,7 @@
             : seats[frame.turn] + "方行棋";
           byId("turn-dot").dataset.team = frame.done ? frame.winner : frame.turn % 2;
           byId("outcome").textContent = event
-            ? seats[event.actor] + "方 · " + outcomes[event.outcome]
+            ? seats[event.actor] + "方 · " + (event.pass ? "跳过" : outcomes[event.outcome])
             : "开局布阵";
           const details = event ? [eventDetail(event)] : ["各方棋子就位"];
           if (event) {

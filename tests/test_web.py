@@ -11,7 +11,18 @@ from threading import Thread
 
 import numpy as np
 
-from junqi import CELLS, LAYOUT_SIZE, SEATS, Game, Outcome, board, judge, transform_action
+from junqi import (
+  CELLS,
+  LAYOUT_SIZE,
+  PASS_ACTION,
+  PASS_LIMIT,
+  SEATS,
+  Game,
+  Outcome,
+  board,
+  judge,
+  transform_action,
+)
 from junqi.agent import make_policy
 from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
 
@@ -151,6 +162,23 @@ class ScenarioTests(unittest.TestCase):
       with self.assertRaises(RequestError):
         self.app.scenario_analysis("opening", options)
 
+  def test_recorded_pass_requires_rule_flag_and_has_analysis(self):
+    record = {
+      **self.record,
+      "actions": [PASS_ACTION],
+      "metadata": {**self.record["metadata"], "expected_actions": [PASS_ACTION]},
+    }
+    with self.assertRaises(ValueError):
+      Scenario.from_record({**record, "allow_pass": False})
+    scenario = Scenario.from_record({**record, "allow_pass": True})
+    app = Workbench([("model-1", "测试策略", self.policy)], scenarios=[scenario])
+    before, after = app.scenario_frames("opening")["frames"]
+    self.assertEqual(after["history"][0][:4], [self.first, -1, -1, 0])
+    self.assertEqual(after["pass_remaining"][self.first], before["pass_remaining"][self.first] - 1)
+    result = app.scenario_analysis("opening", {"ply": 0, "model": "model-1"})
+    self.assertEqual(result["recorded_move"], result["expected_moves"][0])
+    self.assertEqual(result["recorded_move"]["action"], PASS_ACTION)
+
 
 class WebTests(unittest.TestCase):
   def test_strong_policy_supports_analysis_and_play_without_network_values(self):
@@ -168,7 +196,8 @@ class WebTests(unittest.TestCase):
       state = app.update(state["id"], "advance", {"ply": ply})
       self.assertEqual(state["ply"], ply + 1)
       event = state["history"][-1]
-      self.assertIn(event[1] * len(state["cells"]) + event[2], best)
+      action = PASS_ACTION if event[1] < 0 else event[1] * CELLS + event[2]
+      self.assertIn(action, best)
 
   def setUp(self):
     self.policy = RankedPolicy()
@@ -188,6 +217,37 @@ class WebTests(unittest.TestCase):
     session = self.app.get(state["id"])
     session.game = Game(73, first=first)
     return session, session.state()
+
+  def test_pass_is_playable_in_human_games_and_scored_in_model_games(self):
+    class PassPolicy:
+      def predict(self, view, actions, offsets):
+        logits = np.where(actions == PASS_ACTION, self.score, 0.0)
+        return actions[None, :], logits[None, :], None
+
+    policy = self.app.policies["model-1"] = PassPolicy()
+    options = {
+      "seat": 0,
+      "north_south": "model-1",
+      "east_west": "model-1",
+      "temperature": 0,
+    }
+    human = self.app.create({**options, "mode": "human"})
+    self.assertIn(PASS_ACTION, human["legal"])
+    played = self.app.update(human["id"], "move", {"ply": 0, "action": PASS_ACTION})
+    self.assertEqual(played["history"][0][:4], [0, -1, -1, 0])
+    self.assertEqual(played["pass_remaining"], [PASS_LIMIT - 1] + [PASS_LIMIT] * (SEATS - 1))
+    with self.assertRaises(RequestError):
+      self.app.update(human["id"], "pass", {"ply": 1})
+
+    policy.score = -5.0
+    watch = self.app.create({**options, "mode": "watch"})
+    analysis = self.app.update(watch["id"], "analysis", {"ply": 0})
+    self.assertEqual(analysis["moves"][-1]["action"], PASS_ACTION)
+    self.assertGreater(analysis["moves"][-1]["probability"], 0)
+    policy.score = 5.0
+    watch = self.app.create({**options, "mode": "watch"})
+    next_state = self.app.update(watch["id"], "advance", {"ply": 0})
+    self.assertEqual(next_state["history"][0][:4], [0, -1, -1, 0])
 
   def test_human_only_receives_own_view_and_legal_actions_on_turn(self):
     session, state = self.create("human")
@@ -434,7 +494,9 @@ class ExternalTests(unittest.TestCase):
     )
 
   def quiet_report(self, state):
-    action = next(a for a in state["legal"] if state["cells"][a % CELLS][1] == -1)
+    action = next(
+      a for a in state["legal"] if a != PASS_ACTION and state["cells"][a % CELLS][1] == -1
+    )
     return {
       "ply": state["ply"],
       "action": action,
@@ -456,7 +518,7 @@ class ExternalTests(unittest.TestCase):
     self.assertTrue(np.all(cells[cells[:, 1] != self.seat, 2] == -1))
     self.assertNotIn("perspectives", opening)
     self.assertNotIn("layouts", opening)
-    reference = judge.game_from_layouts(layouts, first=self.seat, direction=-1)
+    reference = judge.game_from_layouts(layouts, first=self.seat, direction=-1, allow_pass=True)
     self.assertEqual(set(opening["legal"]), set(reference.legal_actions()))
 
     analysis = self.app.update(game_id, "analysis", {"ply": 0})
@@ -512,33 +574,45 @@ class ExternalTests(unittest.TestCase):
   def test_external_pass_limit_is_per_color_and_undo_restores_it(self):
     opening = self.create(judge.random_layouts(73)[self.seat].tolist(), self.seat, direction=-1)
     game_id = opening["id"]
-    self.assertEqual(self.app.config["pass_limit"], 5)
-    remaining = [5] * SEATS
+    self.assertEqual(self.app.config["pass_limit"], PASS_LIMIT)
+    self.assertEqual(self.app.config["pass_action"], PASS_ACTION)
+    self.assertEqual(
+      self.app.update(game_id, "move-options", {"ply": 0, "action": PASS_ACTION}), {"options": []}
+    )
+    self.app.update(game_id, "pass", {"ply": 0})
+    ended = self.app.update(game_id, "amend", {"ply": 1, "winner": -1})
+    self.assertEqual((ended["ply"], ended["winner"]), (1, -1))
+    self.assertTrue(ended["done"])
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
+    remaining = [PASS_LIMIT] * SEATS
+    alive = [True] * SEATS
     states = [opening]
-    for ply in range(5 * SEATS):
+    for ply in range((PASS_LIMIT - 1) * SEATS + 3):
       actor = (self.seat - ply) % SEATS
       remaining[actor] -= 1
       state = self.app.update(game_id, "pass", {"ply": ply})
       self.assertEqual(state["history"][0][:4], [actor, -1, -1, 0])
-      self.assertEqual(state["cells"], opening["cells"])
+      if remaining[actor] == 0:
+        alive[actor] = False
+        self.assertEqual(state["elimination_reasons"][actor], "PASS_LIMIT")
+        self.assertEqual(state["history"][0][8], 1 << actor)
+      self.assertEqual(state["alive"], alive)
       self.assertEqual(
-        (state["ply"], state["quiet"], state["turn"]), (ply + 1, ply + 1, (actor - 1) % SEATS)
+        [cell[1] for cell in state["cells"]],
+        [cell[1] if cell[1] >= 0 and alive[cell[1]] else -1 for cell in opening["cells"]],
       )
+      self.assertEqual((state["ply"], state["quiet"]), (ply + 1, ply + 1))
+      if not state["done"]:
+        self.assertEqual(state["turn"], (actor - 1) % SEATS)
       self.assertEqual(state["pass_remaining"], remaining)
       states.append(state)
     exhausted = states[-1]
+    self.assertTrue(exhausted["done"])
+    self.assertEqual(exhausted["winner"], 1)
     with self.assertRaises(RequestError) as refused:
       self.app.update(game_id, "pass", {"ply": exhausted["ply"]})
     self.assertEqual(refused.exception.status, 409)
     self.assertEqual(self.app.get(game_id).state(), exhausted)
-    self.assertTrue(self.app.update(game_id, "analysis", {"ply": exhausted["ply"]})["moves"])
-    ordinary = self.app.update(game_id, "move", self.quiet_report(exhausted))
-    self.assertEqual(ordinary["pass_remaining"], remaining)
-    self.assertEqual(self.app.update(game_id, "undo", {"ply": ordinary["ply"]}), exhausted)
-
-    ended = self.app.update(game_id, "amend", {"ply": exhausted["ply"], "winner": -1})
-    self.assertTrue(ended["done"])
-    self.assertEqual(ended["ply"], exhausted["ply"])
     previous = self.app.update(game_id, "undo", {"ply": exhausted["ply"]})
     self.assertEqual(previous, states[-2])
     self.assertEqual(self.app.update(game_id, "pass", {"ply": previous["ply"]}), exhausted)
@@ -592,6 +666,8 @@ class ExternalTests(unittest.TestCase):
     seats = [mirror[30 * seat] // 30 for seat in range(SEATS)]
 
     def mirror_action(action):
+      if action == PASS_ACTION:
+        return action
       src, dst = divmod(action, CELLS)
       return mirror[src] * CELLS + mirror[dst]
 
@@ -783,7 +859,7 @@ class ExternalTests(unittest.TestCase):
   def test_public_referee_reports_reproduce_fixed_viewer_and_legal_moves(self):
     fixture = Path(__file__).with_name("fixtures") / "titan-railguard-repeat-attack.json"
     record = json.loads(fixture.read_text(encoding="utf-8"))
-    reference = judge.game_from_layouts(record["layouts"], first=record["first"])
+    reference = judge.game_from_layouts(record["layouts"], first=record["first"], allow_pass=True)
     state = self.create(record["layouts"][self.seat], record["first"])
     game_id = state["id"]
     outcomes = set()

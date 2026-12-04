@@ -152,6 +152,10 @@ py::dict encode_observation(const Game &game, Seat viewer, std::size_t limit, bo
   result["piece_support"] = copy_vector<std::uint16_t>(value.piece_support);
   result["capture_counts"] = copy_vector<std::uint8_t>(value.capture_counts);
   result["remaining_inventory"] = std::move(inventory);
+  if (game.allow_pass()) {
+    result["pass_history"] = copy_vector<std::int8_t>(value.pass_history);
+    result["pass_remaining"] = copy_vector<std::uint8_t>(value.pass_remaining);
+  }
   return result;
 }
 
@@ -167,6 +171,12 @@ py::dict observe_batch(const Batch &batch, std::size_t limit, bool canonical) {
   py::array_t<std::uint16_t> support({size, static_cast<py::ssize_t>(kCells)});
   py::array_t<std::uint8_t> capture_counts({size, static_cast<py::ssize_t>(kCells)});
   py::array_t<std::uint8_t> inventory({size, py::ssize_t(kSeats), py::ssize_t(kKindCount)});
+  std::optional<py::array_t<std::int8_t>> pass_history;
+  std::optional<py::array_t<std::uint8_t>> pass_remaining;
+  if (batch.allow_pass()) {
+    pass_history.emplace(py::array::ShapeContainer{size, py::ssize_t(limit)});
+    pass_remaining.emplace(py::array::ShapeContainer{size, py::ssize_t(kSeats)});
+  }
   for (py::ssize_t index = 0; index < size; ++index) {
     const auto &game = batch.games()[index];
     const auto viewer = observer(game);
@@ -180,6 +190,14 @@ py::dict observe_batch(const Batch &batch, std::size_t limit, bool canonical) {
     std::copy(value.capture_counts.begin(), value.capture_counts.end(),
               capture_counts.mutable_data(index));
     copy_remaining_inventory(game, viewer, canonical, inventory.mutable_data(index));
+    if (pass_remaining) {
+      std::copy(value.pass_remaining.begin(), value.pass_remaining.end(),
+                pass_remaining->mutable_data(index));
+      if (limit > 0) {
+        std::copy(value.pass_history.begin(), value.pass_history.end(),
+                  pass_history->mutable_data(index));
+      }
+    }
   }
   py::dict result;
   result["cells"] = std::move(cells);
@@ -188,6 +206,10 @@ py::dict observe_batch(const Batch &batch, std::size_t limit, bool canonical) {
   result["piece_support"] = std::move(support);
   result["capture_counts"] = std::move(capture_counts);
   result["remaining_inventory"] = std::move(inventory);
+  if (pass_remaining) {
+    result["pass_history"] = std::move(*pass_history);
+    result["pass_remaining"] = std::move(*pass_remaining);
+  }
   return result;
 }
 
@@ -223,9 +245,10 @@ LegalBatch batch_actions(const Batch &batch, bool canonical) {
 }
 
 py::array_t<bool> game_mask(const Game &game, bool canonical) {
-  py::array_t<bool> result(kCells * kCells);
+  const auto width = kCells * kCells + game.allow_pass();
+  py::array_t<bool> result(width);
   auto *values = result.mutable_data();
-  std::fill_n(values, kCells * kCells, false);
+  std::fill_n(values, width, false);
   for (auto action : game_actions(game, canonical)) {
     values[action] = true;
   }
@@ -235,10 +258,11 @@ py::array_t<bool> game_mask(const Game &game, bool canonical) {
 py::array_t<bool> batch_mask(const Batch &batch, bool canonical) {
   const auto actions = batch_actions(batch, canonical);
   const auto size = static_cast<py::ssize_t>(batch.games().size());
-  py::array_t<bool> result({size, static_cast<py::ssize_t>(kCells * kCells)});
+  const auto width = static_cast<py::ssize_t>(kCells * kCells + batch.allow_pass());
+  py::array_t<bool> result({size, width});
   for (py::ssize_t index = 0; index < size; ++index) {
     auto *values = result.mutable_data(index);
-    std::fill_n(values, kCells * kCells, false);
+    std::fill_n(values, width, false);
     for (auto offset = actions.offsets[index]; offset < actions.offsets[index + 1]; ++offset) {
       values[actions.ids[offset]] = true;
     }
@@ -413,6 +437,9 @@ py::dict snapshot(const Game &game) {
   result["first"] = game.first();
   result["ply"] = state.ply;
   result["quiet_plies"] = state.quiet_plies;
+  if (game.allow_pass()) {
+    result["pass_remaining"] = game.pass_remaining();
+  }
   return result;
 }
 
@@ -423,7 +450,7 @@ py::dict record(const Game &game) {
   std::vector<ActionId> actions;
   actions.reserve(game.history().size());
   for (const auto &event : game.history()) {
-    actions.push_back(action_id(event.move));
+    actions.push_back(event.passed ? kPassAction : action_id(event.move));
   }
   py::dict result;
   result["ruleset"] = kRuleset;
@@ -434,6 +461,9 @@ py::dict record(const Game &game) {
   result["actions"] = copy_vector<ActionId>(actions);
   if (game.direction() != 1) {
     result["direction"] = game.direction();
+  }
+  if (game.allow_pass()) {
+    result["allow_pass"] = true;
   }
   return result;
 }
@@ -452,6 +482,8 @@ PYBIND11_MODULE(junqi_four_dark, module) {
   module.attr("LAYOUT_SIZE") = kLayoutSize;
   module.attr("MAX_HISTORY") = kMaxHistory;
   module.attr("NO_ACTION") = kNoAction;
+  module.attr("PASS_ACTION") = kPassAction;
+  module.attr("PASS_LIMIT") = kPassLimit;
   // 保留 junqi 下可序列化的 IntEnum，枚举值直接取自裁判。
   using namespace py::literals;
   const auto int_enum = py::module_::import("enum").attr("IntEnum");
@@ -620,8 +652,9 @@ PYBIND11_MODULE(junqi_four_dark, module) {
   module.def(
     "decode_action",
     [](py::handle action) {
-      const auto move = decode_action(exact_integer<ActionId>(action));
-      return py::make_tuple(move.src, move.dst);
+      const auto id = exact_integer<ActionId>(action);
+      const auto move = id == kPassAction ? Move{} : decode_action(id);
+      return py::make_tuple(visible_cell(move.src), visible_cell(move.dst));
     },
     py::arg("action"));
   module.def(
@@ -656,19 +689,23 @@ PYBIND11_MODULE(junqi_four_dark, module) {
     py::arg("seat"), py::arg("prefix"));
 
   py::class_<Game>(module, "Game")
-    .def(py::init([](std::uint64_t seed, Seat first) { return Game::random(seed, first); }),
-         py::arg("seed") = 0, py::arg("first") = 0)
+    .def(py::init([](std::uint64_t seed, Seat first, py::handle allow_pass) {
+           return Game::random(seed, first, 1, exact_boolean(allow_pass, "allow_pass"));
+         }),
+         py::arg("seed") = 0, py::arg("first") = 0, py::kw_only(), py::arg("allow_pass") = false)
     .def(
       "reset",
       [](Game &game, std::uint64_t seed, Seat first) {
         if (game.is_reported()) {
           throw std::invalid_argument("recreate an external game with the observer's layout");
         }
-        game = Game::random(seed, first, game.direction());
+        game = Game::random(seed, first, game.direction(), game.allow_pass());
       },
       py::arg("seed"), py::arg("first") = 0)
     .def_property_readonly("turn", [](const Game &game) { return visible_seat(game.turn()); })
     .def_property_readonly("direction", &Game::direction)
+    .def_property_readonly("allow_pass", &Game::allow_pass)
+    .def_property_readonly("pass_remaining", &Game::pass_remaining)
     .def_property_readonly("done", &Game::done)
     .def_property_readonly("winner", &Game::winner)
     .def_property_readonly("ply", &Game::ply)
@@ -703,8 +740,12 @@ PYBIND11_MODULE(junqi_four_dark, module) {
       py::arg("action"), py::arg("canonical") = false);
 
   py::class_<Batch>(module, "Batch")
-    .def(py::init<std::size_t, std::uint64_t>(), py::arg("size"), py::arg("seed") = 0)
+    .def(py::init([](std::size_t size, std::uint64_t seed, py::handle allow_pass) {
+           return Batch(size, seed, exact_boolean(allow_pass, "allow_pass"));
+         }),
+         py::arg("size"), py::arg("seed") = 0, py::kw_only(), py::arg("allow_pass") = false)
     .def("__len__", [](const Batch &batch) { return batch.games().size(); })
+    .def_property_readonly("allow_pass", &Batch::allow_pass)
     .def("reset", py::overload_cast<std::uint64_t>(&Batch::reset), py::arg("seed"))
     .def("reset_at", &Batch::reset_at, py::arg("index"), py::arg("seed"), py::arg("first") = 0)
     .def("observe", &observe_batch, py::arg("history_limit") = 40, py::arg("canonical") = false)
@@ -761,20 +802,23 @@ PYBIND11_MODULE(junqi_four_dark, module) {
   module.def(
     "_game_from_layouts",
     [](py::sequence layouts, Seat first, py::handle immediate_no_move_elimination,
-       py::handle direction, py::handle last_flag_draw) {
+       py::handle direction, py::handle last_flag_draw, py::handle allow_pass) {
       return Game(parse_layouts(layouts), first,
                   exact_boolean(immediate_no_move_elimination, "immediate_no_move_elimination"),
-                  exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"));
+                  exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"),
+                  exact_boolean(allow_pass, "allow_pass"));
     },
     py::arg("layouts"), py::arg("first") = 0, py::arg("immediate_no_move_elimination") = true,
-    py::kw_only(), py::arg("direction") = 1, py::arg("last_flag_draw") = true);
+    py::kw_only(), py::arg("direction") = 1, py::arg("last_flag_draw") = true,
+    py::arg("allow_pass") = false);
   module.def(
     "_reported_game",
-    [](py::sequence layout, Seat viewer, Seat first, py::handle direction) {
-      return Game::reported_game(parse_layout(layout), viewer, first,
-                                 exact_integer<int>(direction));
+    [](py::sequence layout, Seat viewer, Seat first, py::handle direction, py::handle allow_pass) {
+      return Game::reported_game(parse_layout(layout), viewer, first, exact_integer<int>(direction),
+                                 exact_boolean(allow_pass, "allow_pass"));
     },
-    py::arg("layout"), py::arg("viewer"), py::arg("first") = 0, py::arg("direction") = 1);
+    py::arg("layout"), py::arg("viewer"), py::arg("first") = 0, py::arg("direction") = 1,
+    py::kw_only(), py::arg("allow_pass") = false);
   module.def(
     "_reported_actions",
     [](const Game &game) { return copy_vector<ActionId>(game.reported_actions()); },
@@ -872,13 +916,15 @@ PYBIND11_MODULE(junqi_four_dark, module) {
   module.def(
     "_replay",
     [](py::sequence layouts, Seat first, py::iterable actions, std::string_view ruleset,
-       py::handle immediate_no_move_elimination, py::handle direction, py::handle last_flag_draw) {
+       py::handle immediate_no_move_elimination, py::handle direction, py::handle last_flag_draw,
+       py::handle allow_pass) {
       if (ruleset != kRuleset) {
         throw std::invalid_argument("unsupported replay ruleset");
       }
       Game game(parse_layouts(layouts), first,
                 exact_boolean(immediate_no_move_elimination, "immediate_no_move_elimination"),
-                exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"));
+                exact_integer<int>(direction), exact_boolean(last_flag_draw, "last_flag_draw"),
+                exact_boolean(allow_pass, "allow_pass"));
       for (auto action : actions) {
         game.step(exact_integer<ActionId>(action));
       }
@@ -886,5 +932,5 @@ PYBIND11_MODULE(junqi_four_dark, module) {
     },
     py::arg("layouts"), py::arg("first"), py::arg("actions"), py::arg("ruleset") = kRuleset,
     py::arg("immediate_no_move_elimination") = false, py::kw_only(), py::arg("direction") = 1,
-    py::arg("last_flag_draw") = false);
+    py::arg("last_flag_draw") = false, py::arg("allow_pass") = false);
 }

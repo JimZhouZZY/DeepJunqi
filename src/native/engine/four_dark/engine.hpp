@@ -17,6 +17,7 @@ inline constexpr Seat kNoSeat = 255;
 inline constexpr std::size_t kLayoutSize = 25;
 inline constexpr std::size_t kKindCount = 12;
 inline constexpr unsigned kQuietLimit = 70;
+inline constexpr std::uint8_t kPassLimit = 5;
 
 enum class Kind : std::uint8_t {
   Engineer,
@@ -41,6 +42,7 @@ using Layout = std::array<Kind, kLayoutSize>;
 using Layouts = std::array<Layout, kSeats>;
 using PieceSupport = std::array<std::uint16_t, kCells>;
 using CaptureCounts = std::array<std::uint8_t, kCells>;
+using PassRemaining = std::array<std::uint8_t, kSeats>;
 using SeatInventory = std::array<std::array<std::uint8_t, kKindCount>, kSeats>;
 inline constexpr SeatInventory kFullInventory{kInventory, kInventory, kInventory, kInventory};
 
@@ -49,6 +51,7 @@ void constrain_inventory(PieceSupport &support, std::span<const Cell> cells,
                          const std::array<std::uint8_t, kKindCount> &remaining = kInventory);
 using ActionId = std::int32_t;
 inline constexpr ActionId kNoAction = -1;
+inline constexpr ActionId kPassAction = kCells * kCells;
 
 struct Move {
   Cell src{kNoCell};
@@ -74,7 +77,14 @@ std::bitset<kCells> movement_destinations(std::span<const Piece, kCells> positio
                                           Piece mover, bool use_engineer = true);
 
 enum class TerminalReason : std::uint8_t { None, TeamEliminated, NoCollisionLimit, Reported };
-enum class EliminationReason : std::uint8_t { None, FlagCaptured, NoLegalMove, Unknown, Resigned };
+enum class EliminationReason : std::uint8_t {
+  None,
+  FlagCaptured,
+  NoLegalMove,
+  Unknown,
+  Resigned,
+  PassLimit
+};
 enum class ActionError : std::uint8_t {
   None,
   GameFinished,
@@ -108,6 +118,7 @@ struct State {
   std::bitset<kCells> moved{};
   std::bitset<kCells> known_engineer{};
   CaptureCounts capture_counts{};
+  PassRemaining pass_remaining{kPassLimit, kPassLimit, kPassLimit, kPassLimit};
   bool operator==(const State &) const = default;
 };
 
@@ -135,6 +146,7 @@ struct Event {
   std::uint8_t eliminated{};
   int winner{-1};
   bool done{};
+  bool passed{};
   auto operator<=>(const Event &) const = default;
 };
 
@@ -148,12 +160,14 @@ struct ReportedMoveOption {
 class Game {
 public:
   explicit Game(const Layouts &layouts, Seat first = 0, bool immediate_no_move_elimination = true,
-                int direction = 1, bool last_flag_draw = true);
-  static Game random(std::uint64_t seed, Seat first = 0, int direction = 1);
-  static Game reported_game(const Layout &layout, Seat viewer, Seat first, int direction);
+                int direction = 1, bool last_flag_draw = true, bool allow_pass = false);
+  static Game random(std::uint64_t seed, Seat first = 0, int direction = 1,
+                     bool allow_pass = false);
+  static Game reported_game(const Layout &layout, Seat viewer, Seat first, int direction,
+                            bool allow_pass = false);
   // Judge fixture for an arbitrary position. It has no prior event history.
   static Game from_position(const State &state, bool immediate_no_move_elimination = true,
-                            bool last_flag_draw = true);
+                            bool last_flag_draw = true, bool allow_pass = false);
 
   [[nodiscard]] Seat turn() const { return state_.turn; }
   [[nodiscard]] bool done() const { return state_.done; }
@@ -164,6 +178,8 @@ public:
     return immediate_no_move_elimination_;
   }
   [[nodiscard]] bool last_flag_draw() const { return last_flag_draw_; }
+  [[nodiscard]] bool allow_pass() const { return allow_pass_; }
+  [[nodiscard]] const PassRemaining &pass_remaining() const { return state_.pass_remaining; }
   [[nodiscard]] int direction() const { return direction_; }
   [[nodiscard]] bool is_reported() const { return reported_viewer_ != kNoSeat; }
   [[nodiscard]] const State &state() const { return state_; }
@@ -209,14 +225,19 @@ private:
                                          std::optional<int> winner,
                                          std::vector<Seat> *no_move_seats = nullptr) const;
   void validate_report(std::uint8_t no_move_eliminated, std::optional<int> winner) const;
+  [[nodiscard]] bool can_pass() const;
   void settle_reported_event(bool played_turn, std::uint8_t no_move_eliminated,
                              std::optional<int> winner, std::vector<Seat> *no_move_seats);
   void update_piece_support(const Event &event, bool engineer_move, Seat defender);
   void propagate_support(Seat owner);
-  void apply(Move move);
+  void apply(ActionId action);
+  void apply_move(Move move);
+  void apply_pass();
+  void consume_pass(Event &event);
   void settle_pieces(const Event &event, Piece attacker, bool reveal_engineer);
   void eliminate(Seat seat, EliminationReason reason, Event &event);
   void eliminate_immobile_seats(Event &event);
+  void eliminate_intrinsically_immobile_seats(Event &event);
   void settle_turn(Seat candidate, Event &event);
   [[nodiscard]] Seat next_seat(Seat seat) const;
   void advance(Seat candidate, Event &event);
@@ -238,6 +259,7 @@ private:
   int direction_{1};
   bool immediate_no_move_elimination_{true};
   bool last_flag_draw_{true};
+  bool allow_pass_{};
   std::array<Move, kSeats> move_witnesses_{};
   std::vector<Event> history_;
 };

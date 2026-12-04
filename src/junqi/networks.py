@@ -6,9 +6,31 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, RULESET, SEATS, board_adjacency, judge
+from . import (
+  CELLS,
+  KINDS,
+  LAYOUT_SIZE,
+  MAX_HISTORY,
+  PASS_ACTION,
+  PASS_LIMIT,
+  RULESET,
+  SEATS,
+  board_adjacency,
+  judge,
+)
 
 DEFAULT_ATARAXOS_HISTORY = 64
+
+
+def _score_pass(logits, legal_ids, pass_actions, remaining):
+  # 兼容旧权重的推理先验。额度充足时，跳过的权重至多是最佳走法的 1/100。
+  moves = (legal_ids >= 0) & ~pass_actions
+  best_move = logits.masked_fill(~moves, -torch.inf).amax(dim=1)
+  margin = (math.log(100 * PASS_LIMIT) - remaining[:, 0].float().clamp_min(1).log()).to(
+    logits.dtype
+  )
+  score = torch.where(moves.any(dim=1), best_move - margin, 0.0)
+  return torch.where(pass_actions, score[:, None], logits)
 
 
 # 轻量图网络：格点消息传递、公开历史与队伍价值。
@@ -134,6 +156,10 @@ class PolicyValueNet(nn.Module):
     cells, context = self._encode(observation)
     valid = legal_ids >= 0
     ids = legal_ids.long().clamp_min(0)
+    remaining = observation.get("pass_remaining")
+    if remaining is not None:
+      pass_actions = legal_ids == PASS_ACTION
+      ids = ids.masked_fill(pass_actions, 0)
     src = torch.div(ids, CELLS, rounding_mode="floor")
     dst = ids.remainder(CELLS)
     batch = torch.arange(ids.shape[0], device=ids.device)[:, None]
@@ -143,6 +169,8 @@ class PolicyValueNet(nn.Module):
     logits = logits + self.source_score(cells).squeeze(-1)[batch, src]
     logits = logits + self.target_score(cells).squeeze(-1)[batch, dst]
     logits = logits.masked_fill(~valid, -torch.inf)
+    if remaining is not None:
+      logits = _score_pass(logits, legal_ids, pass_actions, remaining)
     dummy = ~valid.any(dim=1, keepdim=True) & (torch.arange(ids.shape[1], device=ids.device) == 0)
     logits = logits.masked_fill(dummy, 0.0)
     return logits, self.value(context).squeeze(-1).tanh()
@@ -226,10 +254,17 @@ class AtaraxosMoveNet(nn.Module):
     tokens = self._encode(observation)
     cells = tokens[:, 1:]
     products = self.query(cells) @ self.key(cells).transpose(-2, -1)
-    logits = products.flatten(start_dim=1).gather(1, legal_ids.long().clamp_min(0))
+    ids = legal_ids.long().clamp_min(0)
+    remaining = observation.get("pass_remaining")
+    if remaining is not None:
+      pass_actions = legal_ids == PASS_ACTION
+      ids = ids.masked_fill(pass_actions, 0)
+    logits = products.flatten(start_dim=1).gather(1, ids)
     logits = logits / math.sqrt(self.width)
     valid = legal_ids >= 0
     logits = logits.masked_fill(~valid, -torch.inf)
+    if remaining is not None:
+      logits = _score_pass(logits, legal_ids, pass_actions, remaining)
     # A finished environment contributes the same finite dummy as PolicyValueNet.
     first_column = torch.arange(legal_ids.shape[1], device=legal_ids.device) == 0
     logits = logits.masked_fill(~valid.any(dim=1, keepdim=True) & first_column, 0.0)

@@ -48,8 +48,8 @@ def _frame(game):
   ]
   event = None
   if game.ply:
-    history = game.observe(history_limit=1)["history"]
-    actor, src, dst, outcome, *flags, eliminated, _ = history[-1].tolist()
+    observation = game.observe(history_limit=1)
+    actor, src, dst, outcome, *flags, eliminated, _ = observation["history"][-1].tolist()
     event = {
       "actor": actor,
       "src": src,
@@ -58,6 +58,8 @@ def _frame(game):
       "flags": flags,
       "eliminated": [seat for seat in range(SEATS) if eliminated & (1 << seat)],
     }
+    if "pass_history" in observation and observation["pass_history"][-1] >= 0:
+      event["pass"] = True
   return {
     "pieces": pieces,
     "flags": list(state["revealed_flags"]),
@@ -87,6 +89,9 @@ def build_replay(record):
   last_flag_draw = record.get("last_flag_draw", False)
   if type(last_flag_draw) is not bool:
     raise ValueError("last_flag_draw must be a boolean")
+  allow_pass = record.get("allow_pass", False)
+  if type(allow_pass) is not bool:
+    raise ValueError("allow_pass must be a boolean")
   actions = record["actions"]
   if not isinstance(actions, list):
     raise ValueError("actions must be a list of absolute action IDs")
@@ -111,6 +116,7 @@ def build_replay(record):
     immediate_no_move_elimination=immediate,
     direction=direction,
     last_flag_draw=last_flag_draw,
+    allow_pass=allow_pass,
   )
   frames = [_frame(game)]
   for ply, action in enumerate(actions, 1):

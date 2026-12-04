@@ -164,19 +164,20 @@ def load_rollout_library(path, prefix):
   }
   if prefix == "junqi_two_cuda_":
     symbols["reset_at"] = (_I, [_P, _P, _P, _P, _P, _I, _P])
+  elif prefix == "junqi_cuda_":
+    optional = {
+      "initialize_with_pass": symbols["initialize"],
+      "read_with_pass": (_I, [*symbols["read"][1], _P, _P, _P]),
+      "read_with_capture_counts": (_I, [*symbols["read"][1], _P]),
+      "history_capacity": (_I, []),
+    }
+    symbols.update(
+      (name, signature) for name, signature in optional.items() if hasattr(lib, prefix + name)
+    )
   for name, (result, args) in symbols.items():
     function = getattr(lib, prefix + name)
     function.restype = result
     function.argtypes = args
-  if prefix == "junqi_cuda_":
-    if hasattr(lib, prefix + "read_with_capture_counts"):
-      reader = getattr(lib, prefix + "read_with_capture_counts")
-      reader.restype = _I
-      reader.argtypes = [*symbols["read"][1], _P]
-    if hasattr(lib, prefix + "history_capacity"):
-      query = getattr(lib, prefix + "history_capacity")
-      query.restype = _I
-      query.argtypes = []
   return lib
 
 
@@ -229,6 +230,7 @@ class CudaBatch:
     device="cuda",
     library=None,
     ruleset=RULESET,
+    allow_pass=False,
   ):
     import torch
 
@@ -236,12 +238,16 @@ class CudaBatch:
     cells, self.seats = dimensions.cells, dimensions.seats
     self.ruleset = ruleset
     two = ruleset == two_dark.RULESET
+    if type(allow_pass) is not bool or (two and allow_pass):
+      raise ValueError("allow_pass must be a boolean and requires four-dark CUDA")
+    self.allow_pass = allow_pass
 
     layouts, first = _batch_openings(layouts, first, dimensions)
     self.size = len(layouts)
     if legal_width is None:
       legal_width = 512 if two else DEFAULT_LEGAL_WIDTH
-    if not 0 <= history_limit <= HISTORY_CAPACITY or not 1 <= legal_width <= cells * cells:
+    action_count = cells * cells + allow_pass
+    if not 0 <= history_limit <= HISTORY_CAPACITY or not 1 <= legal_width <= action_count:
       raise ValueError("history limit out of range or invalid legal width")
     device = torch.device(device)
     if device.type != "cuda":
@@ -261,7 +267,14 @@ class CudaBatch:
     if history_limit > (query() if query else 64):
       raise ValueError("history limit exceeds the loaded CUDA judge capacity")
     count_reader = getattr(self.lib, prefix + "read_with_capture_counts", None)
-    self._read = count_reader or getattr(self.lib, prefix + "read")
+    initialize = getattr(self.lib, prefix + "initialize")
+    if allow_pass:
+      initialize = getattr(self.lib, prefix + "initialize_with_pass", None)
+      self._read = getattr(self.lib, prefix + "read_with_pass", None)
+      if initialize is None or self._read is None:
+        raise ValueError("allow_pass requires a CUDA judge built with pass support")
+    else:
+      self._read = count_reader or getattr(self.lib, prefix + "read")
     self._step = getattr(self.lib, prefix + "step")
 
     board = np.zeros(getattr(self.lib, prefix + "board_size")(), dtype=np.uint8)
@@ -277,9 +290,16 @@ class CudaBatch:
       "global": torch.empty((self.size, 12), dtype=torch.int32, device=self.device),
       "piece_support": torch.empty((self.size, cells), dtype=torch.int32, device=self.device),
     }
-    if count_reader is not None:
+    if count_reader is not None or allow_pass:
       self.observation["capture_counts"] = torch.empty(
         (self.size, cells), dtype=torch.uint8, device=self.device
+      )
+    if allow_pass:
+      self.observation["pass_history"] = torch.empty(
+        (self.size, history_limit), dtype=torch.int8, device=self.device
+      )
+      self.observation["pass_remaining"] = torch.empty(
+        (self.size, self.seats), dtype=torch.uint8, device=self.device
       )
     self.legal = torch.empty((self.size, legal_width), dtype=torch.int32, device=self.device)
     self.counts = torch.empty(self.size, dtype=torch.int32, device=self.device)
@@ -287,7 +307,7 @@ class CudaBatch:
     device_first = self._upload(first)
     with torch.cuda.device(self.device):
       _check_status(
-        getattr(self.lib, prefix + "initialize")(
+        initialize(
           self.games.data_ptr(),
           self.board.data_ptr(),
           device_layouts.data_ptr(),
@@ -337,6 +357,11 @@ class CudaBatch:
           self.errors.data_ptr(),
           stream,
           *([obs["capture_counts"].data_ptr()] if "capture_counts" in obs else []),
+          *(
+            [obs["pass_history"].data_ptr(), obs["pass_remaining"].data_ptr()]
+            if self.allow_pass
+            else []
+          ),
         ),
         "observe and enumerate",
       )

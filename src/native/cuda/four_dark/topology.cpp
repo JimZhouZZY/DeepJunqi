@@ -9,6 +9,7 @@ namespace {
 static_assert(cells == junqi::kCells && seats == junqi::kSeats);
 static_assert(no_cell == junqi::kNoCell);
 static_assert(layout_size == junqi::kLayoutSize && kind_count == junqi::kKindCount);
+static_assert(DeviceGame::pass_limit == junqi::kPassLimit && cells * cells == junqi::kPassAction);
 
 template <std::size_t Capacity>
 bool append_cells(unsigned char (&storage)[Capacity], int &used,

@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from junqi import CELLS, SEATS, Outcome, board, judge, rail_paths
-from junqi.agent import four_dark_policy_inputs
+from junqi import CELLS, PASS_ACTION, PASS_LIMIT, SEATS, Game, Outcome, board, judge, rail_paths
+from junqi.agent import analyze_policy, four_dark_policy_inputs, make_move_network, make_policy
 
 
 def physical_reflection(topology, quarter_turns):
@@ -104,3 +104,44 @@ def test_policy_inputs_match_a_mirrored_clockwise_replay(standard_rules):
   assert counterclockwise.winner == 1 - clockwise.winner
   assert seen_seats == set(range(SEATS)) and seen_outcomes == set(Outcome)
   assert reveals_flag and eliminates_seat and captures
+
+
+def test_counterclockwise_pass_uses_the_same_action_and_rotates_public_history():
+  game = judge.game_from_layouts(judge.random_layouts(27), direction=-1, allow_pass=True)
+  game.step(PASS_ACTION, canonical=True)
+  view, actions, originals = four_dark_policy_inputs(game, 2)
+  assert actions[-1] == originals[-1] == PASS_ACTION
+  np.testing.assert_array_equal(view["pass_history"], [-1, 3])
+  np.testing.assert_array_equal(view["pass_remaining"], [PASS_LIMIT] * 3 + [PASS_LIMIT - 1])
+  assert view["history"][-1, :3].tolist() == [3, -1, -1]
+
+
+@pytest.mark.parametrize("architecture", ("graph", "ataraxos"))
+def test_unchanged_move_weights_can_score_and_play_pass(tmp_path, architecture):
+  import torch
+
+  config = {"architecture": architecture, "width": 16, "history_length": 2}
+  if architecture == "ataraxos":
+    config.update(depth=1, heads=2, use_capture_counts=True)
+  path = tmp_path / "old.pt"
+  net = make_move_network(**config)
+  torch.save({"model": net.state_dict(), "model_config": config}, path)
+  policy = make_policy(str(path), greedy=True)
+  new = Game(27, allow_pass=True)
+  new_view, actions, _ = four_dark_policy_inputs(new, 2)
+  old_view = {key: value for key, value in new_view.items() if not key.startswith("pass_")}
+  moves = actions[actions != PASS_ACTION]
+  _, original, original_value = policy.predict(old_view, moves, [0, len(moves)])
+  _, with_pass, new_value = policy.predict(new_view, actions, [0, len(actions)])
+  np.testing.assert_array_equal(actions, np.append(moves, PASS_ACTION))
+  np.testing.assert_array_equal(with_pass[:, :-1], original)
+  np.testing.assert_array_equal(new_value, original_value)
+  assert np.isfinite(with_pass[0, -1]) and with_pass[0, -1] < original.max()
+
+  forced = np.array([PASS_ACTION], dtype=np.int32)
+  for subject in (policy, *(make_policy(name) for name in ("random", "railguard", "strong"))):
+    _, probs, _ = analyze_policy(subject, new_view, forced, [0, 1])
+    np.testing.assert_array_equal(probs, [1.0])
+    batched_view = {field: values[None] for field, values in new_view.items()}
+    chosen = subject(batched_view, forced, np.array([0, 1]), np.random.default_rng(1))
+    assert int(chosen[0]) == PASS_ACTION

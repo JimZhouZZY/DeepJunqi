@@ -20,6 +20,7 @@ struct DeviceBoard : BoardTopology {
 };
 
 struct DeviceGame {
+  static constexpr int pass_limit = 5;
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];
   unsigned char capture_counts[cells], movable_witness[seats];
   unsigned short support[seats][cells];
@@ -27,4 +28,5 @@ struct DeviceGame {
   unsigned char alive[seats], revealed_flags[seats], turn, first, done;
   int winner, ply, quiet_plies;
   DeviceEvent events[history_capacity];
+  unsigned char allow_pass, passes[seats];
 };

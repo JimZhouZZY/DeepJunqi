@@ -19,6 +19,8 @@ from junqi import (
   CELLS,
   INVENTORY,
   LAYOUT_SIZE,
+  PASS_ACTION,
+  PASS_LIMIT,
   RULESET,
   SEATS,
   Game,
@@ -54,7 +56,6 @@ _MAX_BODY = 4096
 _TOP_MOVES = 10
 _QUIET_LIMIT = 70  # four-dark-v1
 _ORANGE_SEAT = 0
-_PASS_LIMIT = 5
 _EXTERNAL_PLAY = callable(judge.reported_move_options)
 
 
@@ -133,7 +134,6 @@ class MoveReport:
 
 @dataclass(frozen=True)
 class PassReport:
-  seat: int
   no_move_eliminated: int = 0
   winner: int | None = None
 
@@ -161,7 +161,7 @@ class ReportedOpening:
   direction: int
 
   def start(self):
-    return judge.reported_game(self.layout, self.seat, self.first, self.direction)
+    return judge.reported_game(self.layout, self.seat, self.first, self.direction, allow_pass=True)
 
 
 @dataclass(frozen=True)
@@ -173,6 +173,7 @@ class Scenario:
   immediate_no_move_elimination: bool = False
   direction: int = 1
   last_flag_draw: bool = False
+  allow_pass: bool = False
 
   @classmethod
   def from_record(cls, record):
@@ -184,6 +185,9 @@ class Scenario:
     last_flag_draw = record.get("last_flag_draw", False)
     if type(last_flag_draw) is not bool:
       raise ValueError("last_flag_draw must be a boolean")
+    allow_pass = record.get("allow_pass", False)
+    if type(allow_pass) is not bool:
+      raise ValueError("allow_pass must be a boolean")
     metadata = record.get("metadata")
     actions = record.get("actions")
     first = record.get("first")
@@ -218,11 +222,13 @@ class Scenario:
       immediate_no_move_elimination=immediate,
       direction=direction,
       last_flag_draw=last_flag_draw,
+      allow_pass=allow_pass,
     )
     expected = metadata.get("expected_actions", [])
+    action_limit = PASS_ACTION + int(allow_pass)
     for name, moves in (("actions", actions), ("expected_actions", expected)):
       if not isinstance(moves, list) or any(
-        type(action) is not int or not 0 <= action < CELLS**2 for action in moves
+        type(action) is not int or not 0 <= action < action_limit for action in moves
       ):
         raise ValueError(f"scenario {scenario_id} {name} must contain absolute move IDs")
     details["expected_actions"] = expected
@@ -249,6 +255,7 @@ class Scenario:
       immediate_no_move_elimination=self.immediate_no_move_elimination,
       direction=self.direction,
       last_flag_draw=self.last_flag_draw,
+      allow_pass=self.allow_pass,
     )
 
 
@@ -280,7 +287,6 @@ class Session:
   report_preview: tuple[int, list] | None = None
   last_flag_options: list = field(default_factory=list)
   last_no_move_seats: list = field(default_factory=list)
-  pass_remaining: list[int] = field(default_factory=lambda: [_PASS_LIMIT] * SEATS)
 
   def human_turn(self):
     return self.mode == "human" and self.game.turn == self.seat and not self.game.done
@@ -338,7 +344,8 @@ class Session:
     if external:
       state["report_flags"] = self.last_flag_options
       state["report_retire"] = self.last_no_move_seats
-      state["pass_remaining"] = self.pass_remaining.copy()
+    if self.game.allow_pass:
+      state["pass_remaining"] = self.game.pass_remaining
     state["cells"] = cells.tolist()
     return state
 
@@ -379,8 +386,6 @@ class Session:
   def report(self, move):
     self._commit_report(self.game, move)
     self.reports.append(move)
-    if isinstance(move, PassReport):
-      self.pass_remaining[move.seat] -= 1
 
   def _replay_reports(self, reports):
     game = self.reported_opening.start()
@@ -402,9 +407,7 @@ class Session:
     else:
       game = self._replay_reports(self.reports[:-2])
       self._commit_report(game, self.reports[-2])
-    undone = self.reports.pop()
-    if isinstance(undone, PassReport):
-      self.pass_remaining[undone.seat] += 1
+    self.reports.pop()
     self.report_preview = None
     self.decision = None
 
@@ -436,6 +439,10 @@ class Session:
   def analysis(self, policy, *, recorded_action=None, expected_actions=()):
     decision = self.predict(policy)
     game = self.game
+    displayed = decision.order[:_TOP_MOVES].tolist()
+    pass_index = np.flatnonzero(decision.actions == PASS_ACTION)
+    if pass_index.size and int(pass_index[0]) not in displayed:
+      displayed.append(int(pass_index[0]))
     result = {
       "ply": game.ply,
       "seat": game.turn,
@@ -447,7 +454,7 @@ class Session:
           "action": transform_action(int(decision.actions[index]), game.turn),
           "probability": float(decision.probabilities[index]),
         }
-        for index in decision.order[:_TOP_MOVES]
+        for index in displayed
       ],
     }
 
@@ -487,7 +494,8 @@ class Workbench:
       "deployment_cells": topology["deployment_cells"].tolist(),
       "kind_counts": list(INVENTORY),
       "external_play": _EXTERNAL_PLAY,
-      "pass_limit": _PASS_LIMIT if callable(judge.report_pass) else 0,
+      "pass_action": PASS_ACTION,
+      "pass_limit": PASS_LIMIT,
       "resign_supported": callable(judge.report_resign),
       "scenarios": [
         {key: item.metadata[key] for key in ("id", "title", "category", "target_ply")}
@@ -608,7 +616,9 @@ class Workbench:
       except (TypeError, ValueError, OverflowError) as error:
         raise RequestError("本席阵型无效，请检查棋子数量和布阵位置。") from error
     else:
-      game = judge.game_from_layouts(self.opening_layouts(rng), first=first, direction=direction)
+      game = judge.game_from_layouts(
+        self.opening_layouts(rng), first=first, direction=direction, allow_pass=True
+      )
     session = Session(
       token_hex(16),
       game,
@@ -676,14 +686,20 @@ class Workbench:
       return session.state()
     if game.done:
       raise RequestError("本局已结束。", HTTPStatus.CONFLICT)
-    if operation == "pass":
-      if not external:
-        raise RequestError("只有手动录入对局可记录跳过。", HTTPStatus.FORBIDDEN)
-      if not callable(judge.report_pass):
-        raise RequestError("请更新裁判以使用跳过。", HTTPStatus.SERVICE_UNAVAILABLE)
-      if not session.pass_remaining[game.turn]:
+    action = data.get("action")
+    selected_pass = operation == "move" and type(action) is int and action == PASS_ACTION
+    if operation == "pass" or selected_pass:
+      if not (external or session.human_turn()):
+        raise RequestError("当前不能手动跳过。", HTTPStatus.FORBIDDEN)
+      if not game.allow_pass or not game.pass_remaining[game.turn]:
         raise RequestError("当前颜色已用完本局的跳过次数。", HTTPStatus.CONFLICT)
-      session.report(PassReport(game.turn))
+      try:
+        if external:
+          session.report(PassReport())
+        else:
+          session.step(PASS_ACTION)
+      except ValueError as error:
+        raise RequestError("当前局面不能跳过。", HTTPStatus.CONFLICT) from error
       return session.state()
     if operation == "resign":
       if not external:
@@ -708,8 +724,7 @@ class Workbench:
     if operation in ("move", "move-options"):
       if not (external or human_turn):
         raise RequestError("当前轮到 AI 行棋。", HTTPStatus.CONFLICT)
-      action = data.get("action")
-      if type(action) is not int or not 0 <= action < CELLS**2:
+      if type(action) is not int or not 0 <= action <= PASS_ACTION:
         raise RequestError("走法编号无效。")
       if operation == "move-options":
         if not external:
