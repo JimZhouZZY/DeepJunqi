@@ -1605,6 +1605,73 @@ void reported_resignation() {
           "a current player's resignation must advance past dead seats in the game direction");
 }
 
+void pass_rules() {
+  auto state = fixture();
+  state.turn = 2;
+  state.board[84] = {2, Kind::Mine};
+  state.board[88] = {0, Kind::Platoon};
+  const auto legacy = Game::from_position(state);
+  require(!legacy.state().alive[2] && !legacy.is_legal(kPassAction),
+          "legacy rules must still remove a temporarily blocked seat");
+  auto game = Game::from_position(state, true, true, true);
+  require(game.turn() == 2 && game.legal_actions() == std::vector<ActionId>{kPassAction},
+          "blocking the only mobile piece must leave a pass as the sole legal action");
+  game.step(kPassAction);
+  require(game.turn() == 3 && game.ply() == 1 && game.state().quiet_plies == 1 &&
+            game.state().board == state.board && game.pass_remaining()[2] == 4,
+          "an ordinary pass must count once and leave all pieces in place");
+  const auto view = observe(game, 3, 2, true);
+  require(view.pass_history == std::vector<std::int8_t>{-1, 3} &&
+            view.pass_remaining == PassRemaining{5, 5, 5, 4} &&
+            view.history[kEventFeatures + 1] == -1 && view.history[kEventFeatures + 2] == -1 &&
+            view.history[kEventFeatures + 3] == int(Outcome::Quiet) &&
+            transform_action(kPassAction, 3) == kPassAction,
+          "pass quota and actor must rotate independently of pass coordinates and action ID");
+
+  state.board[89] = {2, Kind::Mine};
+  game = Game::from_position(state, true, true, true);
+  require(!game.state().alive[2] && game.turn() == 3 && game.ply() == 0,
+          "spare passes cannot save a seat with no intrinsically mobile piece");
+
+  state = fixture();
+  state.alive[2] = false;
+  state.board[86] = {};
+  state.board[89] = {};
+  state.pass_remaining[0] = 1;
+  state.quiet_plies = kQuietLimit - 1;
+  game = Game::from_position(state, true, true, true);
+  game.step(kPassAction);
+  require(game.done() && game.winner() == 1 && game.ply() == 1 && game.state().quiet_plies == 70 &&
+            game.pass_remaining()[0] == 0 && game.history().back().passed &&
+            game.history().back().eliminated == 1 &&
+            game.state().elimination_reasons[0] == EliminationReason::PassLimit,
+          "a fifth pass must settle team elimination before the coinciding quiet limit");
+
+  state = fixture();
+  state.alive[3] = false;
+  state.board[29] = {};
+  state.board[89] = {};
+  state.board[116] = {};
+  state.board[119] = {};
+  state.board[50] = {2, Kind::Mine};
+  state.board[55] = {2, Kind::Platoon};
+  state.board[51] = {0, Kind::Platoon};
+  game = Game::from_position(state, true, true, true);
+  game.step(id(51, 56));
+  require(game.done() && game.winner() == 0 && game.state().alive[2],
+          "a blocked intrinsically movable teammate must preserve the last-flag win");
+
+  auto reported = Game::reported_game(random_layouts(27)[0], 0, 0, -1, true);
+  for (int action = 0; action < 17; ++action) {
+    reported.report_pass();
+  }
+  require(reported.ply() == 17 && !reported.state().alive[0] && reported.turn() == 3 &&
+            reported.pass_remaining() == PassRemaining{0, 1, 1, 1} &&
+            reported.state().elimination_reasons[0] == EliminationReason::PassLimit &&
+            observe(reported, 0, 1).pass_history == std::vector<std::int8_t>{0},
+          "the fifth publicly recorded pass must remove the seat and retain its explicit actor");
+}
+
 void batch_isolation() {
   Batch batch(4, 3621);
   const auto legal = batch.legal_actions();
@@ -1678,6 +1745,7 @@ int main() {
     reported_move_options();
     reported_pass();
     reported_resignation();
+    pass_rules();
     batch_isolation();
     std::cout << "All native Junqi validation checks passed.\n";
   } catch (const std::exception &error) {

@@ -120,6 +120,114 @@ class TrainingTests(unittest.TestCase):
     )
     np.testing.assert_allclose(quiet, [0.68, 0.8, 0, 0.8], atol=1e-6)
 
+  def test_length_reward_decay_and_hard_limit(self):
+    plies = np.array([499, 500, 501, 650, 799, 800, 801])
+    config = Config(max_plies=800)
+    for base, expected in (
+      (1, [1, 1, 149 / 150, 0, -149 / 150, -1, -1]),
+      (0, [0, 0, 0, 0, 0, -1, -1]),
+      (-1, [-1] * len(plies)),
+      (-0.3, [-0.3, -0.3, -0.3, -0.3, -0.3, -1, -1]),
+    ):
+      with self.subTest(base=base):
+        values = move_train.length_adjusted_returns(
+          np.full(len(plies), base, dtype=np.float32), plies, config
+        )
+        np.testing.assert_allclose(values, expected, rtol=0, atol=1e-7)
+
+  def test_length_cutoff_overrides_same_ply_win_for_every_seat(self):
+    # Even a seat that last acted much earlier receives its team's real terminal reward.
+    config = Config(max_plies=800, quiet_draw_penalty=0.5)
+    finish = np.zeros((5, 12), dtype=np.int32)
+    finish[:, 2] = [725, 550, 760, 800, 800]
+    finish[:, 4] = [1, 1, 1, 0, 1]
+    finish[:, 5] = [0, -1, -1, -1, 1]
+    first = np.array([1, 0, 2, 3, 0])
+    legacy_winner, legacy_capped = move_train._terminal_results(finish, first, Config())
+    np.testing.assert_array_equal(legacy_winner, [1, -1, -1, -1, 1])
+    self.assertFalse(legacy_capped.any())
+    winner, capped = move_train._terminal_results(finish, first, config)
+    np.testing.assert_array_equal(capped, [False, False, False, True, True])
+    np.testing.assert_array_equal(winner, [1, -1, -1, -1, -1])
+
+    rollout = move_train.Rollout()
+    environments = np.arange(len(finish))
+    for seat in range(4):
+      rollout.add(
+        {},
+        np.zeros(len(finish), dtype=np.int32),
+        np.arange(len(finish) + 1),
+        environments,
+        np.full(len(finish), seat),
+        np.zeros(len(finish), dtype=np.int32),
+        np.zeros(len(finish), dtype=np.float32),
+        outcome_probs=np.tile(np.array([0, 1, 0, 0], dtype=np.float32), (len(finish), 1)),
+      )
+    rollout.finish(
+      winner,
+      np.array([0, 0, 0.6, 0, 0], dtype=np.float32),
+      finish_plies=finish[:, 2],
+      config=config,
+    )
+    expected = [[reward, 0, -0.3, -1, -1] for reward in (-1, -0.5, -1, -0.5)]
+    np.testing.assert_allclose(rollout.terminal_returns.reshape(4, -1), expected)
+    np.testing.assert_array_equal(rollout.targets.reshape(4, -1)[:, 1:], 0)
+    advantage, value, penalty = ataraxos_returns(rollout, config.quiet_draw_penalty)
+    np.testing.assert_allclose(advantage, rollout.terminal_returns)
+    np.testing.assert_array_equal(value, np.eye(3)[rollout.targets.astype(int) + 1])
+    np.testing.assert_allclose(penalty.reshape(4, -1)[:, 2:], [[0.6, 2, 2]] * 4)
+
+  def test_length_limited_cpu_training_can_resume_without_new_actions(self):
+    from argparse import Namespace
+
+    collect = move_train.collect
+
+    def check_rollout(*args, **kwargs):
+      rollout, stats = collect(*args, **kwargs)
+      self.assertTrue(np.all((0 <= rollout.ids) & (rollout.ids < CELLS * CELLS)))
+      np.testing.assert_array_equal(rollout.terminal_returns, -1)
+      return rollout, stats
+
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      output = Path(tmp)
+      args = Namespace(
+        output_dir=output,
+        resume=None,
+        updates=1,
+        max_seconds=None,
+        checkpoint_every=1,
+        device="cpu",
+        threads=1,
+        envs=2,
+        architecture="ataraxos",
+        width=8,
+        history_limit=4,
+        transformer_depth=1,
+        transformer_heads=2,
+        greedy_fraction=0.0,
+        quiet_draw_penalty=0.5,
+        quiet_draw_penalty_basis="remaining-pieces",
+        max_plies=4,
+        length_penalty_start=1,
+        minibatch=16,
+        seed=23,
+      )
+      with patch.object(move_train, "collect", side_effect=check_rollout) as collected:
+        run(args)
+        args.resume = output / "latest.pt"
+        args.max_plies = args.length_penalty_start = None
+        run(args)
+      self.assertEqual(collected.call_count, 2)
+      saved = checkpoint.read_checkpoint(args.resume)
+      self.assertEqual(saved["update"], 2)
+      self.assertEqual(saved["config"]["max_plies"], 4)
+      self.assertEqual(saved["config"]["length_penalty_start"], 1)
+      rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+      self.assertEqual([row["total_plies"] for row in rows], [8, 16])
+      for row in rows:
+        self.assertEqual((row["length_cutoffs"], row["draws"], row["quiet_draws"]), (2, 0, 0))
+        self.assertEqual(row["samples"], 8)
+
   def test_quiet_draw_training_checkpoint_can_resume_and_load_as_policy(self):
     from argparse import Namespace
 

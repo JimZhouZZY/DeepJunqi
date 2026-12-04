@@ -11,6 +11,7 @@ from . import (
   INVENTORY,
   KINDS,
   NO_ACTION,
+  PASS_ACTION,
   Kind,
   Outcome,
   Terrain,
@@ -166,7 +167,13 @@ def last_flag_mask(observation, legal):
   cells = observation["cells"][np.arange(len(legal))[:, None], legal % CELLS]
   one_enemy_left = observation["global"][:, 7:10:2].sum(axis=1) == 1
   enemy = (cells[:, :, 1] == 1) | (cells[:, :, 1] == 3)
-  return (legal >= 0) & enemy & (cells[:, :, 3] == Kind.FLAG) & one_enemy_left[:, None]
+  return (
+    (legal >= 0)
+    & (legal < PASS_ACTION)
+    & enemy
+    & (cells[:, :, 3] == Kind.FLAG)
+    & one_enemy_left[:, None]
+  )
 
 
 def _strategic_scores(observations, row, src, dst, kind, attack):
@@ -532,8 +539,7 @@ def _strong_scores(observations, ids, offsets):
   return scores
 
 
-def heuristic_scores(name, observations, ids, offsets):
-  """Return packed action scores for canonical, acting-seat observations."""
+def _board_move_scores(name, observations, ids, offsets):
   if name == "strong":
     return _strong_scores(observations, ids, offsets)
   if name not in ("greedy", "tactical", "strategic", "railguard"):
@@ -568,6 +574,26 @@ def heuristic_scores(name, observations, ids, offsets):
   # previous own move was made by the piece currently at the source.
   _penalize_reversals(score, observations, row, src, dst, (0.32 if name == "greedy" else 0.65))
   return score
+
+
+def heuristic_scores(name, observations, ids, offsets):
+  """Return packed action scores for canonical, acting-seat observations."""
+  if "pass_remaining" not in observations:
+    return _board_move_scores(name, observations, ids, offsets)
+
+  moves = ids != PASS_ACTION
+  scores = np.zeros(len(ids), dtype=np.float64)
+  if not moves.any():
+    return scores
+  skipped = np.concatenate(([0], np.cumsum(~moves)))
+  scores[moves] = _board_move_scores(name, observations, ids[moves], offsets - skipped[offsets])
+  # 启发式只分析有起终点的动作，无普通走法时由跳过延续棋局。
+  for begin, end in zip(offsets[:-1], offsets[1:]):
+    row_moves = moves[begin:end]
+    if row_moves.any():
+      row_scores = scores[begin:end]
+      row_scores[~row_moves] = row_scores[row_moves].max() - 1.0
+  return scores
 
 
 def choose_heuristic(name, observations, ids, offsets, rng):

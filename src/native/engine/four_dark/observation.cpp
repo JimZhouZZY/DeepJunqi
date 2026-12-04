@@ -188,8 +188,18 @@ PlayerView player_view(const Game &game, Seat viewer) {
 
   const auto &state = game.state();
   const auto &support = game.piece_support(viewer);
-  PlayerView result{{},        game.history(),    viewer,     state.turn,   game.first(),
-                    state.ply, state.quiet_plies, state.done, state.winner, state.alive};
+  PlayerView result{{},
+                    game.history(),
+                    viewer,
+                    state.turn,
+                    game.first(),
+                    state.ply,
+                    state.quiet_plies,
+                    state.done,
+                    state.winner,
+                    state.alive,
+                    game.allow_pass(),
+                    state.pass_remaining};
   for (Cell cell = 0; cell < kCells; ++cell) {
     const auto [owner, kind] = state.board[cell];
     if (owner == kNoSeat) {
@@ -250,7 +260,11 @@ Observation observe(const PlayerView &view, std::size_t history_limit, bool cano
 
   const auto count = std::min(history_limit, view.events.size());
   result.history.assign(history_limit * kEventFeatures, -1);
+  if (view.allow_pass) {
+    result.pass_history.assign(history_limit, -1);
+  }
   auto output = result.history.begin() + (history_limit - count) * kEventFeatures;
+  auto slot = history_limit - count;
   for (const auto &event : view.events.last(count)) {
     output[0] = static_cast<std::int16_t>(seat(event.actor));
     output[1] = static_cast<std::int16_t>(cell(event.move.src));
@@ -264,6 +278,10 @@ Observation observe(const PlayerView &view, std::size_t history_limit, bool cano
     }
     output[8] = static_cast<std::int16_t>(eliminated);
     output[9] = static_cast<std::int16_t>(team(event.winner));
+    if (view.allow_pass && event.passed) {
+      result.pass_history[slot] = static_cast<std::int8_t>(seat(event.actor));
+    }
+    ++slot;
     output += kEventFeatures;
   }
 
@@ -283,6 +301,9 @@ Observation observe(const PlayerView &view, std::size_t history_limit, bool cano
   };
   for (Seat s = 0; s < kSeats; ++s) {
     result.global[6 + seat(s)] = view.alive[s];
+    if (view.allow_pass) {
+      result.pass_remaining[seat(s)] = view.pass_remaining[s];
+    }
   }
   return result;
 }

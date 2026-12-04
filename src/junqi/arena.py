@@ -24,6 +24,7 @@ def play_game(
   first=0,
   north_south_setup=None,
   east_west_setup=None,
+  allow_pass=False,
 ):
   """Run each policy on only its acting seat's canonical view."""
   layout_rng = np.random.default_rng(layout_seed)
@@ -32,7 +33,7 @@ def play_game(
   for side, setup in enumerate((north_south_setup, east_west_setup)):
     if setup is not None:
       layouts[side::2] = setup.sample(layout_rng, 2)
-  game = judge.game_from_layouts(layouts, first=first)
+  game = judge.game_from_layouts(layouts, first=first, allow_pass=allow_pass)
   teams = (north_south, east_west)
   while not game.done:
     side = game.turn % 2
@@ -49,9 +50,17 @@ def play_game(
 
 
 def play_leg(
-  candidate, opponent, layouts, candidate_side, rng, *, diagnostics=None, max_quiet=None
+  candidate,
+  opponent,
+  layouts,
+  candidate_side,
+  rng,
+  *,
+  diagnostics=None,
+  max_quiet=None,
+  allow_pass=False,
 ):
-  batch = Batch(len(layouts))
+  batch = Batch(len(layouts), allow_pass=allow_pass)
   judge.reset_layouts(batch, layouts)
   first = np.arange(len(layouts)) % SEATS
   history = max(candidate.history_length, opponent.history_length)
@@ -135,6 +144,7 @@ def evaluate(
   opponent_setup=None,
   shared_setup=None,
   diagnostics=False,
+  allow_pass=False,
 ):
   """Swap sides and keep the absolute first seat fixed within each pair."""
   if pairs < 1 or batch_size < 1:
@@ -173,6 +183,7 @@ def evaluate(
         rng,
         diagnostics=report,
         max_quiet=max_quiet[begin:stop, side] if diagnostics else None,
+        allow_pass=allow_pass,
       )
 
   # 以整对对局为单位重采样，保留同阵型两盘之间的关联。
@@ -215,6 +226,8 @@ def evaluate(
       "quiet_limit_draws": report.quiet_limit_draws,
       "median_max_quiet_plies": float(np.median(max_quiet)),
     }
+  if allow_pass:
+    result["allow_pass"] = True
   return result
 
 
@@ -245,6 +258,7 @@ def evaluate_main(argv=None):
   parser.add_argument("--seed", type=int, default=420142)
   parser.add_argument("--device", default="cpu")
   parser.add_argument("--greedy", action="store_true", help="use argmax for checkpoints")
+  parser.add_argument("--allow-pass", action="store_true", help="enable four-dark pass rules")
   parser.add_argument(
     "--candidate-temperature",
     type=float,
@@ -315,6 +329,7 @@ def evaluate_main(argv=None):
       opponent_setup=opponent_setup,
       shared_setup=shared_setup,
       diagnostics=args.diagnostics,
+      allow_pass=args.allow_pass,
     )
     if args.candidate_setup or args.opponent_setup:
       result["candidate_setup"] = str(args.candidate_setup) if args.candidate_setup else None
@@ -370,6 +385,7 @@ def play_main(argv=None):
   parser.add_argument("--layout-seed", type=int, default=27)
   parser.add_argument("--move-seed", type=int, default=71)
   parser.add_argument("--first", type=int, choices=range(4), default=0)
+  parser.add_argument("--allow-pass", action="store_true", help="enable four-dark pass rules")
   parser.add_argument("--output", type=Path, required=True)
   args = parser.parse_args(argv)
 
@@ -399,6 +415,7 @@ def play_main(argv=None):
       first=args.first,
       north_south_setup=load_setup(args.north_south_setup),
       east_west_setup=load_setup(args.east_west_setup),
+      allow_pass=args.allow_pass,
     )
     record["metadata"] = {
       "title": "四暗军棋实战",

@@ -37,6 +37,11 @@ constexpr bool movable(Kind kind) {
   return kind_index(kind) <= kind_index(Kind::Marshal) || kind == Kind::Bomb;
 }
 
+bool movable_square(const Board &board, Cell source) {
+  return board.terrain[source] != Terrain::Headquarters &&
+         (!board.road[source].empty() || !board.rail[source].empty());
+}
+
 bool same_team(Seat a, Seat b) {
   return (a % 2) == (b % 2);
 }
@@ -221,8 +226,8 @@ std::string_view reason_code(TerminalReason reason) {
 }
 
 std::string_view reason_code(EliminationReason reason) {
-  constexpr std::array<std::string_view, 5> names{"NONE", "FLAG_CAPTURED", "NO_LEGAL_MOVE",
-                                                  "UNKNOWN", "RESIGNED"};
+  constexpr std::array<std::string_view, 6> names{"NONE",    "FLAG_CAPTURED", "NO_LEGAL_MOVE",
+                                                  "UNKNOWN", "RESIGNED",      "PASS_LIMIT"};
   return names.at(static_cast<std::size_t>(reason));
 }
 
@@ -264,6 +269,9 @@ Move decode_action(ActionId id) {
 }
 
 ActionId transform_action(ActionId id, int quarter_turns) {
+  if (id == kPassAction) {
+    return id;
+  }
   const auto move = decode_action(id);
   const auto &board = Board::get();
   return action_id({board.rotate(move.src, quarter_turns), board.rotate(move.dst, quarter_turns)});
@@ -332,10 +340,10 @@ Layouts random_layouts(std::uint64_t seed) {
 
 // 每席只拥有自己的真实等级；其他席位从合法部署候选开始推断。
 Game::Game(const Layouts &layouts, Seat first, bool immediate_no_move_elimination, int direction,
-           bool last_flag_draw)
+           bool last_flag_draw, bool allow_pass)
     : layouts_(layouts), first_(first), direction_(direction),
       immediate_no_move_elimination_(immediate_no_move_elimination),
-      last_flag_draw_(last_flag_draw) {
+      last_flag_draw_(last_flag_draw), allow_pass_(allow_pass) {
   validate_turn_order(first, direction);
   for (Seat seat = 0; seat < kSeats; ++seat) {
     deployment_remaining(seat, layouts[seat]);
@@ -348,11 +356,12 @@ Game::Game(const Layouts &layouts, Seat first, bool immediate_no_move_eliminatio
   settle_turn(first, opening);
 }
 
-Game Game::random(std::uint64_t seed, Seat first, int direction) {
-  return Game(random_layouts(seed), first, true, direction);
+Game Game::random(std::uint64_t seed, Seat first, int direction, bool allow_pass) {
+  return Game(random_layouts(seed), first, true, direction, true, allow_pass);
 }
 
-Game Game::reported_game(const Layout &layout, Seat viewer, Seat first, int direction) {
+Game Game::reported_game(const Layout &layout, Seat viewer, Seat first, int direction,
+                         bool allow_pass) {
   if (!valid_seat(viewer)) {
     throw std::invalid_argument("invalid observer seat");
   }
@@ -362,6 +371,7 @@ Game Game::reported_game(const Layout &layout, Seat viewer, Seat first, int dire
   Game game;
   game.first_ = first;
   game.direction_ = direction;
+  game.allow_pass_ = allow_pass;
   game.reported_viewer_ = viewer;
   game.state_.turn = first;
   for (Seat seat = 0; seat < kSeats; ++seat) {
@@ -393,7 +403,7 @@ void Game::place_layout(Seat seat) {
 }
 
 Game Game::from_position(const State &state, bool immediate_no_move_elimination,
-                         bool last_flag_draw) {
+                         bool last_flag_draw, bool allow_pass) {
   if (!valid_seat(state.turn) || state.done || state.winner != -1 ||
       state.terminal_reason != TerminalReason::None || state.quiet_plies >= kQuietLimit ||
       state.ply >= static_cast<unsigned>(std::numeric_limits<std::int32_t>::max())) {
@@ -416,6 +426,10 @@ Game Game::from_position(const State &state, bool immediate_no_move_elimination,
     if (cell != kNoCell && (!valid_cell(cell) || state.board[cell] != Piece{seat, Kind::Flag})) {
       throw std::invalid_argument("invalid revealed flag in fixture");
     }
+    if (allow_pass && (state.pass_remaining[seat] > kPassLimit ||
+                       (state.alive[seat] && state.pass_remaining[seat] == 0))) {
+      throw std::invalid_argument("invalid pass quota in fixture");
+    }
   }
   Game game;
   for (auto &layout : game.layouts_) {
@@ -425,6 +439,7 @@ Game Game::from_position(const State &state, bool immediate_no_move_elimination,
   game.first_ = state.turn;
   game.immediate_no_move_elimination_ = immediate_no_move_elimination;
   game.last_flag_draw_ = last_flag_draw;
+  game.allow_pass_ = allow_pass;
   // 中盘用例没有开局历史，只恢复输入中明确给出的公开事实。
   for (Cell cell = 0; cell < kCells; ++cell) {
     const auto [owner, kind] = state.board[cell];
@@ -528,7 +543,7 @@ std::bitset<kCells> Game::reported_destinations(Cell source) const {
 }
 
 void Game::narrow_reported_turn() {
-  if (turn() == reported_viewer_) {
+  if (allow_pass_ || turn() == reported_viewer_) {
     return;
   }
   auto &support = support_[reported_viewer_];
@@ -612,6 +627,9 @@ void Game::legal_actions(std::vector<ActionId> &output) const {
       }
     }
   }
+  if (can_pass()) {
+    output.push_back(kPassAction);
+  }
 }
 
 std::vector<ActionId> Game::legal_actions() const {
@@ -639,7 +657,29 @@ std::vector<ActionId> Game::reported_actions() const {
       }
     }
   }
+  if (can_pass()) {
+    actions.push_back(kPassAction);
+  }
   return actions;
+}
+
+bool Game::can_pass() const {
+  if (!allow_pass_ || done() || state_.pass_remaining[turn()] == 0) {
+    return false;
+  }
+  if (!is_reported()) {
+    return true;
+  }
+  // 录入时只使用本席证据容许的身份，不能假设其他席的真实棋种。
+  const auto &board = Board::get();
+  const auto &support = support_[reported_viewer_];
+  for (Cell cell = 0; cell < kCells; ++cell) {
+    if (state_.board[cell].seat == turn() && (support[cell] & kMovableKinds) &&
+        movable_square(board, cell)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool Game::is_legal(ActionId id) const {
@@ -650,6 +690,9 @@ bool Game::is_legal(ActionId id) const {
 ActionError Game::check_action(ActionId id) const {
   if (done()) {
     return ActionError::GameFinished;
+  }
+  if (id == kPassAction && can_pass()) {
+    return ActionError::None;
   }
   if (id < 0 || id >= kCells * kCells) {
     return ActionError::OutOfRange;
@@ -693,7 +736,32 @@ void Game::step(ActionId id) {
   if (const auto reason = check_action(id); reason != ActionError::None) {
     throw std::invalid_argument("illegal action: " + std::string(reason_code(reason)));
   }
-  apply(decode_action(id));
+  apply(id);
+}
+
+void Game::apply(ActionId action) {
+  if (action == kPassAction) {
+    apply_pass();
+  } else {
+    apply_move(decode_action(action));
+  }
+}
+
+void Game::consume_pass(Event &event) {
+  event.passed = true;
+  if (--state_.pass_remaining[event.actor] == 0) {
+    eliminate(event.actor, EliminationReason::PassLimit, event);
+  }
+}
+
+void Game::apply_pass() {
+  auto &event = history_.emplace_back(Event{turn(), Move{}, Outcome::Quiet});
+  consume_pass(event);
+  ++state_.ply;
+  ++state_.quiet_plies;
+  settle_turn(next_seat(event.actor), event);
+  event.done = done();
+  event.winner = winner();
 }
 
 // 淘汰原因属于席位；队友仍在场时，比赛继续进行。
@@ -792,6 +860,33 @@ void Game::eliminate_immobile_seats(Event &event) {
   }
 }
 
+void Game::eliminate_intrinsically_immobile_seats(Event &event) {
+  const auto &board = Board::get();
+  std::bitset<kSeats> pending;
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    if (!state_.alive[seat]) {
+      continue;
+    }
+    const Cell witness = move_witnesses_[seat].src;
+    if (!valid_cell(witness) || state_.board[witness].seat != seat ||
+        !movable(state_.board[witness].kind) || !movable_square(board, witness)) {
+      pending.set(seat);
+    }
+  }
+  for (Cell source = 0; source < kCells && pending.any(); ++source) {
+    const auto [seat, kind] = state_.board[source];
+    if (seat != kNoSeat && pending[seat] && movable(kind) && movable_square(board, source)) {
+      move_witnesses_[seat] = {source, kNoCell};
+      pending.reset(seat);
+    }
+  }
+  for (Seat seat = 0; seat < kSeats; ++seat) {
+    if (pending[seat]) {
+      eliminate(seat, EliminationReason::NoLegalMove, event);
+    }
+  }
+}
+
 Seat Game::next_seat(Seat seat) const {
   return static_cast<Seat>((seat + direction_ + int(kSeats)) % int(kSeats));
 }
@@ -799,6 +894,11 @@ Seat Game::next_seat(Seat seat) const {
 void Game::advance(Seat candidate, Event &event) {
   for (;;) {
     if (state_.alive[candidate]) {
+      // 有跳过规则时，轮到一席不证明它有实际走法。
+      if (allow_pass_) {
+        state_.turn = candidate;
+        return;
+      }
       if (immediate_no_move_elimination_ || remember_legal_move(candidate)) {
         state_.turn = candidate;
         update_turn_support(candidate);
@@ -818,7 +918,12 @@ void Game::settle_turn(Seat candidate, Event &event) {
   if (finish_if_eliminated()) {
     return;
   }
-  if (immediate_no_move_elimination_) {
+  if (allow_pass_) {
+    eliminate_intrinsically_immobile_seats(event);
+    if (finish_if_eliminated()) {
+      return;
+    }
+  } else if (immediate_no_move_elimination_) {
     eliminate_immobile_seats(event);
     if (finish_if_eliminated()) {
       return;
@@ -930,7 +1035,7 @@ void Game::settle_pieces(const Event &event, Piece attacker, bool reveal_enginee
 }
 
 // 按战斗、亮旗、淘汰、静默判和、轮转的固定顺序推进裁判。
-void Game::apply(Move move) {
+void Game::apply_move(Move move) {
   const auto [src, dst] = move;
   const Piece attacker = state_.board[src];
   const Piece defender = state_.board[dst];
@@ -976,9 +1081,12 @@ void Game::apply(Move move) {
     const auto &board = Board::get();
     bool has_move = false;
     for (Cell cell = 0; cell < kCells; ++cell) {
-      const Seat owner = state_.board[cell].seat;
-      if (valid_seat(owner) && state_.alive[owner] && same_team(owner, attacker.seat) &&
-          first_step_from(board, state_.board, cell) != kNoCell) {
+      const auto [owner, kind] = state_.board[cell];
+      if (!valid_seat(owner) || !state_.alive[owner] || !same_team(owner, attacker.seat)) {
+        continue;
+      }
+      if (allow_pass_ ? movable(kind) && movable_square(board, cell)
+                      : first_step_from(board, state_.board, cell) != kNoCell) {
         has_move = true;
         break;
       }
@@ -999,6 +1107,9 @@ void Game::apply(Move move) {
 std::vector<ReportedMoveOption> Game::reported_move_options(ActionId action) const {
   if (!is_reported()) {
     throw std::invalid_argument("reported move options require an external game");
+  }
+  if (action == kPassAction) {
+    return {};
   }
   const auto [src, dst] = decode_action(action);
   const Seat attacker = state_.board[src].seat;
@@ -1060,6 +1171,7 @@ std::vector<ReportedMoveOption> Game::reported_move_options(ActionId action) con
 
 std::vector<Seat> Game::reported_can_have_no_move() const {
   std::vector<Seat> seats;
+  const auto &board = Board::get();
   constexpr auto engineer = kind_bit(Kind::Engineer);
   for (Seat seat = 0; seat < kSeats; ++seat) {
     if (!state_.alive[seat]) {
@@ -1077,7 +1189,11 @@ std::vector<Seat> Game::reported_can_have_no_move() const {
       if ((mask & kMovableKinds) == 0) {
         continue;
       }
-      if (movement_destinations(state_.board, cell, {seat, Kind::Platoon}, false).any()) {
+      if (allow_pass_) {
+        if (movable_square(board, cell)) {
+          mask &= ~kMovableKinds;
+        }
+      } else if (movement_destinations(state_.board, cell, {seat, Kind::Platoon}, false).any()) {
         mask &= ~kMovableKinds;
       } else if ((mask & engineer) &&
                  movement_destinations(state_.board, cell, {seat, Kind::Engineer}).any()) {
@@ -1225,8 +1341,14 @@ void Game::report_step(ActionId action, Outcome outcome, const std::array<Cell, 
 void Game::report_pass(std::uint8_t no_move_eliminated, std::optional<int> winner,
                        std::vector<Seat> *no_move_seats) {
   validate_report(no_move_eliminated, winner);
+  if (allow_pass_ && !can_pass()) {
+    throw std::invalid_argument("the current seat cannot pass");
+  }
   auto updated = *this;
-  updated.history_.push_back(Event{turn(), Move{}, Outcome::Quiet});
+  auto &event = updated.history_.emplace_back(Event{turn(), Move{}, Outcome::Quiet});
+  if (allow_pass_) {
+    updated.consume_pass(event);
+  }
   updated.settle_reported_event(true, no_move_eliminated, winner, no_move_seats);
   *this = std::move(updated);
 }

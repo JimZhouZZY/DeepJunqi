@@ -19,6 +19,8 @@ OBSERVATION_DTYPES = {
   "global": torch.int32,
   "piece_support": torch.int32,
   "capture_counts": torch.uint8,
+  "pass_history": torch.int8,
+  "pass_remaining": torch.uint8,
 }
 
 
@@ -118,6 +120,10 @@ def compare_position(device_batch, cases, games, tick, history_limit, legal_widt
     for key, dtype in OBSERVATION_DTYPES.items():
       if key == "capture_counts" and key not in observation:
         continue
+      if key in ("pass_history", "pass_remaining") and not getattr(
+        device_batch, "allow_pass", False
+      ):
+        continue
       expected = np.stack([view[key] for view in cpu_views])
       compare_tensor(
         f"{view_label} {key}", observation[key], expected, dtype, device, tick, cases, games
@@ -136,8 +142,9 @@ def check_backend(device_batch, label):
     raise AssertionError(f"{label}: CUDA reported sticky error {result}")
 
 
-def initialize_cases(args, device, batch_type, cases):
-  games = [judge.game_from_layouts(case.layouts, first=case.first) for case in cases]
+def initialize_cases(args, device, batch_type, cases, *, allow_pass=False):
+  options = {"allow_pass": True} if allow_pass else {}
+  games = [judge.game_from_layouts(case.layouts, first=case.first, **options) for case in cases]
   layouts = np.array([case.layouts for case in cases], dtype=np.uint8)
   first = np.array([case.first for case in cases], dtype=np.int32)
   device_batch = batch_type(
@@ -147,6 +154,7 @@ def initialize_cases(args, device, batch_type, cases):
     legal_width=args.legal_width,
     device=device,
     library=args.library,
+    **options,
   )
   check_backend(device_batch, "initialization")
   return device_batch, games

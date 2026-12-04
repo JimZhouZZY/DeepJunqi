@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from junqi import CELLS, NO_ACTION, Game, Kind, Outcome, judge
+from junqi import CELLS, NO_ACTION, PASS_ACTION, Game, Kind, Outcome, judge
 from utils.replay import build_replay, render_html
 
 
@@ -18,6 +18,21 @@ def json_record(game):
 
 
 class ReplayTests(unittest.TestCase):
+  def test_pass_replays_as_a_ply_and_fifth_pass_eliminates_the_actor(self):
+    game = Game(27, allow_pass=True)
+    for _ in range(17):
+      game.step(PASS_ACTION)
+    record = json_record(game)
+    self.assertTrue(record["allow_pass"])
+    self.assertEqual(record["actions"], [PASS_ACTION] * 17)
+    restored = judge.replay(**record)
+    self.assertEqual(restored.pass_remaining, game.pass_remaining)
+    frames = build_replay(record)["frames"]
+    self.assertEqual(frames[1]["pieces"], frames[0]["pieces"])
+    self.assertTrue(frames[17]["event"]["pass"])
+    self.assertEqual(frames[17]["event"]["eliminated"], [0])
+    self.assertFalse(frames[17]["alive"][0])
+
   def test_legacy_fixture_keeps_its_original_elimination_frame(self):
     path = Path(__file__).with_name("fixtures") / "flag-capture-inventory.json"
     record = json.loads(path.read_text(encoding="utf-8"))

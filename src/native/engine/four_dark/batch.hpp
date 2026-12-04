@@ -11,8 +11,9 @@ struct LegalBatch {
 
 class Batch {
 public:
-  Batch(std::size_t size, std::uint64_t seed);
+  Batch(std::size_t size, std::uint64_t seed, bool allow_pass = false);
   [[nodiscard]] const std::vector<Game> &games() const { return games_; }
+  [[nodiscard]] bool allow_pass() const { return allow_pass_; }
 
   void reset(std::uint64_t seed);
   void reset(std::span<const Layouts> layouts);
@@ -25,6 +26,7 @@ public:
 
 private:
   Batch() = default;
+  bool allow_pass_{};
   std::vector<Game> games_;
 };
 
