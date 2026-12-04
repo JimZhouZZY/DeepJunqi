@@ -378,7 +378,6 @@ def _run(args, rank, device, output):
   setup_records, setup_outcomes = _deserialize_setup_replay(
     checkpoint.get("setup_replay") if checkpoint else None
   )
-  pool_hash = setup_samples.pool_hash
   final_global = None
   if rank == 0:
     if args.resume:
@@ -426,9 +425,17 @@ def _run(args, rank, device, output):
       update_ema(setup_ema, setup_model, args.ema_decay)
     _trim_setup_replay(setup_records, setup_outcomes, args.setup_replay_size)
 
+    pool_samples = sample_setup_pool(
+      setup_learner.module,
+      args.envs * 2,
+      rng,
+      device,
+      args.setup_temperature,
+    )
     if len(pending_reset_indices):
-      replacement = sample_setup_pool(
-        setup_model, 2 * len(pending_reset_indices), rng, device, args.setup_temperature
+      replacement = _subset_setup_samples(
+        pool_samples,
+        np.arange(len(pending_reset_indices), dtype=np.int32),
       )
       reset_first = (
         (np.arange(len(pending_reset_indices), dtype=np.int32) + update + rank) % 2
@@ -444,7 +451,6 @@ def _run(args, rank, device, output):
       )
       first[pending_reset_indices] = reset_first
       _replace_setup_samples(setup_samples, pending_reset_indices, replacement)
-      pool_hash = setup_samples.pool_hash
 
     rollout, steps, decisive, _, final_global = collect_segment(
       move_learner,
@@ -481,6 +487,7 @@ def _run(args, rank, device, output):
           np.arange(previous_length, dtype=np.int64),
         )
     update_ema(move_ema, move, args.ema_decay)
+    pool_hash = pool_samples.pool_hash
 
     row = {
       "update": update,
