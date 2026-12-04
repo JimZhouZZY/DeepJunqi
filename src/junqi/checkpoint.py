@@ -11,6 +11,7 @@ from . import RULESET
 
 CHECKPOINT_VERSION = 1
 SETUP_FORMAT = "junqi-ataraxos-setup-v1"
+_PASS_POLICY_PREFIX = "pass_policy."
 
 
 def atomic_write(path, writer, *, binary=False):
@@ -183,6 +184,24 @@ def move_config(config):
   return settings
 
 
+def move_checkpoint_weights(checkpoint):
+  """把独立保存的跳过参数接回原模型权重，保留严格加载所需的完整名称。"""
+  base = checkpoint["model"]
+  if "pass_policy" not in checkpoint:
+    return base
+  pass_policy = checkpoint["pass_policy"]
+  if (
+    not isinstance(pass_policy, dict)
+    or not pass_policy
+    or any(
+      not isinstance(key, str) or not key.startswith(_PASS_POLICY_PREFIX) or key in base
+      for key in pass_policy
+    )
+  ):
+    raise ValueError("invalid pass_policy checkpoint weights")
+  return {**base, **pass_policy}
+
+
 def rng_state(rng, device):
   import torch
 
@@ -209,6 +228,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
   # 字段与既有 Titan 完整断点相同，保存原模型而非 DDP 包装器。
   weights = model.state_dict()
   quiet_head = getattr(model, "quiet_draw_value", None)
+  pass_policy = getattr(model, "pass_policy", None)
   state = {
     "version": CHECKPOINT_VERSION,
     "ruleset": RULESET,
@@ -218,8 +238,12 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
     "model_config": move_config(config),
     "history_limit": config.history_limit,
     "model": (
-      {key: value for key, value in weights.items() if not key.startswith("quiet_draw_value.")}
-      if quiet_head is not None
+      {
+        key: value
+        for key, value in weights.items()
+        if not key.startswith(("quiet_draw_value.", _PASS_POLICY_PREFIX))
+      }
+      if quiet_head is not None or pass_policy is not None
       else weights
     ),
     "optimizer": optimizer.state_dict(),
@@ -228,6 +252,10 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
   }
   if quiet_head is not None:
     state["quiet_draw_value"] = quiet_head.state_dict()
+  if pass_policy is not None:
+    state["pass_policy"] = {
+      key: value for key, value in weights.items() if key.startswith(_PASS_POLICY_PREFIX)
+    }
   return state
 
 

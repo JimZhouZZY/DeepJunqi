@@ -19,7 +19,7 @@ from . import (
   board,
   deployment_mask,
 )
-from .checkpoint import read_checkpoint, read_setup_checkpoint, write_json
+from .checkpoint import move_checkpoint_weights, read_checkpoint, read_setup_checkpoint, write_json
 from .heuristics import HEURISTICS, HeuristicPolicy, last_flag_mask, quiet_reversal_mask
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
@@ -563,11 +563,14 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
   from .judge import is_two_dark
 
   two = is_two_dark(ruleset)
+  has_pass_policy = "pass_policy" in checkpoint
   if checkpoint.get("ruleset", ruleset) != ruleset:
     raise ValueError(f"checkpoint ruleset {checkpoint['ruleset']!r} does not match {ruleset!r}")
 
   key = "model"
   if two:
+    if has_pass_policy:
+      raise ValueError("the learned pass policy requires a four-dark Ataraxos checkpoint")
     saved = checkpoint["config"]
     config = dict(
       architecture="ataraxos",
@@ -580,8 +583,13 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
       key = "ema_model"
   else:
     config = checkpoint["model_config"]
+    if has_pass_policy:
+      if config.get("architecture") != "ataraxos":
+        raise ValueError("the learned pass policy requires a four-dark Ataraxos checkpoint")
+      config = {**config, "use_pass_policy": True}
   model = make_move_network(ruleset=ruleset, **config).to(device)
-  model.load_state_dict(checkpoint[key])
+  weights = move_checkpoint_weights(checkpoint) if has_pass_policy else checkpoint[key]
+  model.load_state_dict(weights)
   return model.eval(), key
 
 

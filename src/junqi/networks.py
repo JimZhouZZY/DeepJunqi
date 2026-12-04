@@ -22,7 +22,7 @@ from . import (
 DEFAULT_ATARAXOS_HISTORY = 64
 
 
-def _score_pass(logits, legal_ids, pass_actions, remaining):
+def _score_pass(logits, legal_ids, pass_actions, remaining, residual=None):
   # 兼容旧权重的推理先验。额度充足时，跳过的权重至多是最佳走法的 1/100。
   moves = (legal_ids >= 0) & ~pass_actions
   best_move = logits.masked_fill(~moves, -torch.inf).amax(dim=1)
@@ -30,6 +30,8 @@ def _score_pass(logits, legal_ids, pass_actions, remaining):
     logits.dtype
   )
   score = torch.where(moves.any(dim=1), best_move - margin, 0.0)
+  if residual is not None:
+    score = score + residual
   return torch.where(pass_actions, score[:, None], logits)
 
 
@@ -176,6 +178,23 @@ class PolicyValueNet(nn.Module):
     return logits, self.value(context).squeeze(-1).tanh()
 
 
+class _PassPolicy(nn.Module):
+  def __init__(self, width, history_length):
+    super().__init__()
+    # 两层都从零开始，构造它们也不改变旧网络使用的 CPU 随机序列。
+    with torch.random.fork_rng(devices=[]):
+      self.value_projection = nn.Linear(SEATS * (history_length + 1), width, bias=False)
+      self.score = nn.Linear(width, 1)
+    for parameter in self.parameters():
+      nn.init.zeros_(parameter)
+    self.register_buffer("seat_ids", torch.arange(SEATS), persistent=False)
+
+  def forward(self, history, remaining, dtype):
+    actors = (history[..., None] == self.seat_ids).flatten(start_dim=1)
+    features = torch.cat((actors, remaining.float() / PASS_LIMIT), dim=1)
+    return self.value_projection(features.to(dtype))
+
+
 # Ataraxos 行棋：格点 token、合法动作评分与胜和负价值头。
 class AtaraxosMoveNet(nn.Module):
   """按规则集构造行棋网络；动作头和负、和、胜价值头共用同一编码器。"""
@@ -189,6 +208,7 @@ class AtaraxosMoveNet(nn.Module):
     heads=8,
     ruleset=RULESET,
     use_capture_counts=False,
+    use_pass_policy=False,
   ):
     super().__init__()
     cells, self.seats, kinds, _ = judge.geometry(ruleset)
@@ -198,6 +218,8 @@ class AtaraxosMoveNet(nn.Module):
       history_length = 32 if two else DEFAULT_ATARAXOS_HISTORY
     if type(use_capture_counts) is not bool or (use_capture_counts and two):
       raise ValueError("capture counts are supported by the four-dark move network")
+    if type(use_pass_policy) is not bool or (use_pass_policy and two):
+      raise ValueError("the learned pass policy requires the four-dark move network")
     self.use_capture_counts = use_capture_counts
     if width < 8 or heads < 1 or width % heads or depth < 1:
       raise ValueError("require depth and heads >= 1 and width >= 8 divisible by heads")
@@ -243,6 +265,7 @@ class AtaraxosMoveNet(nn.Module):
       self.capture_count_projection = nn.Linear(1, width, bias=False)
       # 热启动时保留原模型的初始输出，同时允许新权重学习吃子计数的作用。
       nn.init.zeros_(self.capture_count_projection.weight)
+    self.pass_policy = _PassPolicy(width, history_length) if use_pass_policy else None
 
   def _encode_tokens(self, board_tokens, value):
     tokens = torch.cat((value[:, None], board_tokens), dim=1) + self.position
@@ -263,12 +286,13 @@ class AtaraxosMoveNet(nn.Module):
     logits = logits / math.sqrt(self.width)
     valid = legal_ids >= 0
     logits = logits.masked_fill(~valid, -torch.inf)
+    features = tokens[:, 0]
     if remaining is not None:
-      logits = _score_pass(logits, legal_ids, pass_actions, remaining)
+      residual = self.pass_policy.score(features).squeeze(-1) if self.pass_policy else None
+      logits = _score_pass(logits, legal_ids, pass_actions, remaining, residual)
     # A finished environment contributes the same finite dummy as PolicyValueNet.
     first_column = torch.arange(legal_ids.shape[1], device=legal_ids.device) == 0
     logits = logits.masked_fill(~valid.any(dim=1, keepdim=True) & first_column, 0.0)
-    features = tokens[:, 0]
     return logits, self.outcome(features), features
 
   # 三分类价值头的顺序固定为负、和、胜。
@@ -341,6 +365,16 @@ class AtaraxosMoveNet(nn.Module):
       projection = self.value_token_projection
     global_features = torch.cat((phase, alive, F.one_hot(first, self.seats)), dim=-1)
     value = projection(global_features.to(dtype))
+    if self.pass_policy is not None and "pass_remaining" in observation:
+      history = observation.get("pass_history")
+      remaining = observation["pass_remaining"]
+      if (
+        history is None
+        or history.shape != (state.shape[0], self.history_length)
+        or remaining.shape != (state.shape[0], self.seats)
+      ):
+        raise ValueError("invalid shape for the four-dark pass history or remaining allowance")
+      value = value + self.pass_policy(history, remaining, dtype)
     board_tokens = self.cell_projection(board.to(dtype))
     if self.use_capture_counts:
       counts = observation.get("capture_counts")

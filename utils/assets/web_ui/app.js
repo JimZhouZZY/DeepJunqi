@@ -744,11 +744,12 @@ function renderControls() {
   const playerTurn = canMove();
   const turn = frame.turn;
   const playingNow = playing && (Boolean(review) || live);
+  const endLabel = frame.terminal_reason === "LENGTH_LIMIT"
+    ? "达到 " + frame.max_plies + " 步上限"
+    : frame.winner >= 0 ? teams[frame.winner] + "队胜" : "和棋";
   document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
   el("turn").textContent = frame.done
-    ? frame.winner >= 0
-      ? teams[frame.winner] + "队胜"
-      : "和棋"
+    ? endLabel
     : seats[turn] + "方行棋" + direction + (!external && playerTurn ? " · 轮到你" : "");
   const partner = el("partner-dot");
   const turnDot = el("turn-dot");
@@ -1757,6 +1758,9 @@ function renderSetupMode() {
   el("quiet-urgency-help").textContent =
     "1.0 使用实际步数。数值越大，模型感到和棋越近。" +
     (external ? "线上终局按实际结果录入。" : "裁判仍按连续 70 步无交战判和。");
+  if (!external && config.max_plies) {
+    el("quiet-urgency-help").textContent += "达到 " + config.max_plies + " 步上限后封局。";
+  }
   if (external && el("formation-editor").open) ensureFormation();
   renderStartButton();
 }
