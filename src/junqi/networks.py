@@ -22,14 +22,16 @@ from . import (
 DEFAULT_ATARAXOS_HISTORY = 64
 
 
-def _score_pass(logits, legal_ids, pass_actions, remaining):
+def _score_pass(logits, pass_actions, remaining, policy=None, features=None):
   # 兼容旧权重的推理先验。额度充足时，跳过的权重至多是最佳走法的 1/100。
-  moves = (legal_ids >= 0) & ~pass_actions
-  best_move = logits.masked_fill(~moves, -torch.inf).amax(dim=1)
-  margin = (math.log(100 * PASS_LIMIT) - remaining[:, 0].float().clamp_min(1).log()).to(
-    logits.dtype
-  )
-  score = torch.where(moves.any(dim=1), best_move - margin, 0.0)
+  best_move = logits.masked_fill(pass_actions, -torch.inf).amax(dim=1)
+  if policy is None:
+    margin = math.log(100 * PASS_LIMIT) - remaining[:, 0].float().clamp_min(1).log()
+  else:
+    margin = policy.margins[remaining[:, 0].long()]
+  score = torch.where(best_move == -torch.inf, 0.0, best_move - margin.to(logits.dtype))
+  if policy is not None:
+    score = score + policy.score(features).squeeze(-1)
   return torch.where(pass_actions, score[:, None], logits)
 
 
@@ -170,10 +172,29 @@ class PolicyValueNet(nn.Module):
     logits = logits + self.target_score(cells).squeeze(-1)[batch, dst]
     logits = logits.masked_fill(~valid, -torch.inf)
     if remaining is not None:
-      logits = _score_pass(logits, legal_ids, pass_actions, remaining)
+      logits = _score_pass(logits, pass_actions, remaining)
     dummy = ~valid.any(dim=1, keepdim=True) & (torch.arange(ids.shape[1], device=ids.device) == 0)
     logits = logits.masked_fill(dummy, 0.0)
     return logits, self.value(context).squeeze(-1).tanh()
+
+
+class _PassPolicy(nn.Module):
+  def __init__(self, width, history_length):
+    super().__init__()
+    # 两层都从零开始，构造它们也不改变旧网络使用的 CPU 随机序列。
+    with torch.random.fork_rng(devices=[]):
+      self.value_projection = nn.Linear(SEATS * (history_length + 1), width, bias=False)
+      self.score = nn.Linear(width, 1)
+    for parameter in self.parameters():
+      nn.init.zeros_(parameter)
+    self.register_buffer("seat_ids", torch.arange(SEATS), persistent=False)
+    quotas = torch.arange(PASS_LIMIT + 1, dtype=torch.float32).clamp_min(1)
+    self.register_buffer("margins", math.log(100 * PASS_LIMIT) - quotas.log(), persistent=False)
+
+  def forward(self, history, remaining, dtype):
+    actors = (history[..., None] == self.seat_ids).flatten(start_dim=1)
+    features = torch.cat((actors.to(dtype), remaining.to(dtype) / PASS_LIMIT), dim=1)
+    return self.value_projection(features)
 
 
 # Ataraxos 行棋：格点 token、合法动作评分与胜和负价值头。
@@ -189,6 +210,7 @@ class AtaraxosMoveNet(nn.Module):
     heads=8,
     ruleset=RULESET,
     use_capture_counts=False,
+    use_pass_policy=False,
   ):
     super().__init__()
     cells, self.seats, kinds, _ = judge.geometry(ruleset)
@@ -198,6 +220,8 @@ class AtaraxosMoveNet(nn.Module):
       history_length = 32 if two else DEFAULT_ATARAXOS_HISTORY
     if type(use_capture_counts) is not bool or (use_capture_counts and two):
       raise ValueError("capture counts are supported by the four-dark move network")
+    if type(use_pass_policy) is not bool or (use_pass_policy and two):
+      raise ValueError("the learned pass policy requires the four-dark move network")
     self.use_capture_counts = use_capture_counts
     if width < 8 or heads < 1 or width % heads or depth < 1:
       raise ValueError("require depth and heads >= 1 and width >= 8 divisible by heads")
@@ -243,6 +267,7 @@ class AtaraxosMoveNet(nn.Module):
       self.capture_count_projection = nn.Linear(1, width, bias=False)
       # 热启动时保留原模型的初始输出，同时允许新权重学习吃子计数的作用。
       nn.init.zeros_(self.capture_count_projection.weight)
+    self.pass_policy = _PassPolicy(width, history_length) if use_pass_policy else None
 
   def _encode_tokens(self, board_tokens, value):
     tokens = torch.cat((value[:, None], board_tokens), dim=1) + self.position
@@ -263,12 +288,12 @@ class AtaraxosMoveNet(nn.Module):
     logits = logits / math.sqrt(self.width)
     valid = legal_ids >= 0
     logits = logits.masked_fill(~valid, -torch.inf)
+    features = tokens[:, 0]
     if remaining is not None:
-      logits = _score_pass(logits, legal_ids, pass_actions, remaining)
+      logits = _score_pass(logits, pass_actions, remaining, self.pass_policy, features)
     # A finished environment contributes the same finite dummy as PolicyValueNet.
     first_column = torch.arange(legal_ids.shape[1], device=legal_ids.device) == 0
     logits = logits.masked_fill(~valid.any(dim=1, keepdim=True) & first_column, 0.0)
-    features = tokens[:, 0]
     return logits, self.outcome(features), features
 
   # 三分类价值头的顺序固定为负、和、胜。
@@ -341,6 +366,16 @@ class AtaraxosMoveNet(nn.Module):
       projection = self.value_token_projection
     global_features = torch.cat((phase, alive, F.one_hot(first, self.seats)), dim=-1)
     value = projection(global_features.to(dtype))
+    if self.pass_policy is not None and "pass_remaining" in observation:
+      history = observation.get("pass_history")
+      remaining = observation["pass_remaining"]
+      if (
+        history is None
+        or history.shape != (state.shape[0], self.history_length)
+        or remaining.shape != (state.shape[0], self.seats)
+      ):
+        raise ValueError("invalid shape for the four-dark pass history or remaining allowance")
+      value = value + self.pass_policy(history, remaining, value.dtype)
     board_tokens = self.cell_projection(board.to(dtype))
     if self.use_capture_counts:
       counts = observation.get("capture_counts")

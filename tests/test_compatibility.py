@@ -70,11 +70,15 @@ assert not {'torch', 'junqi.networks', 'junqi.move_train', 'junqi.setup_train'} 
         for method, signature in contract["signatures"].items():
           actual = inspect.signature(getattr(cls, method))
           if cls is AtaraxosMoveNet and method == "__init__":
-            # 新增可选规则参数；其余签名逐项与原始网络清单核对。
-            rule = actual.parameters["ruleset"]
-            self.assertEqual(rule.kind, inspect.Parameter.KEYWORD_ONLY)
-            self.assertEqual(rule.default, RULESET)
-            actual = actual.replace(parameters=[p for p in actual.parameters.values() if p != rule])
+            # 可选规则和跳过策略不改变旧网络的参数契约。
+            options = {"ruleset": RULESET, "use_pass_policy": False}
+            for name, default in options.items():
+              parameter = actual.parameters[name]
+              self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY)
+              self.assertEqual(parameter.default, default)
+            actual = actual.replace(
+              parameters=[p for p in actual.parameters.values() if p.name not in options]
+            )
           self.assertEqual(str(actual), signature)
 
   def test_two_dark_checkpoint_schema_and_ema_selection(self):

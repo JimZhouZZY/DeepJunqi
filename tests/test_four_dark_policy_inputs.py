@@ -145,3 +145,119 @@ def test_unchanged_move_weights_can_score_and_play_pass(tmp_path, architecture):
     batched_view = {field: values[None] for field, values in new_view.items()}
     chosen = subject(batched_view, forced, np.array([0, 1]), np.random.default_rng(1))
     assert int(chosen[0]) == PASS_ACTION
+
+
+def test_zero_initialized_pass_policy_preserves_logits_and_learns_from_both_inputs():
+  import torch
+  from torch.nn import functional as F
+
+  from junqi.agent import pad_legal, tensor_observation
+
+  config = dict(architecture="ataraxos", width=16, history_length=4, depth=1, heads=2)
+  with torch.random.fork_rng(devices=[]):
+    torch.manual_seed(7)
+    legacy = make_move_network(**config)
+    old_rng = torch.get_rng_state()
+    torch.manual_seed(7)
+    model = make_move_network(**config, use_pass_policy=True)
+    torch.testing.assert_close(torch.get_rng_state(), old_rng, rtol=0, atol=0)
+
+  game = Game(27, allow_pass=True)
+  game.step(PASS_ACTION)
+  view, actions, _ = four_dark_policy_inputs(game, config["history_length"])
+  obs = tensor_observation({name: data[None] for name, data in view.items()}, "cpu")
+  ids = torch.from_numpy(pad_legal(actions, np.array([0, len(actions)])))
+  baseline = legacy.forward_distribution(obs, ids)
+  logits, outcome = model.forward_distribution(obs, ids)
+  for actual, expected in zip((logits, outcome), baseline, strict=True):
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+  pass_logprob = logits.log_softmax(dim=1)[ids == PASS_ACTION].mean()
+  (-pass_logprob + F.cross_entropy(outcome, torch.tensor([2]))).backward()
+  for parameter in model.pass_policy.parameters():
+    assert torch.isfinite(parameter.grad).all() and torch.count_nonzero(parameter.grad)
+  value_grad = model.pass_policy.value_projection.weight.grad
+  assert torch.count_nonzero(value_grad[:, :-SEATS])
+  assert torch.count_nonzero(value_grad[:, -SEATS:])
+
+
+def test_pass_policy_sidecar_survives_numbered_checkpoint_without_changing_base(tmp_path):
+  from types import SimpleNamespace
+
+  import torch
+
+  from junqi import checkpoint
+  from junqi.move_train import Config
+
+  config = Config(
+    architecture="ataraxos",
+    width=16,
+    history_limit=2,
+    transformer_depth=1,
+    transformer_heads=2,
+    use_capture_counts=True,
+    allow_pass=True,
+  )
+  base_config = checkpoint.move_config(config)
+  model = make_move_network(**base_config, use_pass_policy=True)
+  with torch.no_grad():
+    model.pass_policy.score.bias.fill_(2)
+    model.pass_policy.value_projection.weight.fill_(0.125)
+  latest, snapshot = tmp_path / "latest.pt", tmp_path / "checkpoint_0001.pt"
+  workers = SimpleNamespace(rank=0, size=1, device=torch.device("cpu"), gather=lambda x: [x])
+  checkpoint.save_progress(
+    model,
+    torch.optim.Adam(model.parameters()),
+    config,
+    np.random.default_rng(27),
+    workers,
+    1,
+    10,
+    latest,
+    snapshot,
+    snapshot_weights_only=True,
+  )
+  full = checkpoint.read_checkpoint(latest)
+  saved = checkpoint.read_checkpoint(snapshot)
+  assert saved["model_config"] == base_config == full["model_config"]
+  assert "use_pass_policy" not in saved["model_config"]
+  assert set(saved["pass_policy"]) == {
+    "pass_policy.value_projection.weight",
+    "pass_policy.score.weight",
+    "pass_policy.score.bias",
+  }
+  assert set(saved["model"]) & set(saved["pass_policy"]) == set()
+  assert "optimizer" not in saved and "optimizer" in full
+  for name, tensor in saved["pass_policy"].items():
+    torch.testing.assert_close(tensor, full["pass_policy"][name], rtol=0, atol=0)
+
+  # 旧 Titan 加载器仍可严格读取原网络配置与权重，只忽略新增的顶层字段。
+  legacy = make_move_network(**saved["model_config"])
+  legacy.load_state_dict(saved["model"])
+  old = tmp_path / "legacy.pt"
+  torch.save({key: saved[key] for key in ("model_config", "model")}, old)
+  old_policy, new_policy = make_policy(str(old)), make_policy(str(snapshot))
+  assert old_policy.model.pass_policy is None and new_policy.model.pass_policy is not None
+
+  game = Game(27)
+  view, actions, _ = four_dark_policy_inputs(game, 2)
+  offsets = np.array([0, len(actions)])
+  for actual, expected in zip(
+    new_policy.predict(view, actions, offsets),
+    old_policy.predict(view, actions, offsets),
+    strict=True,
+  ):
+    np.testing.assert_array_equal(actual, expected)
+
+  game = Game(27, allow_pass=True)
+  game.step(PASS_ACTION)
+  view, actions, _ = four_dark_policy_inputs(game, 2)
+  long_view, _, _ = four_dark_policy_inputs(game, 4)
+  offsets = np.array([0, len(actions)])
+  learned = new_policy.predict(view, actions, offsets)
+  old_prediction = old_policy.predict(view, actions, offsets)
+  assert learned[1][0, -1] > old_prediction[1][0, -1] + 1
+  for actual, expected in zip(
+    new_policy.predict(long_view, actions, offsets), learned, strict=True
+  ):
+    np.testing.assert_array_equal(actual, expected)
