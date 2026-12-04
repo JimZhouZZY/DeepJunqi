@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, RULESET, checkpoint, move_train
+from junqi import CELLS, PASS_ACTION, RULESET, SEATS, checkpoint, move_train
 from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
@@ -26,6 +26,73 @@ from junqi.move_train import (
 
 
 class TrainingTests(unittest.TestCase):
+  def test_pass_prior_normalizes_and_keeps_a_small_discretionary_weight(self):
+    legal = torch.tensor([[1, CELLS + 1, PASS_ACTION], [PASS_ACTION, -1, -1]])
+    quota = torch.full((2, SEATS), 5, dtype=torch.uint8)
+    before = source_uniform_log_prior(legal[:1, :2], torch.float32)
+    prior = source_uniform_log_prior(legal, torch.float32, pass_remaining=quota)
+    mass = prior.exp().masked_fill(legal < 0, 0)
+    torch.testing.assert_close(mass.sum(dim=1), torch.ones(2))
+    torch.testing.assert_close(prior[0, :2] - prior[0, 0], before[0] - before[0, 0])
+    torch.testing.assert_close(mass[0, 2] / mass[0, 0], torch.tensor(0.01))
+    self.assertEqual(mass[1, 0].item(), 1)
+
+  def test_cpu_ppo_trains_passes_and_resumes_the_learned_policy(self):
+    from argparse import Namespace
+
+    def always_pass(logits, legal, *, logprobs=None):
+      index = (legal == PASS_ACTION).long().argmax(dim=1, keepdim=True)
+      action = legal.gather(1, index)
+      self.assertTrue(torch.all(action == PASS_ACTION))
+      if logprobs is None:
+        logprobs = logits.log_softmax(dim=1)
+      return action[:, 0], index[:, 0], logprobs.gather(1, index)[:, 0]
+
+    with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+      output = Path(tmp)
+      args = Namespace(
+        output_dir=output,
+        resume=None,
+        updates=1,
+        max_seconds=None,
+        checkpoint_every=1,
+        snapshot_weights_only=True,
+        device="cpu",
+        threads=1,
+        envs=1,
+        architecture="ataraxos",
+        width=8,
+        history_limit=4,
+        transformer_depth=1,
+        transformer_heads=2,
+        greedy_fraction=0.0,
+        quiet_draw_penalty=0.5,
+        quiet_draw_penalty_basis="remaining-pieces",
+        max_plies=20,
+        length_penalty_start=10,
+        allow_pass=True,
+        minibatch=32,
+        seed=27,
+      )
+      with patch.object(move_train, "sample_actions", side_effect=always_pass):
+        run(args)
+        args.resume = output / "latest.pt"
+        saved = checkpoint.read_checkpoint(args.resume)
+        self.assertTrue(any(torch.count_nonzero(x) for x in saved["pass_policy"].values()))
+        run(args)
+      saved = checkpoint.read_checkpoint(args.resume)
+      self.assertTrue(saved["config"]["allow_pass"])
+      self.assertEqual(saved["update"], 2)
+      snapshot = checkpoint.read_checkpoint(output / "checkpoint_0002.pt", inference=True)
+      self.assertIn("pass_policy", snapshot)
+      self.assertFalse(any(key.startswith("pass_policy.") for key in snapshot["model"]))
+      rows = [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
+      for row in rows:
+        self.assertEqual(row["plies"], 19)
+        self.assertEqual(row["pass_actions"], 19)
+        self.assertEqual(row["pass_limit_eliminations"], 3)
+        self.assertEqual(row["collisions"], 0)
+
   def test_ataraxos_fresh_history_default_and_explicit_limit(self):
     command = ["move_train", "--output-dir", "unused", "--architecture", "ataraxos"]
     for overrides, expected in (([], 64), (["--history-limit", "128"], 128)):

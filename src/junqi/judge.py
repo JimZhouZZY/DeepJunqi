@@ -245,7 +245,7 @@ class CudaBatch:
     layouts, first = _batch_openings(layouts, first, dimensions)
     self.size = len(layouts)
     if legal_width is None:
-      legal_width = 512 if two else DEFAULT_LEGAL_WIDTH
+      legal_width = 512 if two else DEFAULT_LEGAL_WIDTH + int(allow_pass)
     action_count = cells * cells + allow_pass
     if not 0 <= history_limit <= HISTORY_CAPACITY or not 1 <= legal_width <= action_count:
       raise ValueError("history limit out of range or invalid legal width")

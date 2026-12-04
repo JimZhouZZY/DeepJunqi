@@ -27,6 +27,7 @@ fresh=(
   --seed 2026112701 --envs 1536 --minibatch 2048 --epochs 1
   --setup-policy "$run/inputs/train.json" --random-setup-fraction 0
   --greedy-fraction 0 --imitation-updates 0
+  --allow-pass --max-plies 800 --length-penalty-start 500
   --quiet-draw-penalty .5 --quiet-draw-penalty-basis remaining-pieces
   --lr .00001 --lr-end .00001 --lr-decay-updates 0
   --damping .005 --damping-end .005 --damping-updates 0

@@ -13,6 +13,7 @@ import numpy as np
 
 from junqi import (
   CELLS,
+  FOUR_DARK_LENGTH_LIMIT,
   LAYOUT_SIZE,
   PASS_ACTION,
   PASS_LIMIT,
@@ -110,6 +111,7 @@ class ScenarioTests(unittest.TestCase):
         last_flag_draw=self.record["last_flag_draw"],
       )
       self.assertEqual(frame["legal"], [])
+      self.assertNotIn("max_plies", frame)
       self.assertEqual(frame["terminal_reason"], game.status()["terminal_reason"])
       self.assertEqual(frame["elimination_reasons"], game.status()["elimination_reasons"])
       self.assertEqual(
@@ -248,6 +250,44 @@ class WebTests(unittest.TestCase):
     watch = self.app.create({**options, "mode": "watch"})
     next_state = self.app.update(watch["id"], "advance", {"ply": 0})
     self.assertEqual(next_state["history"][0][:4], [0, -1, -1, 0])
+
+  def test_training_cutoff_overrides_the_winner_on_the_last_step(self):
+    options = {
+      "seat": 0,
+      "north_south": "model-1",
+      "east_west": "model-1",
+      "temperature": 0,
+    }
+    watch = self.app.create({**options, "mode": "watch"})
+    session = self.app.get(watch["id"])
+    self.assertEqual(watch["max_plies"], FOUR_DARK_LENGTH_LIMIT)
+    # RankedPolicy always chooses pass, and the 19th pass eliminates the second orange/green seat.
+    session.max_plies = (PASS_LIMIT - 1) * SEATS + 3
+    for ply in range(session.max_plies):
+      self.assertFalse(watch["done"])
+      watch = self.app.update(session.id, "advance", {"ply": ply})
+    self.assertEqual(session.game.winner, 1)
+    self.assertTrue(watch["done"])
+    self.assertEqual(watch["terminal_reason"], "LENGTH_LIMIT")
+    self.assertEqual(watch["winner"], -1)
+    self.assertEqual(watch["history"][0][9], -1)
+    self.assertEqual(watch["elimination_reasons"][2], "PASS_LIMIT")
+    self.assertEqual(watch["legal"], [])
+    for operation in ("advance", "analysis"):
+      with self.assertRaises(RequestError) as stopped:
+        self.app.update(session.id, operation, {"ply": watch["ply"]})
+      self.assertEqual(stopped.exception.status, 409)
+    self.assertEqual(session.state(), watch)
+
+    human = self.app.create({**options, "mode": "human"})
+    self.assertEqual(human["max_plies"], FOUR_DARK_LENGTH_LIMIT)
+    session = self.app.get(human["id"])
+    session.max_plies = 1
+    finished = self.app.update(session.id, "pass", {"ply": 0})
+    self.assertFalse(session.game.done)
+    self.assertTrue(finished["done"])
+    self.assertEqual(finished["terminal_reason"], "LENGTH_LIMIT")
+    self.assertEqual(finished["legal"], [])
 
   def test_human_only_receives_own_view_and_legal_actions_on_turn(self):
     session, state = self.create("human")
@@ -565,6 +605,10 @@ class ExternalTests(unittest.TestCase):
       options = {"mode": mode, "seat": self.seat, "north_south": "model-1", "east_west": "model-1"}
       opening = self.app.create(options)
       self.assertEqual((opening["first"], opening["turn"], opening["direction"]), (0, 0, -1))
+      if mode == "external":
+        self.assertNotIn("max_plies", opening)
+      else:
+        self.assertEqual(opening["max_plies"], FOUR_DARK_LENGTH_LIMIT)
       configured = self.app.create({**options, "first": 3, "direction": 1})
       self.assertEqual(
         (configured["first"], configured["turn"], configured["direction"]), (3, 3, 1)

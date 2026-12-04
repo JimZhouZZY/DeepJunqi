@@ -17,6 +17,7 @@ import numpy as np
 
 from junqi import (
   CELLS,
+  FOUR_DARK_LENGTH_LIMIT,
   INVENTORY,
   LAYOUT_SIZE,
   PASS_ACTION,
@@ -287,9 +288,18 @@ class Session:
   report_preview: tuple[int, list] | None = None
   last_flag_options: list = field(default_factory=list)
   last_no_move_seats: list = field(default_factory=list)
+  max_plies: int = 0
+
+  @property
+  def length_cutoff(self):
+    return 0 < self.max_plies <= self.game.ply
+
+  @property
+  def done(self):
+    return self.length_cutoff or self.game.done
 
   def human_turn(self):
-    return self.mode == "human" and self.game.turn == self.seat and not self.game.done
+    return self.mode == "human" and self.game.turn == self.seat and not self.done
 
   # 人机和手动录入只发送本席私有信息；观战视角与策略输入分别构造。
   def state(self):
@@ -304,7 +314,7 @@ class Session:
     status = view["global"]
     quiet = int(status[3])
     legal = []
-    if external and not self.game.done:
+    if external and not self.done:
       legal = judge.reported_actions(self.game).tolist()
     elif self.human_turn():
       legal = self.game.legal_actions().tolist()
@@ -328,6 +338,12 @@ class Session:
       "north_south": self.teams[0],
       "east_west": self.teams[1],
     }
+    if self.max_plies:
+      state["max_plies"] = self.max_plies
+    if self.length_cutoff:
+      # 训练中的截断优先于该手本来会触发的胜负或和棋。
+      state.update(done=True, winner=-1, terminal_reason="LENGTH_LIMIT")
+      state["history"][-1][9] = -1
     if multi_view:
       perspectives = []
       for seat in range(SEATS):
@@ -496,6 +512,7 @@ class Workbench:
       "external_play": _EXTERNAL_PLAY,
       "pass_action": PASS_ACTION,
       "pass_limit": PASS_LIMIT,
+      "max_plies": FOUR_DARK_LENGTH_LIMIT,
       "resign_supported": callable(judge.report_resign),
       "scenarios": [
         {key: item.metadata[key] for key in ("id", "title", "category", "target_ply")}
@@ -629,6 +646,7 @@ class Workbench:
       rng,
       quiet_urgency_alpha=alpha,
       reported_opening=reported_opening,
+      max_plies=0 if mode == "external" else FOUR_DARK_LENGTH_LIMIT,
     )
     if len(self.sessions) == _MAX_SESSIONS:
       del self.sessions[next(iter(self.sessions))]
@@ -684,7 +702,7 @@ class Workbench:
       except ValueError as error:
         raise RequestError("补录结果与最新一手不一致。") from error
       return session.state()
-    if game.done:
+    if session.done:
       raise RequestError("本局已结束。", HTTPStatus.CONFLICT)
     action = data.get("action")
     selected_pass = operation == "move" and type(action) is int and action == PASS_ACTION

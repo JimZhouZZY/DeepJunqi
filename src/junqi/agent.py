@@ -19,7 +19,7 @@ from . import (
   board,
   deployment_mask,
 )
-from .checkpoint import read_checkpoint, read_setup_checkpoint, write_json
+from .checkpoint import move_checkpoint_weights, read_checkpoint, read_setup_checkpoint, write_json
 from .heuristics import HEURISTICS, HeuristicPolicy, last_flag_mask, quiet_reversal_mask
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
@@ -71,18 +71,34 @@ def tensor_observation(observation, device, *, include_capture_counts=True):
     )
   if include_capture_counts and "capture_counts" in observation:
     tensors["capture_counts"] = torch.as_tensor(observation["capture_counts"], device=device)
-  for key in ("pass_history", "pass_remaining"):
-    if key in observation:
-      tensors[key] = torch.as_tensor(observation[key], device=device)
+  if (
+    "pass_history" in observation
+    and "pass_remaining" in observation
+    and device is not None
+    and torch.device(device).type == "cuda"
+  ):
+    # 两种跳过状态都是单字节，合并成一次主机到 GPU 的传输。
+    history = np.asarray(observation["pass_history"], dtype=np.int8)
+    remaining = np.asarray(observation["pass_remaining"], dtype=np.uint8)
+    packed = torch.as_tensor(
+      np.concatenate((history, remaining.view(np.int8)), axis=-1), device=device
+    )
+    tensors["pass_history"] = packed[..., :-SEATS]
+    tensors["pass_remaining"] = packed[..., -SEATS:].view(torch.uint8)
+  else:
+    for key in ("pass_history", "pass_remaining"):
+      if key in observation:
+        tensors[key] = torch.as_tensor(observation[key], device=device)
   return tensors
 
 
-def sample_actions(logits, legal_ids):
-  """Sample action IDs and return their local indices and exact log probabilities."""
+def sample_actions(logits, legal_ids, *, logprobs=None):
+  """Sample action IDs and reuse the exact log probabilities when supplied."""
   import torch
   from torch.nn import functional as F
 
-  logprobs = F.log_softmax(logits, dim=1)
+  if logprobs is None:
+    logprobs = F.log_softmax(logits, dim=1)
   # 指数分布取负对数得到 Gumbel 噪声，在合法动作中按策略概率采样。
   noise = torch.empty_like(logits).exponential_().log_()
   index = (logits - noise).argmax(dim=1)
@@ -563,11 +579,14 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
   from .judge import is_two_dark
 
   two = is_two_dark(ruleset)
+  has_pass_policy = "pass_policy" in checkpoint
   if checkpoint.get("ruleset", ruleset) != ruleset:
     raise ValueError(f"checkpoint ruleset {checkpoint['ruleset']!r} does not match {ruleset!r}")
 
   key = "model"
   if two:
+    if has_pass_policy:
+      raise ValueError("the learned pass policy requires a four-dark Ataraxos checkpoint")
     saved = checkpoint["config"]
     config = dict(
       architecture="ataraxos",
@@ -580,8 +599,13 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
       key = "ema_model"
   else:
     config = checkpoint["model_config"]
+    if has_pass_policy:
+      if config.get("architecture") != "ataraxos":
+        raise ValueError("the learned pass policy requires a four-dark Ataraxos checkpoint")
+      config = {**config, "use_pass_policy": True}
   model = make_move_network(ruleset=ruleset, **config).to(device)
-  model.load_state_dict(checkpoint[key])
+  weights = move_checkpoint_weights(checkpoint) if has_pass_policy else checkpoint[key]
+  model.load_state_dict(weights)
   return model.eval(), key
 
 

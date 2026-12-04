@@ -28,8 +28,11 @@ from junqi_four_dark import (
   transform_action,
 )
 
+FOUR_DARK_LENGTH_LIMIT = 800
+
 __all__ = [
   "CELLS",
+  "FOUR_DARK_LENGTH_LIMIT",
   "INVENTORY",
   "KINDS",
   "LAYOUT_SIZE",

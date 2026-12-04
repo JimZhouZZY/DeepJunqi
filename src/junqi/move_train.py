@@ -16,7 +16,17 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from . import CELLS, LAYOUT_SIZE, MAX_HISTORY, NO_ACTION, SEATS, Batch, judge
+from . import (
+  CELLS,
+  LAYOUT_SIZE,
+  MAX_HISTORY,
+  NO_ACTION,
+  PASS_ACTION,
+  PASS_LIMIT,
+  SEATS,
+  Batch,
+  judge,
+)
 from .agent import (
   load_move_weights,
   make_move_network,
@@ -32,6 +42,7 @@ from .checkpoint import (
   atomic_save,
   checkpoint_state,
   device_rng_state,
+  move_checkpoint_weights,
   move_config,
   read_checkpoint,
   reconcile_metrics,
@@ -87,6 +98,7 @@ class Config:
   quiet_draw_penalty_basis: str = "collisions"
   max_plies: int = 0
   length_penalty_start: int = 500
+  allow_pass: bool = False
 
   @property
   def reward_penalty_scale(self):
@@ -282,8 +294,8 @@ def _sample_rollout(
   outcome = F.softmax(outcome_logits, dim=1) if outcome_logits is not None else None
   if quiet_draw_prediction is not None:
     outcome = torch.cat((outcome, quiet_draw_prediction[:, None]), dim=1)
-  moves, local, log_prob = sample_actions(logits, legal_tensor)
   behavior = F.log_softmax(logits, dim=1) if track_behavior else None
+  moves, local, log_prob = sample_actions(logits, legal_tensor, logprobs=behavior)
   if not logits.is_cuda:
     result = (
       moves.cpu().numpy(),
@@ -373,6 +385,13 @@ def _bounded_penalty_prediction(value, inputs, config):
   return value.clamp_min(0).minimum(inputs["quiet_draw_cap"])
 
 
+def _pass_statistics(remaining):
+  return {
+    "pass_actions": int((PASS_LIMIT - remaining).sum()),
+    "pass_limit_eliminations": int(np.count_nonzero(remaining == 0)),
+  }
+
+
 _TRANSFER_ROWS = 65536
 
 
@@ -393,7 +412,15 @@ def _transfer_frames(frames, rollout, first):
   observation = {
     key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
     for key in frames[0].observation
+    if key not in ("pass_history", "pass_remaining")
   }
+  if "pass_history" in frames[0].observation:
+    pass_history = torch.cat([frame.observation["pass_history"] for frame in frames])
+    pass_remaining = torch.cat([frame.observation["pass_remaining"] for frame in frames])
+    # 两块小张量合为一次设备到主机传输，分别保留历史与额度的原始 dtype。
+    packed = torch.cat((pass_history, pass_remaining.view(torch.int8)), dim=1).cpu().numpy()
+    observation["pass_history"] = packed[:, :-SEATS]
+    observation["pass_remaining"] = packed[:, -SEATS:].view(np.uint8)
   legal = torch.cat([frame.legal.flatten() for frame in frames]).cpu().numpy()
   valid = legal >= 0
   ids = legal[valid]
@@ -433,6 +460,7 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     history_limit=config.history_limit,
     device=device,
     library=config.cuda_judge_library,
+    allow_pass=config.allow_pass,
   )
   rollout = Rollout()
   collisions = torch.zeros(config.envs, dtype=torch.int32, device=device)
@@ -468,13 +496,15 @@ def collect_gpu(model, config, rng, device, deadline, setup):
         model, inputs, legal_gpu, config, return_quiet_draw_value=True
       )
       quiet = _bounded_penalty_prediction(quiet, inputs, config)
-      selected, indices, logprobs = sample_actions(logits, legal_gpu)
       behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
+      selected, indices, logprobs = sample_actions(logits, legal_gpu, logprobs=behavior)
       outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
 
       moves.fill_(NO_ACTION).index_copy_(0, active_gpu, selected)
       rows = torch.arange(len(active), device=device)
       collision = cells[rows, selected % CELLS, 1] >= 0
+      if config.allow_pass:
+        collision &= selected != PASS_ACTION
       collisions.index_add_(0, active_gpu, collision.to(torch.int32))
       batch.step(moves)
       frames.append(
@@ -496,6 +526,9 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     state = observed["global"].cpu().numpy()
     pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
     collisions = collisions.cpu().numpy()
+    pass_stats = (
+      _pass_statistics(observed["pass_remaining"].cpu().numpy()) if config.allow_pass else {}
+    )
 
   winner, capped = _terminal_results(state, first, config)
   quiet_draw = _quiet_draw_mask(state) & ~capped
@@ -513,6 +546,7 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     "penalized_quiet_draws": int(np.count_nonzero(quiet_fraction > 0)),
     "quiet_draw_remaining_pieces": int(pieces[quiet_draw].sum()),
     **({"length_cutoffs": int(capped.sum())} if config.max_plies else {}),
+    **pass_stats,
   }
 
 
@@ -537,7 +571,9 @@ def collect(
   if imitation and teacher is None:
     teacher = make_policy(config.teacher, device=device)
   # 一轮固定采样策略，整批棋局结束后再更新网络。
-  batch = Batch(config.envs, seed=int(rng.integers(2**63, dtype=np.int64)))
+  batch = Batch(
+    config.envs, seed=int(rng.integers(2**63, dtype=np.int64)), allow_pass=config.allow_pass
+  )
   if setup is not None:
     layouts = setup.sample_layouts(rng, config.envs)
     if config.random_setup_fraction:
@@ -625,6 +661,8 @@ def collect(
         if history_limit != config.history_limit:
           start = history_limit - config.history_limit
           learner_obs["history"] = learner_obs["history"][:, start:].copy()
+          if config.allow_pass:
+            learner_obs["pass_history"] = learner_obs["pass_history"][:, start:].copy()
           learner_obs["global"][:, 10] = np.minimum(
             learner_obs["global"][:, 10], config.history_limit
           )
@@ -712,6 +750,8 @@ def collect(
         profile.mark("other")
       if collisions is not None:
         occupied = obs["cells"][environments, actions % CELLS, 1] >= 0
+        if config.allow_pass:
+          occupied &= actions != PASS_ACTION
         collisions += active & (actions >= 0) & occupied
       batch.step(actions, canonical=True)
       if profile is not None:
@@ -738,6 +778,8 @@ def collect(
   }
   if config.max_plies:
     stats["length_cutoffs"] = int(capped.sum())
+  if config.allow_pass:
+    stats.update(_pass_statistics(obs["pass_remaining"]))
   if collisions is not None:
     stats.update(
       collisions=int(collisions.sum()),
@@ -874,16 +916,29 @@ def ataraxos_training_rows(advantages, quantile, workers):
   return np.flatnonzero(magnitudes >= max(0.01, threshold))
 
 
-def source_uniform_log_prior(legal, dtype, *, cells=CELLS):
+def source_uniform_log_prior(legal, dtype, *, cells=CELLS, pass_remaining=None):
   # Equal probability for each movable piece, then uniform over its legal destinations.
   valid = legal >= 0
   sources = legal.clamp_min(0).long() // cells
+  if pass_remaining is not None:
+    pass_actions = legal == PASS_ACTION
+    valid &= ~pass_actions
+    sources = sources.masked_fill(pass_actions, 0)
   counts = torch.zeros((len(legal), cells), device=legal.device, dtype=dtype)
   counts.scatter_add_(1, sources, valid.to(dtype))
-  return (
+  prior = (
     -(counts > 0).sum(1, keepdim=True).clamp_min(1).log()
     - counts.gather(1, sources).clamp_min(1).log()
   )
+  if pass_remaining is None:
+    return prior
+  # 按普通走法先验中的最高单项概率分给跳过小额权重，避免阻尼把跳过当作整枚棋子。
+  best_move = prior.masked_fill(~valid, -torch.inf).amax(dim=1, keepdim=True)
+  mass = best_move.exp() * pass_remaining[:, :1].to(dtype) / (100 * PASS_LIMIT)
+  mass = mass.masked_fill(~pass_actions.any(dim=1, keepdim=True), 0)
+  normalizer = mass.log1p()
+  pass_prior = torch.where(valid.any(dim=1, keepdim=True), mass.log() - normalizer, 0)
+  return torch.where(pass_actions, pass_prior, prior - normalizer)
 
 
 def behavior_logprobs(rollout, rows, legal, device):
@@ -982,7 +1037,9 @@ def optimize(
         if config.reward_penalty_scale:
           loss = loss + quiet_loss
         if damping > 0:
-          log_prior = source_uniform_log_prior(legal, probs.dtype)
+          log_prior = source_uniform_log_prior(
+            legal, probs.dtype, pass_remaining=obs.get("pass_remaining")
+          )
           loss = loss + damping * (probs * (finite_logprobs - log_prior)).sum(1).mean()
       if not torch.isfinite(loss):
         raise FloatingPointError("nonfinite loss")
@@ -1029,6 +1086,10 @@ def validate_config(config, args):
     raise ValueError("use_capture_counts must be a boolean")
   if config.use_capture_counts and config.architecture != "ataraxos":
     raise ValueError("capture counts require the Ataraxos move network")
+  if type(config.allow_pass) is not bool:
+    raise ValueError("allow_pass must be a boolean")
+  if config.allow_pass and (config.architecture != "ataraxos" or config.imitation_updates):
+    raise ValueError("voluntary pass requires Ataraxos PPO without imitation")
   if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces"):
     raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
@@ -1149,6 +1210,8 @@ def resolved_config(args, saved, warm=None):
     settings.update(saved["config"])
     if settings["use_capture_counts"] != saved["model_config"].get("use_capture_counts", False):
       raise ValueError("resume has inconsistent capture-count configuration")
+    if settings["allow_pass"] != ("pass_policy" in saved):
+      raise ValueError("resume has inconsistent pass-policy configuration")
   elif warm is not None:
     model = warm["model_config"]
     settings.update(
@@ -1158,6 +1221,7 @@ def resolved_config(args, saved, warm=None):
       transformer_depth=model.get("depth", 8),
       transformer_heads=model.get("heads", 8),
       use_capture_counts=model.get("use_capture_counts", False),
+      allow_pass="pass_policy" in warm,
     )
   for field in fields(Config):
     override = getattr(args, field.name, None)
@@ -1188,6 +1252,8 @@ def resolved_config(args, saved, warm=None):
     target_model.pop("use_capture_counts", None)
     if source_model != target_model or (source_counts and not config.use_capture_counts):
       raise ValueError("warm-start architecture must match the source checkpoint")
+    if "pass_policy" in warm and not config.allow_pass:
+      raise ValueError("warm-start with a learned pass policy requires --allow-pass")
   return config
 
 
@@ -1240,21 +1306,28 @@ def run_workers(args, workers):
   rng = np.random.default_rng(seed)
   torch.manual_seed(seed)
   network = move_config(config)
+  if config.allow_pass:
+    network["use_pass_policy"] = True
   if config.reward_penalty_scale:
     network.pop("architecture")
     model = _AtaraxosQuietDrawNet(**network).to(device)
   else:
     model = make_move_network(**network).to(device)
   if saved is not None:
-    model.load_state_dict(saved["model"])
+    model.load_state_dict(move_checkpoint_weights(saved))
   elif warm is not None:
-    weights = warm["model"]
+    weights = move_checkpoint_weights(warm)
     if config.use_capture_counts and not warm["model_config"].get("use_capture_counts", False):
       # 保留旧网络所有参数，只为新增投影补上模型构造时的零权重。
       projection = "capture_count_projection.weight"
       if projection in weights:
         raise ValueError("warm-start checkpoint has inconsistent capture-count weights")
       weights = {**weights, projection: model.capture_count_projection.weight.detach()}
+    if config.allow_pass and "pass_policy" not in warm:
+      weights = {
+        **weights,
+        **{f"pass_policy.{key}": value for key, value in model.pass_policy.state_dict().items()},
+      }
     model.load_state_dict(weights)
   if config.reward_penalty_scale:
     model.quiet_draw_value = torch.nn.Linear(config.width + 1, 1, device=device)
@@ -1419,6 +1492,8 @@ def run_workers(args, workers):
     )
     if config.max_plies:
       stats.update(max_plies=config.max_plies, length_penalty_start=config.length_penalty_start)
+    if config.allow_pass:
+      stats["allow_pass"] = True
     if config.quiet_draw_penalty:
       if config.quiet_draw_penalty_basis == "remaining-pieces":
         fraction = stats["quiet_draw_remaining_pieces"] / INITIAL_PIECES
@@ -1530,8 +1605,10 @@ def parse_args(argv=None):
         help="evenly assign frozen games across checkpoints and teams",
       )
       continue
-    if field.name == "fused_adam":
-      parser.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=None)
+    if field.name in ("fused_adam", "allow_pass"):
+      parser.add_argument(
+        f"--{field.name.replace('_', '-')}", action=argparse.BooleanOptionalAction, default=None
+      )
       continue
     if field.name == "use_capture_counts":
       parser.add_argument(
