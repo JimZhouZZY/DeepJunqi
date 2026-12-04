@@ -412,7 +412,15 @@ def _transfer_frames(frames, rollout, first):
   observation = {
     key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
     for key in frames[0].observation
+    if key not in ("pass_history", "pass_remaining")
   }
+  if "pass_history" in frames[0].observation:
+    pass_history = torch.cat([frame.observation["pass_history"] for frame in frames])
+    pass_remaining = torch.cat([frame.observation["pass_remaining"] for frame in frames])
+    # 两块小张量合为一次设备到主机传输，分别保留历史与额度的原始 dtype。
+    packed = torch.cat((pass_history, pass_remaining.view(torch.int8)), dim=1).cpu().numpy()
+    observation["pass_history"] = packed[:, :-SEATS]
+    observation["pass_remaining"] = packed[:, -SEATS:].view(np.uint8)
   legal = torch.cat([frame.legal.flatten() for frame in frames]).cpu().numpy()
   valid = legal >= 0
   ids = legal[valid]

@@ -71,9 +71,24 @@ def tensor_observation(observation, device, *, include_capture_counts=True):
     )
   if include_capture_counts and "capture_counts" in observation:
     tensors["capture_counts"] = torch.as_tensor(observation["capture_counts"], device=device)
-  for key in ("pass_history", "pass_remaining"):
-    if key in observation:
-      tensors[key] = torch.as_tensor(observation[key], device=device)
+  if (
+    "pass_history" in observation
+    and "pass_remaining" in observation
+    and device is not None
+    and torch.device(device).type == "cuda"
+  ):
+    # 两种跳过状态都是单字节，合并成一次主机到 GPU 的传输。
+    history = np.asarray(observation["pass_history"], dtype=np.int8)
+    remaining = np.asarray(observation["pass_remaining"], dtype=np.uint8)
+    packed = torch.as_tensor(
+      np.concatenate((history, remaining.view(np.int8)), axis=-1), device=device
+    )
+    tensors["pass_history"] = packed[..., :-SEATS]
+    tensors["pass_remaining"] = packed[..., -SEATS:].view(torch.uint8)
+  else:
+    for key in ("pass_history", "pass_remaining"):
+      if key in observation:
+        tensors[key] = torch.as_tensor(observation[key], device=device)
   return tensors
 
 
