@@ -85,6 +85,12 @@ class Config:
   quiet_draw_penalty: float = 0.0
   quiet_draw_collision_limit: int = 10
   quiet_draw_penalty_basis: str = "collisions"
+  max_plies: int = 0
+  length_penalty_start: int = 500
+
+  @property
+  def reward_penalty_scale(self):
+    return self.quiet_draw_penalty or (1.0 if self.max_plies else 0.0)
 
 
 class TimeBudgetReached(Exception):
@@ -170,7 +176,7 @@ class Rollout:
     )
 
   # 终局后拼接轨迹，为已经淘汰的席位也保留本队最终回报。
-  def finish(self, absolute_winner, quiet_draw_fraction=None):
+  def finish(self, absolute_winner, quiet_draw_fraction=None, *, finish_plies=None, config=None):
     obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes = zip(
       *self.chunks
     )
@@ -190,6 +196,9 @@ class Rollout:
       self.quiet_draw_fraction = quiet_draw_fraction[env]
       self.quiet_draw_prediction = self.outcome_probs[:, 3].copy()
       self.outcome_probs = self.outcome_probs[:, :3].copy()
+    if config is not None and config.max_plies:
+      base = self.targets - config.quiet_draw_penalty * self.quiet_draw_fraction
+      self.terminal_returns = length_adjusted_returns(base, finish_plies[env], config)
     self.chunks.clear()
 
   def __len__(self):
@@ -339,6 +348,31 @@ def _quiet_draw_mask(state):
   )
 
 
+def length_adjusted_returns(base, plies, config):
+  """Decay only the winning reward; at the hard cap every seat receives -1."""
+  if not config.max_plies:
+    return base
+  ramp = np.clip(
+    (plies - config.length_penalty_start) / (config.max_plies - config.length_penalty_start),
+    0,
+    1,
+  ).astype(np.float32)
+  return np.where(plies >= config.max_plies, -1.0, base - 2.0 * ramp * (base == 1))
+
+
+def _terminal_results(state, first, config):
+  capped = state[:, 2] >= config.max_plies if config.max_plies else np.zeros(len(state), dtype=bool)
+  relative_winner = state[:, 5]
+  winner = np.where(~capped & (relative_winner >= 0), (relative_winner + first) % 2, -1)
+  return winner, capped
+
+
+def _bounded_penalty_prediction(value, inputs, config):
+  if config.max_plies:
+    return value.clamp(0, 2 / config.reward_penalty_scale)
+  return value.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+
+
 _TRANSFER_ROWS = 65536
 
 
@@ -415,6 +449,7 @@ def collect_gpu(model, config, rng, device, deadline, setup):
       if config.use_capture_counts and "capture_counts" not in observed:
         raise RuntimeError("Ataraxos training requires the rebuilt CUDA judge with capture_counts")
       metadata = torch.stack((counts, observed["global"][:, 4])).cpu().numpy()
+      # 完整对局批量从第 0 步同步推进，未结束的对局同一步达到上限。
       active = np.flatnonzero(metadata[1] == 0)
       if not len(active):
         break
@@ -432,7 +467,7 @@ def collect_gpu(model, config, rng, device, deadline, setup):
       logits, outcome_logits, quiet = training_forward(
         model, inputs, legal_gpu, config, return_quiet_draw_value=True
       )
-      quiet = quiet.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+      quiet = _bounded_penalty_prediction(quiet, inputs, config)
       selected, indices, logprobs = sample_actions(logits, legal_gpu)
       behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
       outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
@@ -450,6 +485,10 @@ def collect_gpu(model, config, rng, device, deadline, setup):
       if pending_rows >= _TRANSFER_ROWS:
         _transfer_frames(frames, rollout, first)
         pending_rows = 0
+      if config.max_plies and len(frame_lengths) == config.max_plies:
+        # 读取第 max_plies 手之后的局面，用于记录棋盘与终局诊断。
+        observed, _, _ = batch.read()
+        break
 
     batch.check()
     if frames:
@@ -458,22 +497,22 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
     collisions = collisions.cpu().numpy()
 
-  relative_winner = state[:, 5]
-  winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
-  quiet_draw = _quiet_draw_mask(state)
+  winner, capped = _terminal_results(state, first, config)
+  quiet_draw = _quiet_draw_mask(state) & ~capped
   quiet_fraction = (pieces.astype(np.float32) / INITIAL_PIECES) * quiet_draw
-  rollout.finish(winner, quiet_fraction)
+  rollout.finish(winner, quiet_fraction, finish_plies=state[:, 2], config=config)
   rollout.frame_lengths = frame_lengths
   return rollout, {
     "games": config.envs,
     "plies": sum(frame_lengths),
     "samples": len(rollout),
-    "draws": int(np.count_nonzero(winner < 0)),
+    "draws": int(np.count_nonzero((winner < 0) & ~capped)),
     "collisions": int(collisions.sum()),
     "quiet_draws": int(np.count_nonzero(quiet_draw)),
     "zero_collision_quiet_draws": int(np.count_nonzero(quiet_draw & (collisions == 0))),
     "penalized_quiet_draws": int(np.count_nonzero(quiet_fraction > 0)),
     "quiet_draw_remaining_pieces": int(pieces[quiet_draw].sum()),
+    **({"length_cutoffs": int(capped.sum())} if config.max_plies else {}),
   }
 
 
@@ -511,7 +550,7 @@ def collect(
   opponents, opponent_team, pool_slots = assign_opponents(config, rng)
   policies = opponent_pool or (opponent,)
   rollout = Rollout()
-  collisions = np.zeros(config.envs, dtype=np.int32) if config.quiet_draw_penalty else None
+  collisions = np.zeros(config.envs, dtype=np.int32) if config.reward_penalty_scale else None
   environments = np.arange(config.envs)
   use_remaining_pieces = config.quiet_draw_penalty_basis == "remaining-pieces"
   plies = 0
@@ -548,9 +587,8 @@ def collect(
           limit = config.quiet_draw_collision_limit
           cap = (np.maximum(limit - collisions, 0) / limit).astype(np.float32)
         obs["quiet_draw_cap"] = cap
-      if not active.any():
-        relative_winner = global_features[:, 5]
-        winner = np.where(relative_winner >= 0, (relative_winner + first) % 2, -1)
+      if not active.any() or (config.max_plies and global_features[:, 2].max() >= config.max_plies):
+        winner, capped = _terminal_results(global_features, first, config)
         break
       # Canonical observations rotate the acting seat to 0 and rotate the first seat too.
       seats = (first - global_features[:, 11]) % SEATS
@@ -633,7 +671,7 @@ def collect(
             logits, outcome_logits, quiet_value = training_forward(
               model, inputs, legal_tensor, config, return_quiet_draw_value=True
             )
-            quiet_prediction = quiet_value.clamp_min(0).minimum(inputs["quiet_draw_cap"])
+            quiet_prediction = _bounded_penalty_prediction(quiet_value, inputs, config)
           elif config.architecture == "ataraxos":
             logits, outcome_logits = training_forward(
               model, inputs, legal_tensor, config, return_outcome_logits=True
@@ -687,17 +725,19 @@ def collect(
     profile.mark("other")
   quiet_fraction = None
   if collisions is not None:
-    quiet_draw = _quiet_draw_mask(global_features)
-    quiet_fraction = cap * quiet_draw
-  rollout.finish(winner, quiet_fraction)
+    quiet_draw = _quiet_draw_mask(global_features) & ~capped
+    quiet_fraction = cap * quiet_draw if config.quiet_draw_penalty else np.zeros_like(cap)
+  rollout.finish(winner, quiet_fraction, finish_plies=global_features[:, 2], config=config)
   if profile is not None:
     profile.mark("record")
   stats = {
     "games": config.envs,
     "plies": plies,
     "samples": len(rollout),
-    "draws": int(np.count_nonzero(winner < 0)),
+    "draws": int(np.count_nonzero((winner < 0) & ~capped)),
   }
+  if config.max_plies:
+    stats["length_cutoffs"] = int(capped.sum())
   if collisions is not None:
     stats.update(
       collisions=int(collisions.sum()),
@@ -712,28 +752,35 @@ def collect(
       stats["quiet_draw_deficit"] = int(np.maximum(limit - collisions[quiet_draw], 0).sum())
   if len(opponents) and not imitation:
     versus_opponent = winner[opponents]
+    opponent_capped = capped[opponents]
     stats["opponent"] = "pool" if opponent_pool else config.opponent
     stats["opponent_games"] = len(opponents)
     stats["opponent_wins"] = int(
       np.count_nonzero((versus_opponent >= 0) & (versus_opponent != opponent_team[opponents]))
     )
-    stats["opponent_draws"] = int(np.count_nonzero(versus_opponent < 0))
+    stats["opponent_draws"] = int(np.count_nonzero((versus_opponent < 0) & ~opponent_capped))
+    if config.max_plies:
+      stats["opponent_length_cutoffs"] = int(opponent_capped.sum())
     if opponent_pool:
       stats["opponent_pool"] = list(config.opponent_pool)
       for index in range(len(opponent_pool)):
         rows = pool_slots == index
         results = winner[rows]
+        partition_capped = capped[rows]
         games = len(results)
         wins = int(np.count_nonzero((results >= 0) & (results != opponent_team[rows])))
-        draws = int(np.count_nonzero(results < 0))
+        draws = int(np.count_nonzero((results < 0) & ~partition_capped))
+        cutoffs = int(partition_capped.sum())
         stats.update(
           {
             f"opponent_{index}_games": games,
             f"opponent_{index}_wins": wins,
             f"opponent_{index}_draws": draws,
-            f"opponent_{index}_losses": games - wins - draws,
+            f"opponent_{index}_losses": games - wins - draws - cutoffs,
           }
         )
+        if config.max_plies:
+          stats[f"opponent_{index}_length_cutoffs"] = cutoffs
   if profile is not None:
     profile.mark("other")
   return rollout, stats
@@ -773,10 +820,17 @@ def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
   predicted = rollout.outcome_probs[:, 2] - rollout.outcome_probs[:, 0]
   scalar_return = rollout.targets.copy()
   quiet_target = None
-  if quiet_draw_penalty:
-    predicted -= quiet_draw_penalty * rollout.quiet_draw_prediction
-    scalar_return -= quiet_draw_penalty * rollout.quiet_draw_fraction
-    quiet_target = rollout.quiet_draw_fraction.copy()
+  has_length_penalty = hasattr(rollout, "terminal_returns")
+  if quiet_draw_penalty or has_length_penalty:
+    penalty_scale = quiet_draw_penalty or 1.0
+    predicted -= penalty_scale * rollout.quiet_draw_prediction
+    if has_length_penalty:
+      # 价值头仍预测胜和负；现有辅助头预测区别于胜和负的全部扣分。
+      quiet_target = (scalar_return - rollout.terminal_returns) / penalty_scale
+      scalar_return = rollout.terminal_returns.copy()
+    else:
+      scalar_return -= quiet_draw_penalty * rollout.quiet_draw_fraction
+      quiet_target = rollout.quiet_draw_fraction.copy()
     # 保持 NumPy 1 和 2 各自与标量递推一致的运算精度。
     quiet_dtype = (np.float32(0) * 0.2).dtype
   # 每帧内每局至多有一个决策，按帧反向处理仍只查询同席位的后继状态。
@@ -858,7 +912,7 @@ def optimize(
     if categorical:
       returns = ataraxos_returns(rollout, config.quiet_draw_penalty)
       advantages, value_target = returns[:2]
-      quiet_target = returns[2] if config.quiet_draw_penalty else None
+      quiet_target = returns[2] if config.reward_penalty_scale else None
       rows_for_training = ataraxos_training_rows(advantages, config.advantage_quantile, workers)
     else:
       advantages = estimate_advantages(model, rollout, config.minibatch, device, workers)
@@ -879,7 +933,7 @@ def optimize(
       obs, legal = rollout.inputs(rows, device)
       actions = torch.from_numpy(rollout.indices[rows]).long().to(device)
       if categorical:
-        if config.quiet_draw_penalty:
+        if config.reward_penalty_scale:
           logits, values, quiet_value = training_forward(
             learner, obs, legal, config, return_quiet_draw_value=True
           )
@@ -925,7 +979,7 @@ def optimize(
           loss = loss + 0.0 * value_loss
       else:
         loss = loss + (1.0 if categorical else 0.5) * value_loss + config.target_kl * kl_behavior
-        if config.quiet_draw_penalty:
+        if config.reward_penalty_scale:
           loss = loss + quiet_loss
         if damping > 0:
           log_prior = source_uniform_log_prior(legal, probs.dtype)
@@ -981,6 +1035,14 @@ def validate_config(config, args):
     raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
   if config.quiet_draw_penalty and (config.architecture != "ataraxos" or config.imitation_updates):
     raise ValueError("quiet-draw penalty requires Ataraxos PPO without imitation")
+  if config.max_plies and (
+    not 0 <= config.length_penalty_start < config.max_plies
+    or config.architecture != "ataraxos"
+    or config.imitation_updates
+  ):
+    raise ValueError(
+      "a length limit requires Ataraxos PPO and 0 <= length-penalty-start < max-plies"
+    )
   if config.cuda_judge_library and (
     device.type != "cuda"
     or not config.setup_policy
@@ -1178,7 +1240,7 @@ def run_workers(args, workers):
   rng = np.random.default_rng(seed)
   torch.manual_seed(seed)
   network = move_config(config)
-  if config.quiet_draw_penalty:
+  if config.reward_penalty_scale:
     network.pop("architecture")
     model = _AtaraxosQuietDrawNet(**network).to(device)
   else:
@@ -1194,7 +1256,7 @@ def run_workers(args, workers):
         raise ValueError("warm-start checkpoint has inconsistent capture-count weights")
       weights = {**weights, projection: model.capture_count_projection.weight.detach()}
     model.load_state_dict(weights)
-  if config.quiet_draw_penalty:
+  if config.reward_penalty_scale:
     model.quiet_draw_value = torch.nn.Linear(config.width + 1, 1, device=device)
     torch.nn.init.zeros_(model.quiet_draw_value.weight)
     torch.nn.init.zeros_(model.quiet_draw_value.bias)
@@ -1355,6 +1417,8 @@ def run_workers(args, workers):
     stats.update(
       zip(keys, workers.reduce([stats[key] for key in keys], dist.ReduceOp.SUM, torch.int64))
     )
+    if config.max_plies:
+      stats.update(max_plies=config.max_plies, length_penalty_start=config.length_penalty_start)
     if config.quiet_draw_penalty:
       if config.quiet_draw_penalty_basis == "remaining-pieces":
         fraction = stats["quiet_draw_remaining_pieces"] / INITIAL_PIECES

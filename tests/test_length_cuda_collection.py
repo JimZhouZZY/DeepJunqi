@@ -1,0 +1,124 @@
+"""Cover the four-dark length cap through the CUDA collector on CPU-backed tensors."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from junqi import CELLS, LAYOUT_SIZE, NO_ACTION, SEATS, move_train
+
+
+class ScriptedBatch:
+  def __init__(self, terminal_plies, winners, quiet_plies):
+    self.terminal_plies = np.asarray(terminal_plies)
+    self.winners = np.asarray(winners)
+    self.quiet_plies = quiet_plies
+    self.first = np.arange(len(winners)) % SEATS
+    self.tick = 0
+    self.read_ticks = []
+    self.observation = {
+      "cells": torch.full((len(winners), CELLS, 8), -1, dtype=torch.int16),
+      "global": torch.zeros((len(winners), 12), dtype=torch.int32),
+    }
+    # 单一合法动作落在空格；保留 60 枚棋子供静默和棋扣分使用。
+    self.observation["cells"][:, 2:62, 1] = 0
+    self.legal = torch.full((len(winners), 1), NO_ACTION, dtype=torch.int32)
+    self.counts = torch.zeros(len(winners), dtype=torch.int32)
+
+  def read(self):
+    self.read_ticks.append(self.tick)
+    plies = np.minimum(self.tick, self.terminal_plies)
+    done = self.tick >= self.terminal_plies
+    actor = (self.first + plies) % SEATS
+    viewer = np.where(done, self.first, actor)
+    relative_winner = np.where(done & (self.winners >= 0), (self.winners + viewer) % 2, -1)
+    state = self.observation["global"].numpy()
+    state[:, 2] = plies
+    state[:, 3] = np.where(done, self.quiet_plies, 0)
+    state[:, 4] = done
+    state[:, 5] = relative_winner
+    state[:, 6:10] = 1
+    state[:, 11] = (self.first - viewer) % SEATS
+    self.legal[:, 0].numpy()[:] = np.where(done, NO_ACTION, 1)
+    self.counts.numpy()[:] = ~done
+    return self.observation, self.legal, self.counts
+
+  def step(self, actions):
+    np.testing.assert_array_equal(
+      actions.numpy(), np.where(self.tick >= self.terminal_plies, NO_ACTION, 1)
+    )
+    self.tick += 1
+
+  def check(self):
+    assert self.read_ticks[-1] == self.tick
+
+
+class ZeroPolicy(torch.nn.Module):
+  def forward(self, observation, legal, *, return_quiet_draw_value):
+    assert return_quiet_draw_value
+    return (
+      torch.zeros_like(legal, dtype=torch.float32),
+      torch.zeros((len(legal), 3)),
+      torch.zeros(len(legal)),
+    )
+
+
+def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypatch):
+  limit = 800
+  batch = ScriptedBatch(
+    terminal_plies=[500, 650, 799, 799, 799, 800, 801],
+    winners=[0, 1, 0, -1, -1, 0, -1],
+    quiet_plies=[0, 0, 0, 70, 4, 0, 0],
+  )
+  monkeypatch.setattr(move_train, "CudaBatch", lambda *args, **kwargs: batch)
+  config = move_train.Config(
+    envs=len(batch.winners),
+    architecture="ataraxos",
+    greedy_fraction=0,
+    quiet_draw_penalty=0.5,
+    quiet_draw_penalty_basis="remaining-pieces",
+    max_plies=limit,
+    length_penalty_start=500,
+  )
+  setup = SimpleNamespace(
+    sample_layouts=lambda rng, count: np.zeros((count, SEATS, LAYOUT_SIZE), dtype=np.uint8)
+  )
+  rollout, stats = move_train.collect_gpu(
+    ZeroPolicy(), config, np.random.default_rng(12), torch.device("cpu"), None, setup
+  )
+
+  # 一局恰好在第 800 手分胜负，另一局仍在进行。两局都计入截断。
+  assert batch.tick == limit
+  assert batch.read_ticks == list(range(limit + 1))
+  assert rollout.frame_lengths[-1] == 2
+  assert stats["length_cutoffs"] == 2
+  assert stats["draws"] == 2
+  assert stats["quiet_draws"] == stats["zero_collision_quiet_draws"] == 1
+  assert stats["quiet_draw_remaining_pieces"] == 60
+  assert stats["plies"] == stats["samples"] == sum(np.minimum(batch.terminal_plies, limit))
+
+  environment, actor = np.divmod(rollout.trajectories, SEATS)
+  winners = batch.winners[environment]
+  authentic_win = (environment < 3) & (actor % 2 == winners)
+  authentic_loss = (environment < 3) & (actor % 2 != winners)
+  expected_labels = authentic_win.astype(np.float32) - authentic_loss
+  np.testing.assert_array_equal(rollout.targets, expected_labels)
+  expected_returns = np.where(
+    authentic_win,
+    1 - (batch.terminal_plies[environment] - 500) / 150,
+    np.where(authentic_loss | (environment >= 5), -1, np.where(environment == 3, -0.3, 0)),
+  )
+  np.testing.assert_allclose(rollout.terminal_returns, expected_returns, atol=1e-7)
+  assert rollout.obs["global"][:, 2].max() == limit - 1
+
+  advantage, value_targets, penalty_targets = move_train.ataraxos_returns(rollout, 0.5)
+  last_rows = np.unique(rollout.trajectories[::-1], return_index=True)[1]
+  last_rows = len(rollout) - 1 - last_rows
+  np.testing.assert_array_equal(
+    value_targets[last_rows], np.eye(3)[expected_labels[last_rows].astype(int) + 1]
+  )
+  np.testing.assert_allclose(value_targets.sum(axis=1), 1, atol=5e-7)
+  np.testing.assert_allclose(
+    penalty_targets[last_rows], 2 * (expected_labels - expected_returns)[last_rows], atol=1e-6
+  )
+  np.testing.assert_allclose(advantage[last_rows], expected_returns[last_rows], atol=1e-7)
