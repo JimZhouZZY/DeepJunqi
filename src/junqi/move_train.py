@@ -394,11 +394,62 @@ def _bounded_penalty_prediction(value, inputs, config):
   return value.clamp_min(0).minimum(inputs["quiet_draw_cap"])
 
 
-def _pass_statistics(remaining):
-  return {
-    "pass_actions": int((PASS_LIMIT - remaining).sum()),
-    "pass_limit_eliminations": int(np.count_nonzero(remaining == 0)),
+def _rollout_predictions(model, inputs, legal, config):
+  if config.reward_penalty_scale:
+    logits, outcome, quiet = training_forward(
+      model, inputs, legal, config, return_quiet_draw_value=True
+    )
+    return logits, outcome, _bounded_penalty_prediction(quiet, inputs, config)
+  if config.architecture == "ataraxos":
+    logits, outcome = training_forward(model, inputs, legal, config, return_outcome_logits=True)
+    return logits, outcome, None
+  logits, _ = training_forward(model, inputs, legal, config)
+  return logits, None, None
+
+
+def _penalty_cap(config, cells, collisions):
+  if config.quiet_draw_penalty_basis == "remaining-pieces":
+    return (cells[:, :, 1] >= 0).sum(axis=1) / INITIAL_PIECES
+  limit = config.quiet_draw_collision_limit
+  return (limit - collisions).clip(0) / limit
+
+
+def _finish_collection(rollout, config, state, first, plies, collisions, pieces, remaining):
+  """两种裁判使用相同的终局回报和统计口径，截断优先于静默和棋。"""
+  winner, capped = _terminal_results(state, first, config)
+  stats = {
+    "games": len(first),
+    "plies": plies,
+    "draws": int(np.count_nonzero((winner < 0) & ~capped)),
   }
+  if config.max_plies:
+    stats["length_cutoffs"] = int(capped.sum())
+  if remaining is not None:
+    stats["pass_actions"] = int((PASS_LIMIT - remaining).sum())
+    stats["pass_limit_eliminations"] = int(np.count_nonzero(remaining == 0))
+
+  quiet_fraction = None
+  if collisions is not None:
+    quiet = _quiet_draw_mask(state) & ~capped
+    if pieces is not None:
+      fraction = pieces.astype(np.float32) / INITIAL_PIECES
+      stats["quiet_draw_remaining_pieces"] = int(pieces[quiet].sum())
+    else:
+      limit = config.quiet_draw_collision_limit
+      deficit = np.maximum(limit - collisions, 0)
+      fraction = deficit.astype(np.float32) / limit
+      stats["quiet_draw_deficit"] = int(deficit[quiet].sum())
+    quiet_fraction = fraction * quiet if config.quiet_draw_penalty else np.zeros_like(fraction)
+    stats.update(
+      collisions=int(collisions.sum()),
+      quiet_draws=int(quiet.sum()),
+      zero_collision_quiet_draws=int(np.count_nonzero(quiet & (collisions == 0))),
+      penalized_quiet_draws=int(np.count_nonzero(quiet_fraction)),
+    )
+
+  rollout.finish(winner, quiet_fraction, finish_plies=state[:, 2], config=config)
+  stats["samples"] = len(rollout)
+  return stats, winner, capped
 
 
 _TRANSFER_ROWS = 65536
@@ -447,17 +498,19 @@ def _transfer_frames(frames, rollout, first):
   frames.clear()
 
 
-def collect_gpu(model, config, rng, device, deadline, setup):
+def _check_cuda_setup(config, setup):
   if (
-    setup is None
+    not setup
     or config.random_setup_fraction
     or config.greedy_fraction
     or config.imitation_updates
     or config.architecture != "ataraxos"
-    or config.quiet_draw_penalty_basis != "remaining-pieces"
-    or not config.quiet_draw_penalty
   ):
-    raise ValueError("GPU collection requires human setups and pure Ataraxos self-play")
+    raise ValueError("CUDA judge requires human setups and pure Ataraxos self-play")
+
+
+def collect_gpu(model, config, rng, device, deadline, setup):
+  _check_cuda_setup(config, setup)
   # 与 CPU 采样器按相同顺序消耗阵型和对手分配的随机数。
   rng.integers(2**63, dtype=np.int64)
   layouts = setup.sample_layouts(rng, config.envs)
@@ -472,8 +525,8 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     allow_pass=config.allow_pass,
   )
   rollout = Rollout()
-  collisions = torch.zeros(config.envs, dtype=torch.int32, device=device)
-  moves = torch.empty_like(collisions)
+  moves = torch.empty(config.envs, dtype=torch.int32, device=device)
+  collisions = torch.zeros_like(moves) if config.reward_penalty_scale else None
   frames = []
   frame_lengths = []
   pending_rows = 0
@@ -498,23 +551,24 @@ def collect_gpu(model, config, rng, device, deadline, setup):
         for key, value in observed.items()
         if config.use_capture_counts or key != "capture_counts"
       }
-      cells = inputs["cells"]
-      inputs["quiet_draw_cap"] = (cells[:, :, 1] >= 0).sum(1).float() / INITIAL_PIECES
       legal_gpu = legal[:, :width].index_select(0, active_gpu)
-      logits, outcome_logits, quiet = training_forward(
-        model, inputs, legal_gpu, config, return_quiet_draw_value=True
-      )
-      quiet = _bounded_penalty_prediction(quiet, inputs, config)
+      if collisions is not None:
+        hits = collisions[active_gpu] if config.quiet_draw_penalty_basis == "collisions" else None
+        inputs["quiet_draw_cap"] = _penalty_cap(config, inputs["cells"], hits)
+      logits, outcome_logits, quiet = _rollout_predictions(model, inputs, legal_gpu, config)
       behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
       selected, indices, logprobs = sample_actions(logits, legal_gpu, logprobs=behavior)
-      outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
+      outcomes = F.softmax(outcome_logits, dim=1)
+      if quiet is not None:
+        outcomes = torch.cat((outcomes, quiet[:, None]), dim=1)
 
       moves.fill_(NO_ACTION).index_copy_(0, active_gpu, selected)
-      rows = torch.arange(len(active), device=device)
-      collision = cells[rows, selected % CELLS, 1] >= 0
-      if config.allow_pass:
-        collision &= selected != PASS_ACTION
-      collisions.index_add_(0, active_gpu, collision.to(torch.int32))
+      if collisions is not None:
+        rows = torch.arange(len(active), device=device)
+        collision = inputs["cells"][rows, selected % CELLS, 1] >= 0
+        if config.allow_pass:
+          collision &= selected != PASS_ACTION
+        collisions.index_add_(0, active_gpu, collision.to(torch.int32))
       batch.step(moves)
       frames.append(
         _Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes)
@@ -533,30 +587,19 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     if frames:
       _transfer_frames(frames, rollout, first)
     state = observed["global"].cpu().numpy()
-    pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
-    collisions = collisions.cpu().numpy()
-    pass_stats = (
-      _pass_statistics(observed["pass_remaining"].cpu().numpy()) if config.allow_pass else {}
-    )
+    pieces = None
+    if collisions is not None:
+      collisions = collisions.cpu().numpy()
+      if config.quiet_draw_penalty_basis == "remaining-pieces":
+        pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
+    remaining = observed["pass_remaining"].cpu().numpy() if config.allow_pass else None
 
-  winner, capped = _terminal_results(state, first, config)
-  quiet_draw = _quiet_draw_mask(state) & ~capped
-  quiet_fraction = (pieces.astype(np.float32) / INITIAL_PIECES) * quiet_draw
-  rollout.finish(winner, quiet_fraction, finish_plies=state[:, 2], config=config)
+  stats, _, _ = _finish_collection(
+    rollout, config, state, first, sum(frame_lengths), collisions, pieces, remaining
+  )
+  # 批量传输合并了多帧，TD 计算仍需每一步的原始活跃行数。
   rollout.frame_lengths = frame_lengths
-  return rollout, {
-    "games": config.envs,
-    "plies": sum(frame_lengths),
-    "samples": len(rollout),
-    "draws": int(np.count_nonzero((winner < 0) & ~capped)),
-    "collisions": int(collisions.sum()),
-    "quiet_draws": int(np.count_nonzero(quiet_draw)),
-    "zero_collision_quiet_draws": int(np.count_nonzero(quiet_draw & (collisions == 0))),
-    "penalized_quiet_draws": int(np.count_nonzero(quiet_fraction > 0)),
-    "quiet_draw_remaining_pieces": int(pieces[quiet_draw].sum()),
-    **({"length_cutoffs": int(capped.sum())} if config.max_plies else {}),
-    **pass_stats,
-  }
+  return rollout, stats
 
 
 def collect(
@@ -624,17 +667,10 @@ def collect(
         )
       global_features = obs["global"]
       active = global_features[:, 4] == 0
-      if collisions is not None:
-        if use_remaining_pieces:
-          pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
-          cap = pieces.astype(np.float32) / INITIAL_PIECES
-        else:
-          limit = config.quiet_draw_collision_limit
-          cap = (np.maximum(limit - collisions, 0) / limit).astype(np.float32)
-        obs["quiet_draw_cap"] = cap
       if not active.any() or (config.max_plies and global_features[:, 2].max() >= config.max_plies):
-        winner, capped = _terminal_results(global_features, first, config)
         break
+      if collisions is not None:
+        obs["quiet_draw_cap"] = _penalty_cap(config, obs["cells"], collisions).astype(np.float32)
       # Canonical observations rotate the acting seat to 0 and rotate the first seat too.
       seats = (first - global_features[:, 11]) % SEATS
       learner_rows = np.flatnonzero(active & ((opponent_team != seats % 2) | imitation))
@@ -712,19 +748,9 @@ def collect(
               "h2d" if device.type == "cuda" else "observation_packing",
               synchronize=True,
             )
-          outcome_logits = None
-          quiet_prediction = None
-          if collisions is not None:
-            logits, outcome_logits, quiet_value = training_forward(
-              model, inputs, legal_tensor, config, return_quiet_draw_value=True
-            )
-            quiet_prediction = _bounded_penalty_prediction(quiet_value, inputs, config)
-          elif config.architecture == "ataraxos":
-            logits, outcome_logits = training_forward(
-              model, inputs, legal_tensor, config, return_outcome_logits=True
-            )
-          else:
-            logits, _ = training_forward(model, inputs, legal_tensor, config)
+          logits, outcome_logits, quiet_prediction = _rollout_predictions(
+            model, inputs, legal_tensor, config
+          )
           if profile is not None:
             profile.mark("learner_forward", synchronize=True)
           selected, indices, logprobs, behavior, outcome_probs = _sample_rollout(
@@ -772,35 +798,21 @@ def collect(
 
   if profile is not None:
     profile.mark("other")
-  quiet_fraction = None
-  if collisions is not None:
-    quiet_draw = _quiet_draw_mask(global_features) & ~capped
-    quiet_fraction = cap * quiet_draw if config.quiet_draw_penalty else np.zeros_like(cap)
-  rollout.finish(winner, quiet_fraction, finish_plies=global_features[:, 2], config=config)
+  pieces = None
+  if collisions is not None and use_remaining_pieces:
+    pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
+  stats, winner, capped = _finish_collection(
+    rollout,
+    config,
+    global_features,
+    first,
+    plies,
+    collisions,
+    pieces,
+    obs["pass_remaining"] if config.allow_pass else None,
+  )
   if profile is not None:
     profile.mark("record")
-  stats = {
-    "games": config.envs,
-    "plies": plies,
-    "samples": len(rollout),
-    "draws": int(np.count_nonzero((winner < 0) & ~capped)),
-  }
-  if config.max_plies:
-    stats["length_cutoffs"] = int(capped.sum())
-  if config.allow_pass:
-    stats.update(_pass_statistics(obs["pass_remaining"]))
-  if collisions is not None:
-    stats.update(
-      collisions=int(collisions.sum()),
-      quiet_draws=int(np.count_nonzero(quiet_draw)),
-      zero_collision_quiet_draws=int(np.count_nonzero(quiet_draw & (collisions == 0))),
-      penalized_quiet_draws=int(np.count_nonzero(quiet_fraction > 0)),
-    )
-    if use_remaining_pieces:
-      stats["quiet_draw_remaining_pieces"] = int(pieces[quiet_draw].sum())
-    else:
-      limit = config.quiet_draw_collision_limit
-      stats["quiet_draw_deficit"] = int(np.maximum(limit - collisions[quiet_draw], 0).sum())
   if len(opponents) and not imitation:
     games, wins, losses, draws, cutoffs = _opponent_results(
       winner[opponents], opponent_team[opponents], capped[opponents]
@@ -1109,17 +1121,10 @@ def validate_config(config, args):
     raise ValueError(
       "a length limit requires Ataraxos PPO and 0 <= length-penalty-start < max-plies"
     )
-  if config.cuda_judge_library and (
-    device.type != "cuda"
-    or not config.setup_policy
-    or config.random_setup_fraction
-    or config.greedy_fraction
-    or config.imitation_updates
-    or config.architecture != "ataraxos"
-    or config.quiet_draw_penalty_basis != "remaining-pieces"
-    or not config.quiet_draw_penalty
-  ):
-    raise ValueError("CUDA judge requires human setups and pure Ataraxos self-play")
+  if config.cuda_judge_library:
+    if device.type != "cuda":
+      raise ValueError("CUDA judge requires a CUDA device")
+    _check_cuda_setup(config, config.setup_policy)
   if config.cuda_judge_library and not Path(config.cuda_judge_library).is_file():
     raise ValueError(f"CUDA judge library not found: {config.cuda_judge_library}")
   if config.cuda_judge_library and getattr(args, "profile_rollout_updates", 0):

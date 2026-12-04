@@ -420,6 +420,17 @@ class SetupSamples:
   entropy: torch.Tensor
   policy_entropy: torch.Tensor | None = None
 
+  def to(self, device):
+    return SetupSamples(
+      layouts=self.layouts,
+      selected_log_probs=self.selected_log_probs.to(device),
+      behavior_log_probs=self.behavior_log_probs.to(device),
+      legal_masks=self.legal_masks.to(device),
+      outcome_logits=self.outcome_logits.to(device),
+      entropy=self.entropy.to(device),
+      policy_entropy=None if self.policy_entropy is None else self.policy_entropy.to(device),
+    )
+
   @property
   def pool_hash(self) -> str:
     return hashlib.sha256(self.layouts.tobytes()).hexdigest()

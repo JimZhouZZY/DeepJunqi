@@ -1,6 +1,6 @@
 # 双人暗棋 Warm-start 与布局库训练
 
-固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双人分支交接](two-dark-handoff.md)。
+固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双暗军棋训练与交接](two-dark-handoff.md)。
 
 1. `junqi.move_train --ruleset two-dark-v1 imitate` 使用合法随机布局和双人启发式教师做模仿学习。
 2. `utils/two_dark_page/build_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
