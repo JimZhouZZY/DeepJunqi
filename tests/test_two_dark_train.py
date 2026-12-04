@@ -8,11 +8,50 @@ import torch
 from junqi import judge
 from junqi.checkpoint import reconcile_metrics, training_output
 from junqi.move_train import (
+  SegmentConfig,
+  _load_policy_checkpoint,
   _td_lambda_gae,
   _uniform_log_prior,
   source_uniform_log_prior,
   terminal_outcomes,
 )
+from junqi.networks import AtaraxosMoveNet
+
+
+@pytest.mark.parametrize("version", ["v1", "v2", "v5"])
+def test_frozen_opponent_reuses_raw_move_weights(tmp_path, version):
+  config = dict(width=16, depth=1, heads=2, history_limit=4)
+  model = AtaraxosMoveNet(
+    ruleset=judge.two_dark.RULESET, width=16, depth=1, heads=2, history_length=4
+  ).eval()
+  weights = model.state_dict()
+  path = tmp_path / "opponent.pt"
+  torch.save(
+    {
+      "format": f"two-dark-ataraxos-{version}",
+      "config": config,
+      "model": weights,
+      "ema_model": {**weights, "outcome.bias": weights["outcome.bias"] + 1},
+    },
+    path,
+  )
+  opponent = _load_policy_checkpoint(path, SegmentConfig(history_limit=4), "cpu")
+  assert not opponent.training and not any(p.requires_grad for p in opponent.parameters())
+  obs = {
+    "cells": torch.zeros(1, judge.two_dark.CELLS, 8, dtype=torch.int16),
+    "global": torch.zeros(1, 12, dtype=torch.int32),
+    "history": torch.full((1, 4, 10), -1),
+  }
+  legal = torch.tensor([[1, 2]])
+  with torch.inference_mode():
+    torch.testing.assert_close(
+      opponent.forward_distribution(obs, legal),
+      model.forward_distribution(obs, legal),
+      rtol=0,
+      atol=0,
+    )
+  with pytest.raises(ValueError, match="history length"):
+    _load_policy_checkpoint(path, SegmentConfig(history_limit=8), "cpu")
 
 
 def test_two_dark_source_prior_equalizes_movable_sources():

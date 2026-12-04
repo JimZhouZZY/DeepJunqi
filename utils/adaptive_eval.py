@@ -96,22 +96,6 @@ def _strong_anchor(reports):
   return anchor
 
 
-class _WindowedHeuristic:
-  """只向启发式策略提供它声明需要的公开历史。"""
-
-  def __init__(self, policy):
-    self.policy = policy
-    self.history_length = policy.history_length
-
-  def __call__(self, observation, ids, offsets, rng):
-    features = observation["global"].copy()
-    features[:, 10] = np.minimum(features[:, 10], self.history_length)
-    view = dict(observation)
-    view["history"] = observation["history"][:, -self.history_length :]
-    view["global"] = features
-    return self.policy(view, ids, offsets, rng)
-
-
 def _init_worker(devices, candidate, opponent, history_length):
   import torch
 
@@ -125,8 +109,6 @@ def _init_worker(devices, candidate, opponent, history_length):
   if _candidate.history_length != history_length:
     raise ValueError(f"expected history length {history_length}: {candidate}")
   _opponent = make_policy(opponent, device)
-  if opponent == STRONG:
-    _opponent = _WindowedHeuristic(_opponent)
 
 
 def _play_shard(index, layouts, seed):

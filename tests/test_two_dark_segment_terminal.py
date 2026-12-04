@@ -119,3 +119,4 @@ def test_opponent_stats_count_each_finished_game_once(frozen_seat, winner, games
       model, opponent, batch, config, "cpu", batch.first, torch.tensor([frozen_seat]), update
     )
     assert (stats["opponent_games"], stats["opponent_wins"], stats["opponent_draws"]) == expected
+    assert stats["learner_wins"] == expected[0] - expected[1] - expected[2]

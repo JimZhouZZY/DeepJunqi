@@ -331,6 +331,15 @@ def _sample_rollout(
   return selected, indices, logprobs, behavior, outcome_probs
 
 
+def _opponent_results(winner, opponent_team, capped):
+  """从冻结对手的视角统计赛果，步数截断单列。"""
+  games = len(winner)
+  wins = int(np.count_nonzero((winner >= 0) & (winner == opponent_team) & ~capped))
+  draws = int(np.count_nonzero((winner < 0) & ~capped))
+  cutoffs = int(capped.sum())
+  return games, wins, games - wins - draws - cutoffs, draws, cutoffs
+
+
 def assign_opponents(config, rng):
   opponents = rng.permutation(config.envs)[: round(config.envs * config.greedy_fraction)]
   slots = np.arange(len(opponents))
@@ -793,32 +802,28 @@ def collect(
       limit = config.quiet_draw_collision_limit
       stats["quiet_draw_deficit"] = int(np.maximum(limit - collisions[quiet_draw], 0).sum())
   if len(opponents) and not imitation:
-    versus_opponent = winner[opponents]
-    opponent_capped = capped[opponents]
-    stats["opponent"] = "pool" if opponent_pool else config.opponent
-    stats["opponent_games"] = len(opponents)
-    stats["opponent_wins"] = int(
-      np.count_nonzero((versus_opponent >= 0) & (versus_opponent != opponent_team[opponents]))
+    games, wins, losses, draws, cutoffs = _opponent_results(
+      winner[opponents], opponent_team[opponents], capped[opponents]
     )
-    stats["opponent_draws"] = int(np.count_nonzero((versus_opponent < 0) & ~opponent_capped))
+    stats["opponent"] = "pool" if opponent_pool else config.opponent
+    stats.update(
+      opponent_games=games, learner_wins=losses, opponent_wins=wins, opponent_draws=draws
+    )
     if config.max_plies:
-      stats["opponent_length_cutoffs"] = int(opponent_capped.sum())
+      stats["opponent_length_cutoffs"] = cutoffs
     if opponent_pool:
       stats["opponent_pool"] = list(config.opponent_pool)
       for index in range(len(opponent_pool)):
         rows = pool_slots == index
-        results = winner[rows]
-        partition_capped = capped[rows]
-        games = len(results)
-        wins = int(np.count_nonzero((results >= 0) & (results != opponent_team[rows])))
-        draws = int(np.count_nonzero((results < 0) & ~partition_capped))
-        cutoffs = int(partition_capped.sum())
+        games, wins, losses, draws, cutoffs = _opponent_results(
+          winner[rows], opponent_team[rows], capped[rows]
+        )
         stats.update(
           {
             f"opponent_{index}_games": games,
             f"opponent_{index}_wins": wins,
             f"opponent_{index}_draws": draws,
-            f"opponent_{index}_losses": games - wins - draws - cutoffs,
+            f"opponent_{index}_losses": losses,
           }
         )
         if config.max_plies:
@@ -1261,12 +1266,16 @@ def run(args):
   workers = Workers(args.device)
   workers.initialize()
   try:
-    run_workers(args, workers)
+    output = Path(args.output_dir)
+    with training_output(
+      output, args.resume, fork=getattr(args, "fork_opponent", None) is not None
+    ):
+      run_workers(args, workers, output)
   finally:
     workers.close()
 
 
-def run_workers(args, workers):
+def run_workers(args, workers, output):
   saved = read_checkpoint(args.resume)
   warm_path = getattr(args, "warm_start", None)
   warm = read_checkpoint(warm_path)
@@ -1279,23 +1288,14 @@ def run_workers(args, workers):
   config = resolved_config(args, saved, warm)
   device = workers.device
 
-  output = Path(args.output_dir)
-  output.mkdir(parents=True, exist_ok=True)
   latest = output / "latest.pt"
   metrics_path = output / "metrics.jsonl"
   latest_every = getattr(args, "latest_every", 1)
   snapshot_weights_only = getattr(args, "snapshot_weights_only", False)
   stop_arg = getattr(args, "stop_file", None)
   stop_file = Path(stop_arg) if stop_arg is not None else None
-  # All ranks check the same existing checkpoint before rank 0 can write.
   had_latest = latest.exists()
   fork_opponent = getattr(args, "fork_opponent", None)
-  if fork_opponent is not None and any(output.iterdir()):
-    raise ValueError("fork-opponent requires a new empty output directory")
-  if had_latest and (not args.resume or Path(args.resume).resolve() != latest.resolve()):
-    raise ValueError(
-      "output contains a checkpoint; resume latest.pt or choose a new output directory"
-    )
 
   torch.set_num_threads(args.threads)
   seed = (
@@ -1961,6 +1961,11 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
     "opponent_wins": int(opponent_wins.sum()),
     "opponent_draws": int(opponent_draws.sum()),
   }
+  opponent_stats["learner_wins"] = (
+    opponent_stats["opponent_games"]
+    - opponent_stats["opponent_wins"]
+    - opponent_stats["opponent_draws"]
+  )
   return (
     {
       "observation": observations,
@@ -2189,22 +2194,17 @@ def update_ema(ema_model, model, decay):
 
 def _load_policy_checkpoint(path, config, device):
   checkpoint = torch.load(path, map_location=device, weights_only=False)
-  if checkpoint.get("format") not in ("two-dark-ataraxos-v1", "two-dark-ataraxos-v2"):
+  if checkpoint.get("format") not in (
+    "two-dark-ataraxos-v1",
+    "two-dark-ataraxos-v2",
+    "two-dark-ataraxos-v5",
+  ):
     raise ValueError(f"unsupported two-dark opponent checkpoint format: {path}")
-  source = checkpoint.get("config", {})
-  expected = (config.width, config.history_limit, config.depth, config.heads)
-  actual = (
-    int(source.get("width", -1)),
-    int(source.get("history_limit", -1)),
-    int(source.get("depth", -1)),
-    int(source.get("heads", -1)),
-  )
-  if actual != expected:
-    raise ValueError(f"opponent checkpoint architecture {actual} does not match {expected}")
+  # 双方各自前向计算，共用裁判提供的历史窗口。冻结对手沿用原训练权重。
   policy, _ = load_move_weights(checkpoint, device, ruleset=judge.two_dark.RULESET)
-  for parameter in policy.parameters():
-    parameter.requires_grad_(False)
-  return policy
+  if policy.history_length != config.history_limit:
+    raise ValueError("opponent history length must match the training observation")
+  return policy.requires_grad_(False)
 
 
 def train_segments(args):
