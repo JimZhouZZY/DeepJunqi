@@ -294,8 +294,8 @@ def _sample_rollout(
   outcome = F.softmax(outcome_logits, dim=1) if outcome_logits is not None else None
   if quiet_draw_prediction is not None:
     outcome = torch.cat((outcome, quiet_draw_prediction[:, None]), dim=1)
-  moves, local, log_prob = sample_actions(logits, legal_tensor)
   behavior = F.log_softmax(logits, dim=1) if track_behavior else None
+  moves, local, log_prob = sample_actions(logits, legal_tensor, logprobs=behavior)
   if not logits.is_cuda:
     result = (
       moves.cpu().numpy(),
@@ -496,8 +496,8 @@ def collect_gpu(model, config, rng, device, deadline, setup):
         model, inputs, legal_gpu, config, return_quiet_draw_value=True
       )
       quiet = _bounded_penalty_prediction(quiet, inputs, config)
-      selected, indices, logprobs = sample_actions(logits, legal_gpu)
       behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
+      selected, indices, logprobs = sample_actions(logits, legal_gpu, logprobs=behavior)
       outcomes = torch.cat((F.softmax(outcome_logits, dim=1), quiet[:, None]), dim=1)
 
       moves.fill_(NO_ACTION).index_copy_(0, active_gpu, selected)

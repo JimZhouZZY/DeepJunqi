@@ -40,11 +40,13 @@ class TrainingTests(unittest.TestCase):
   def test_cpu_ppo_trains_passes_and_resumes_the_learned_policy(self):
     from argparse import Namespace
 
-    def always_pass(logits, legal):
+    def always_pass(logits, legal, *, logprobs=None):
       index = (legal == PASS_ACTION).long().argmax(dim=1, keepdim=True)
       action = legal.gather(1, index)
       self.assertTrue(torch.all(action == PASS_ACTION))
-      return action[:, 0], index[:, 0], logits.log_softmax(dim=1).gather(1, index)[:, 0]
+      if logprobs is None:
+        logprobs = logits.log_softmax(dim=1)
+      return action[:, 0], index[:, 0], logprobs.gather(1, index)[:, 0]
 
     with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
       output = Path(tmp)

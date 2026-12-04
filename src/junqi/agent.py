@@ -92,12 +92,13 @@ def tensor_observation(observation, device, *, include_capture_counts=True):
   return tensors
 
 
-def sample_actions(logits, legal_ids):
-  """Sample action IDs and return their local indices and exact log probabilities."""
+def sample_actions(logits, legal_ids, *, logprobs=None):
+  """Sample action IDs and reuse the exact log probabilities when supplied."""
   import torch
   from torch.nn import functional as F
 
-  logprobs = F.log_softmax(logits, dim=1)
+  if logprobs is None:
+    logprobs = F.log_softmax(logits, dim=1)
   # 指数分布取负对数得到 Gumbel 噪声，在合法动作中按策略概率采样。
   noise = torch.empty_like(logits).exponential_().log_()
   index = (logits - noise).argmax(dim=1)
