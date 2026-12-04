@@ -5,9 +5,11 @@ from junqi import KINDS, LAYOUT_SIZE, setup_train
 from junqi.joint_train import (
   _deserialize_setup_replay,
   _replace_setup_samples,
+  _sample_setup_records,
   _serialize_setup_replay,
   _setup_outcomes,
   _subset_setup_samples,
+  _trim_setup_replay,
 )
 from junqi.networks import AtaraxosSetupNet
 from junqi.setup_train import SetupSamples, sample_layouts, sample_setup_pool, save_bank, setup_loss
@@ -193,3 +195,40 @@ def test_joint_reset_replaces_both_seats_only_for_finished_games():
     torch.testing.assert_close(getattr(batch, key)[2:4], saved[key])
   np.testing.assert_array_equal(batch.layouts[replaced], fresh.layouts)
   np.testing.assert_array_equal(batch.layouts[2:4], saved_layout)
+
+
+def test_joint_replay_samples_only_selected_rows_in_original_random_order(monkeypatch):
+  model = AtaraxosSetupNet(width=16, depth=1, heads=2)
+  records = [
+    sample_setup_pool(model, n, np.random.default_rng(i), "cpu") for i, n in enumerate([2, 5, 1, 4])
+  ]
+  records[1].policy_entropy = None
+  outcomes = list(torch.arange(12).split([2, 5, 1, 4]))
+  reference = _serialize_setup_replay(records, outcomes)
+  transfers = []
+  move = SetupSamples.to
+
+  def record_transfer(self, device):
+    transfers.append(len(self.layouts))
+    return move(self, device)
+
+  monkeypatch.setattr(SetupSamples, "to", record_transfer)
+  for count in (0, 1, 7, 12, 16):
+    rng = np.random.default_rng(7)
+    expected_rng = np.random.default_rng(7)
+    samples, targets = _sample_setup_records(records, outcomes, count, rng, "cpu")
+    if not count:
+      assert samples is None and not targets.numel() and not transfers
+      continue
+    rows = expected_rng.choice(12, count, replace=False) if count < 12 else np.arange(12)
+    assert transfers[-1] == len(rows)
+    assert rng.random() == expected_rng.random()
+    actual = _serialize_setup_replay([samples], [targets])
+    for key, value in reference.items():
+      np.testing.assert_array_equal(actual[key], value[rows])
+
+  records, outcomes = _deserialize_setup_replay(reference)
+  _trim_setup_replay(records, outcomes, 3)
+  trimmed = _serialize_setup_replay(records, outcomes)
+  for key, value in reference.items():
+    np.testing.assert_array_equal(trimmed[key], value[-3:])

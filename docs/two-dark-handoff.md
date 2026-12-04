@@ -1,6 +1,6 @@
-# 双人暗棋分支交接
+# 双暗军棋训练与交接
 
-`feat/two-player-dark` 包含双人规则裁判、CUDA 批处理、行棋与布阵联合学习、固定布局对照训练和独立评测。原四人 Python API 和网络参数结构沿用主分支。
+双暗军棋已合入主分支。双暗 CUDA 裁判支持固定布阵的行棋训练，也支持在同一批自博弈对局上联合学习行棋与布阵。
 
 ## 从仓库根目录运行
 
@@ -22,7 +22,9 @@ python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT"
 python -m utils.two_dark_page.build_layout_library --output runs/eval-layouts.npz --count 8192
 ```
 
-在原运行目录续训时，使用 `--resume runs/two-dark/latest.pt`，并沿用网络尺寸。此文件默认每 10 次更新保存一次，里程碑及计划结束时也会保存。它保存优化器、布阵回放和 PyTorch 随机状态。恢复时重新生成进行中的对局和布阵池。每 50 次更新生成独立评测快照，保存行棋与布阵权重，供评测追赶进度。
+在原运行目录续训时，使用 `--resume runs/two-dark/latest.pt`，并沿用网络尺寸。此文件默认每 10 次更新保存一次，里程碑及计划结束时也会保存。它保存优化器、布阵回放和 PyTorch 随机状态。每 50 次更新生成独立评测快照，保存行棋与布阵权重。
+
+启动和恢复时为每局生成红黑两份阵型。随后只为已结束的对局重新布阵，未结束的对局沿用原阵型。`setup_pool_hash` 记录本进程当前整批开局阵型的哈希。旧日志的同名字段记录当轮预生成的阵型池。
 
 使用独立评测进程时，将它的可见设备限制在获分配的 GPU 范围内。`REFERENCE_PT` 是同一个长期保留的可信基准文件，`REFERENCE_UPDATE` 为其真实更新编号。固定布局评测将候选与基准交换席位，以 `(胜局数 + 0.5 × 和局数) / 总局数` 计算得分。随机对手独立报告。只加载可信来源的 checkpoint。
 

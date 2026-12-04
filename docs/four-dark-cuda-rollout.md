@@ -38,7 +38,9 @@ NVCC=/usr/local/cuda/bin/nvcc CUDA_ARCH=sm_80 bash utils/build_cuda.sh
 bash utils/eit/train.sh /path/to/run
 ```
 
-静默和棋按终局在场棋子数扣 `0.5 × 在场数 / 100`，同一扣分用于两队。PPO 的三分类价值目标仍保留和棋标签，额外的价值头预测扣分的期望。评测沿用正式棋规，和棋计半分。
+EIT 启动配置对静默和棋按终局在场棋子数扣 `0.5 × 在场数 / 100`，同一扣分用于两队。PPO 的三分类价值目标仍保留和棋标签，额外的价值头预测扣分的期望。评测沿用正式棋规，和棋计半分。
+
+直接运行行棋训练时，CPU 与 CUDA 裁判共用终局回报。`--quiet-draw-penalty 0` 关闭静默扣分，局长参数仍可独立启用。启用静默扣分时，`--quiet-draw-penalty-basis` 可选 `remaining-pieces`（剩余棋子比例）或 `collisions`（距指定交战次数的缺口比例）。
 
 四暗 Ataraxos PPO 可用 `--max-plies 800 --length-penalty-start 500` 启用局长规则。500 步以内结束的胜局记 `+1`，第 `n` 步结束且 `500 < n < 800` 时，胜方回报为 `1 - (n - 500) / 150`。达到第 800 步时采样终止，四席回报均为 `-1`，包括此前已经退场的席位。达到上限前，负方、普通和棋和静默和棋沿用各自的回报。`metrics.jsonl` 用 `length_cutoffs` 单列截断局数；评测仍按正式棋规计分。
 
