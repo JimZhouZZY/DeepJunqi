@@ -127,12 +127,8 @@ __device__ inline bool has_move_from(const DeviceGame &game, const DeviceBoard &
   if (!legal_detail::movable_source(game, board, seat, source)) {
     return false;
   }
-  if (game.allow_pass) {
-    // 跳过模式允许暂时堵住的棋子等待，将大本营和本身不可移动的棋子排除。
-    return board.road_offsets[source] != board.road_offsets[source + 1] ||
-           board.rail_offsets[source] != board.rail_offsets[source + 1];
-  }
-  return legal_detail::has_open_neighbor(game, board, seat, source);
+  // 退场检查中只把队友占据的相邻格视为空位，合法走法仍按实际盘面生成。
+  return legal_detail::has_open_neighbor(game, board, seat, source, game.allow_pass);
 }
 
 __device__ inline void eliminate_no_legal_moves(DeviceGame &game, const DeviceBoard &board,

@@ -237,7 +237,6 @@ private:
   void settle_pieces(const Event &event, Piece attacker, bool reveal_engineer);
   void eliminate(Seat seat, EliminationReason reason, Event &event);
   void eliminate_immobile_seats(Event &event);
-  void eliminate_intrinsically_immobile_seats(Event &event);
   void settle_turn(Seat candidate, Event &event);
   [[nodiscard]] Seat next_seat(Seat seat) const;
   void advance(Seat candidate, Event &event);
