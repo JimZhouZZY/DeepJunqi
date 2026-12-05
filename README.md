@@ -8,6 +8,14 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 **四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/four-dark-rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
+## 战力
+
+下图展示**四暗行棋**模型的 Elo 随累计训练代数的变化。
+
+![四暗战力图](docs/elo-by-generation.png)
+
+（223 个模型两两换边对局，每个模型各打 3,552 盘）[完整战力表](docs/four-dark-elo.md)
+
 ## 项目架构
 
 箭头从调用方指向它使用的实现。两种玩法共用 Python 入口，各自保留棋盘、战斗和终局规则。
@@ -192,7 +200,7 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 
 四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋局数与最长静默段的中位数。候选和对手均可使用权重路径或内置策略名。
 
-## Elo 联赛分
+## Elo
 
 将同一玩法的行棋权重作为列表传给 `utils.elo`。每对模型在同一开局交换席位，胜计 1 分、和计 0.5 分。首个模型固定为 1500 分，其余分数由全场赛果拟合。默认每组打八对，共十六盘。
 
@@ -234,6 +242,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [教师预训练与热启动](docs/two-dark-warm-start.md) | 固定布局实验的模仿及热启动命令 |
 | 双暗 | [开发交接记录](docs/two-dark-handoff.md) | 构建、验证、评测与文件来源 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
+| 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
