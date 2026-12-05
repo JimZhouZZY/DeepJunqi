@@ -214,9 +214,9 @@ class TrainingTests(unittest.TestCase):
     config = Config(max_plies=800)
     for base, expected in (
       (1, [1, 1, 149 / 150, 0, -149 / 150, -1, -1]),
-      (0, [0, 0, 0, 0, 0, -1, -1]),
+      (0, [0, 0, -1 / 300, -0.5, -299 / 300, -1, -1]),
       (-1, [-1] * len(plies)),
-      (-0.3, [-0.3, -0.3, -0.3, -0.3, -0.3, -1, -1]),
+      (-0.3, [-0.3, -0.3, -0.3 - 0.7 / 300, -0.65, -1 + 0.7 / 300, -1, -1]),
     ):
       with self.subTest(base=base):
         values = move_train.length_adjusted_returns(
@@ -258,13 +258,15 @@ class TrainingTests(unittest.TestCase):
       finish_plies=finish[:, 2],
       config=config,
     )
-    expected = [[reward, 0, -0.3, -1, -1] for reward in (-1, -0.5, -1, -0.5)]
+    expected = [[reward, -1 / 6, -0.3 - 0.7 * 260 / 300, -1, -1] for reward in (-1, -0.5, -1, -0.5)]
     np.testing.assert_allclose(rollout.terminal_returns.reshape(4, -1), expected)
     np.testing.assert_array_equal(rollout.targets.reshape(4, -1)[:, 1:], 0)
     advantage, value, penalty = ataraxos_returns(rollout, config.quiet_draw_penalty)
     np.testing.assert_allclose(advantage, rollout.terminal_returns)
     np.testing.assert_array_equal(value, np.eye(3)[rollout.targets.astype(int) + 1])
-    np.testing.assert_allclose(penalty.reshape(4, -1)[:, 2:], [[0.6, 2, 2]] * 4)
+    np.testing.assert_allclose(
+      penalty.reshape(4, -1)[:, 2:], [[2 * (0.3 + 0.7 * 260 / 300), 2, 2]] * 4
+    )
 
   def test_length_limited_cpu_training_can_resume_without_new_actions(self):
     from argparse import Namespace

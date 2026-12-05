@@ -370,7 +370,7 @@ def _quiet_draw_mask(state):
 
 
 def length_adjusted_returns(base, plies, config):
-  """Decay only the winning reward; at the hard cap every seat receives -1."""
+  """Linearly move each base reward toward -1 as the game approaches the cap."""
   if not config.max_plies:
     return base
   ramp = np.clip(
@@ -378,7 +378,7 @@ def length_adjusted_returns(base, plies, config):
     0,
     1,
   ).astype(np.float32)
-  return np.where(plies >= config.max_plies, -1.0, base - 2.0 * ramp * (base == 1))
+  return np.where(plies >= config.max_plies, -1.0, base - ramp * (base + 1.0))
 
 
 def _terminal_results(state, first, config):
