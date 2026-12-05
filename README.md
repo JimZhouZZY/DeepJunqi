@@ -172,6 +172,8 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train -
 
 `metrics.jsonl` 记录训练指标，`latest.pt` 保存模型、优化器和随机状态。要使用 Ataraxos 行棋网络，选择 `--architecture ataraxos`。四暗新训练默认读取 64 步历史和各棋子的累计吃子数。EIT 八卡配置、CUDA 采样、静默和棋奖励与冻结对手评测见[四暗 CUDA 训练](docs/four-dark-cuda-rollout.md)。
 
+有固定对手时，`learner_wins` 与 `opponent_wins` 分别统计学习方和对手胜场。四暗对手池的 `opponent_N_wins` 和 `opponent_N_losses` 从第 N 个对手的视角计数，和棋与步数截断单列。读旧日志时可逐行看 `learner_wins` 是否存在。缺少此字段的四暗记录中，胜负视角相反，`opponent_wins` 指学习方胜场。双暗旧日志中的 `opponent_wins` 始终指对手胜场。
+
 ```sh
 python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
 ```

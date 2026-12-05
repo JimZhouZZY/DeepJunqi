@@ -1,6 +1,7 @@
 """Unit tests for sparse legal action scoring and sampling."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -13,6 +14,28 @@ from junqi.networks import PolicyValueNet
 
 
 class PolicyTests(unittest.TestCase):
+  def test_strong_uses_its_own_window_for_scoring_and_play(self):
+    batch = Batch(2, seed=19, allow_pass=True)
+    observation = batch.observe(history_limit=64, canonical=True)
+    observation["history"][:, :, 0] = np.arange(64)
+    observation["pass_history"][:] = np.arange(64)
+    observation["global"][:, 10] = [10, 40]
+    ids, offsets = batch.legal_actions(canonical=True)
+
+    def score(name, view, ids, offsets):
+      self.assertEqual(name, "strong")
+      np.testing.assert_array_equal(view["history"], observation["history"][:, 32:])
+      np.testing.assert_array_equal(view["pass_history"], observation["pass_history"][:, 32:])
+      np.testing.assert_array_equal(view["global"][:, 10], [10, 32])
+      return np.zeros(len(ids))
+
+    policy = make_policy("strong")
+    with patch("junqi.heuristics.heuristic_scores", side_effect=score) as scorer:
+      policy.score_actions(observation, ids, offsets)
+      policy(observation, ids, offsets, np.random.default_rng(17))
+      self.assertEqual(scorer.call_count, 2)
+    np.testing.assert_array_equal(observation["global"][:, 10], [10, 40])
+
   def test_builtin_analysis_and_choice_share_one_policy_interface(self):
     batch = Batch(3, seed=19)
     observation = batch.observe(history_limit=32, canonical=True)

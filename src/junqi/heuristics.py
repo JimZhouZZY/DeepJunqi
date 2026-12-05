@@ -39,14 +39,30 @@ class HeuristicPolicy:
     if self.history_length is None:
       object.__setattr__(self, "history_length", 32 if self.name == "strong" else 8)
 
-  def score_actions(self, observation, ids, offsets):
+  def _view(self, observation):
     if observation["cells"].ndim == 2:
       observation = {key: value[None] for key, value in observation.items()}
+    start = observation["history"].shape[1] - self.history_length
+    if start <= 0:
+      return observation
+
+    # 同批对手可能需要更长的历史，只裁剪本策略的视图。
+    view = dict(observation)
+    view["history"] = observation["history"][:, start:]
+    if "pass_history" in view:
+      view["pass_history"] = observation["pass_history"][:, start:]
+    view["global"] = observation["global"].copy()
+    view["global"][:, 10] = np.minimum(view["global"][:, 10], self.history_length)
+    return view
+
+  def score_actions(self, observation, ids, offsets):
     if self.name == "random":
       return np.zeros(len(ids), dtype=np.float64)
-    return heuristic_scores(self.name, observation, ids, offsets)
+    return heuristic_scores(self.name, self._view(observation), ids, offsets)
 
   def __call__(self, observation, ids, offsets, rng):
+    if self.name != "random" and len(ids):
+      observation = self._view(observation)
     return choose_heuristic(self.name, observation, ids, offsets, rng)
 
 

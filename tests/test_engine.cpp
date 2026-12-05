@@ -1628,6 +1628,14 @@ void pass_rules() {
             transform_action(kPassAction, 3) == kPassAction,
           "pass quota and actor must rotate independently of pass coordinates and action ID");
 
+  state.board[88] = {2, Kind::Mine};
+  game = Game::from_position(state, true, true, true);
+  require(!game.state().alive[2] && game.turn() == 3 && game.ply() == 0 &&
+            game.state().elimination_reasons[2] == EliminationReason::NoLegalMove &&
+            std::ranges::none_of(game.state().board, [](Piece piece) { return piece.seat == 2; }),
+          "own mines blocking the last movable piece must retire the seat and clear its pieces");
+
+  state.board[88] = {0, Kind::Platoon};
   state.board[89] = {2, Kind::Mine};
   game = Game::from_position(state, true, true, true);
   require(!game.state().alive[2] && game.turn() == 3 && game.ply() == 0,

@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from junqi import CELLS, LAYOUT_SIZE, NO_ACTION, SEATS, move_train
@@ -54,13 +55,16 @@ class ScriptedBatch:
 
 
 class ZeroPolicy(torch.nn.Module):
-  def forward(self, observation, legal, *, return_quiet_draw_value):
-    assert return_quiet_draw_value
-    return (
+  def forward(
+    self, observation, legal, *, return_quiet_draw_value=False, return_outcome_logits=False
+  ):
+    assert return_quiet_draw_value != return_outcome_logits
+    assert ("quiet_draw_cap" in observation) == return_quiet_draw_value
+    outputs = (
       torch.zeros_like(legal, dtype=torch.float32),
       torch.zeros((len(legal), 3)),
-      torch.zeros(len(legal)),
     )
+    return (*outputs, torch.zeros(len(legal))) if return_quiet_draw_value else outputs
 
 
 def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypatch):
@@ -122,3 +126,37 @@ def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypat
     penalty_targets[last_rows], 2 * (expected_labels - expected_returns)[last_rows], atol=1e-6
   )
   np.testing.assert_allclose(advantage[last_rows], expected_returns[last_rows], atol=1e-7)
+
+
+@pytest.mark.parametrize("penalty, limit", [(0.0, 0), (0.0, 3), (0.5, 0)])
+def test_cuda_optional_penalties_use_only_the_required_head(monkeypatch, penalty, limit):
+  batch = ScriptedBatch([2, 4], [-1, 0], [70, 0])
+  # 动作 1 落在已有棋子上，第一局两次交战后离目标五次还差三次。
+  batch.observation["cells"][:, 1, 1] = 1
+  monkeypatch.setattr(move_train, "CudaBatch", lambda *args, **kwargs: batch)
+  config = move_train.Config(
+    envs=2,
+    architecture="ataraxos",
+    greedy_fraction=0,
+    quiet_draw_penalty=penalty,
+    quiet_draw_collision_limit=5,
+    max_plies=limit,
+    length_penalty_start=1,
+  )
+  setup = SimpleNamespace(sample_layouts=lambda rng, n: np.zeros((n, SEATS, LAYOUT_SIZE), np.uint8))
+  rollout, stats = move_train.collect_gpu(
+    ZeroPolicy(), config, np.random.default_rng(8), "cpu", None, setup
+  )
+  assert stats["draws"] == 1
+  assert rollout.outcome_probs.shape == (len(rollout), 3)
+  if config.reward_penalty_scale:
+    assert stats["quiet_draw_deficit"] == 3
+    assert stats["collisions"] == 2 + min(limit or 4, 4)
+    np.testing.assert_allclose(rollout.obs["quiet_draw_cap"], 1 - rollout.obs["global"][:, 2] / 5)
+    expected = (rollout.trajectories // SEATS == 0) * (0.6 if penalty else 0)
+    np.testing.assert_allclose(rollout.quiet_draw_fraction, expected)
+  else:
+    assert "quiet_draw_cap" not in rollout.obs and "collisions" not in stats
+  if limit:
+    assert stats["length_cutoffs"] == 1
+    np.testing.assert_array_equal(rollout.terminal_returns[rollout.trajectories // SEATS == 1], -1)

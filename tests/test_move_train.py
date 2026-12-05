@@ -26,6 +26,28 @@ from junqi.move_train import (
 
 
 class TrainingTests(unittest.TestCase):
+  def test_orphaned_output_is_rejected_before_writing_weights(self):
+    with TemporaryDirectory() as tmp:
+      output = Path(tmp)
+      for filename in ("metrics.jsonl", "checkpoint_0093.pt", "initial.pt"):
+        with self.subTest(filename=filename):
+          old = output / filename
+          old.write_bytes(b"old run")
+          with self.assertRaisesRegex(ValueError, "output contains"):
+            move_train.main(["--output-dir", tmp])
+          self.assertEqual(old.read_bytes(), b"old run")
+          self.assertFalse((output / "latest.pt").exists())
+          old.unlink()
+      with checkpoint.training_output(output):
+        with self.assertRaisesRegex(ValueError, "cannot lock"):
+          move_train.main(["--output-dir", tmp])
+
+  def test_frozen_results_use_opponent_perspective_on_either_team(self):
+    teams = np.array([0, 1, 1, 0, 1])
+    winners = np.array([0, 1, 0, -1, -1])
+    cutoffs = np.array([False, False, False, False, True])
+    self.assertEqual(move_train._opponent_results(winners, teams, cutoffs), (5, 2, 1, 1, 1))
+
   def test_pass_prior_normalizes_and_keeps_a_small_discretionary_weight(self):
     legal = torch.tensor([[1, CELLS + 1, PASS_ACTION], [PASS_ACTION, -1, -1]])
     quota = torch.full((2, SEATS), 5, dtype=torch.uint8)
@@ -561,6 +583,9 @@ class TrainingTests(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, "new empty output"):
         branch.output_dir = split
         run(branch)
+      branch.output_dir = Path(tmp) / "branch"
+      run(branch)
+      self.assertEqual(checkpoint.read_checkpoint(branch.output_dir / "latest.pt")["update"], 2)
       run(args(split, 1, split / "latest.pt"))
 
       complete = torch.load(whole / "latest.pt", map_location="cpu", weights_only=True)
@@ -572,6 +597,10 @@ class TrainingTests(unittest.TestCase):
       rows = [json.loads(line) for line in (split / "metrics.jsonl").read_text().splitlines()]
       self.assertEqual([row["stage"] for row in rows], ["imitation", "ppo"])
       self.assertGreater(rows[1]["opponent_games"], 0)
+      self.assertEqual(
+        rows[1]["learner_wins"] + rows[1]["opponent_wins"] + rows[1]["opponent_draws"],
+        rows[1]["opponent_games"],
+      )
       self.assertLess(rows[1]["samples"], rows[1]["plies"])
 
   def test_unlimited_stop_commits_latest_and_resume_rolls_back_metrics(self):
@@ -620,8 +649,13 @@ class TrainingTests(unittest.TestCase):
       self.assertNotIn("rank_rng", snapshot_state)
       self.assertFalse((output / "checkpoint_0003.pt").exists())
       args.resume = snapshot
+      with self.assertRaisesRegex(ValueError, "resume its latest.pt"):
+        run(args)
+      args.output_dir = output / "new-run"
       with self.assertRaisesRegex(ValueError, "weights-only snapshots"):
         run(args)
+      self.assertFalse((args.output_dir / "latest.pt").exists())
+      args.output_dir = output
 
       metrics_path = output / "metrics.jsonl"
       with metrics_path.open("a", encoding="utf-8") as handle:

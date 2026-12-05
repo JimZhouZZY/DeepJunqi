@@ -23,24 +23,26 @@ __device__ inline bool movable_source(const DeviceGame &game, const DeviceBoard 
 }
 
 __device__ inline bool allowed_destination(const DeviceGame &game, const DeviceBoard &board,
-                                           int seat, int destination) {
+                                           int seat, int destination,
+                                           bool ignore_teammate = false) {
   const int owner = game.owner[destination];
-  return owner == no_cell || (((owner ^ seat) & 1) && board.terrain[destination] != camp);
+  return owner == no_cell || (ignore_teammate && owner == (seat + seats / 2) % seats) ||
+         (((owner ^ seat) & 1) && board.terrain[destination] != camp);
 }
 
 // 一条合法铁路走法必有合法首步。是否存在走法只取决于相邻格，不需要棋种真值。
 __device__ inline bool has_open_neighbor(const DeviceGame &game, const DeviceBoard &board, int seat,
-                                         int source) {
+                                         int source, bool ignore_teammate = false) {
   if (game.owner[source] != seat || board.terrain[source] == headquarters) {
     return false;
   }
   for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
-    if (allowed_destination(game, board, seat, board.road[edge])) {
+    if (allowed_destination(game, board, seat, board.road[edge], ignore_teammate)) {
       return true;
     }
   }
   for (int edge = board.rail_offsets[source]; edge < board.rail_offsets[source + 1]; ++edge) {
-    if (allowed_destination(game, board, seat, board.rail[edge])) {
+    if (allowed_destination(game, board, seat, board.rail[edge], ignore_teammate)) {
       return true;
     }
   }

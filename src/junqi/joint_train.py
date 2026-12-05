@@ -71,52 +71,52 @@ def _setup_outcomes(final_global, first, device):
   return terminal, torch.stack((red_outcome, -red_outcome), dim=1)
 
 
-def _cat_setup_records(records, device):
-  if not records:
-    return None
+def _cat_setup_records(records):
   policy_entropies = []
   for item in records:
     if item.policy_entropy is None:
       log_behavior = item.behavior_log_probs
       finite_log = log_behavior.masked_fill(~item.legal_masks, 0.0)
-      policy_entropies.append(-(log_behavior.exp() * finite_log).sum(-1).to(device))
+      policy_entropies.append(-(log_behavior.exp() * finite_log).sum(-1))
     else:
-      policy_entropies.append(item.policy_entropy.to(device))
+      policy_entropies.append(item.policy_entropy)
   return SetupSamples(
-    layouts=np.concatenate([item.layouts for item in records], axis=0),
-    selected_log_probs=torch.cat([item.selected_log_probs for item in records]).to(device),
-    behavior_log_probs=torch.cat([item.behavior_log_probs for item in records]).to(device),
-    legal_masks=torch.cat([item.legal_masks for item in records]).to(device),
-    outcome_logits=torch.cat([item.outcome_logits for item in records]).to(device),
-    entropy=torch.cat([item.entropy for item in records]).to(device),
-    policy_entropy=torch.cat(policy_entropies).to(device),
+    layouts=np.concatenate([item.layouts for item in records]),
+    selected_log_probs=torch.cat([item.selected_log_probs for item in records]),
+    behavior_log_probs=torch.cat([item.behavior_log_probs for item in records]),
+    legal_masks=torch.cat([item.legal_masks for item in records]),
+    outcome_logits=torch.cat([item.outcome_logits for item in records]),
+    entropy=torch.cat([item.entropy for item in records]),
+    policy_entropy=torch.cat(policy_entropies),
   )
 
 
 def _sample_setup_records(records, outcomes, max_count, rng, device):
-  """从布阵回放中抽取指定数量以内的已结束对局样本。"""
-  if not records or not outcomes:
-    return None, torch.empty(0, device=device)
-  total = sum(len(item) for item in outcomes)
-  count = min(int(max_count), total)
+  """在 CPU 回放中无放回抽样，按原抽样顺序将本轮样本送入设备。"""
+  ends = np.cumsum([len(item) for item in outcomes], dtype=np.int64)
+  total = int(ends[-1]) if ends.size else 0
+  count = min(max_count, total)
   if count <= 0:
     return None, torch.empty(0, device=device)
-  merged = _cat_setup_records(records, device)
-  merged_outcomes = torch.cat([item.to(device) for item in outcomes])
-  if count < total:
-    indices = rng.choice(total, size=count, replace=False)
-    index = torch.as_tensor(indices, device=device, dtype=torch.long)
-    merged = SetupSamples(
-      layouts=merged.layouts[indices].copy(),
-      selected_log_probs=merged.selected_log_probs.index_select(0, index),
-      behavior_log_probs=merged.behavior_log_probs.index_select(0, index),
-      legal_masks=merged.legal_masks.index_select(0, index),
-      outcome_logits=merged.outcome_logits.index_select(0, index),
-      entropy=merged.entropy.index_select(0, index),
-      policy_entropy=merged.policy_entropy.index_select(0, index),
-    )
-    merged_outcomes = merged_outcomes.index_select(0, index)
-  return merged, merged_outcomes
+  if count == total:
+    return _cat_setup_records(records).to(device), torch.cat(outcomes).to(device)
+
+  indices = rng.choice(total, size=count, replace=False)
+  order = np.argsort(indices)
+  # 按回放块取行，合并后恢复随机顺序，所有字段和终局标签保持配对。
+  groups = np.split(order, np.searchsorted(indices[order], ends[:-1]))
+  selected = []
+  labels = []
+  start = 0
+  for record, outcome, end, group in zip(records, outcomes, ends, groups):
+    if group.size:
+      local = indices[group] - start
+      selected.append(_slice_setup_samples(record, local))
+      labels.append(outcome[local])
+    start = end
+  restore = np.argsort(order)
+  samples = _slice_setup_samples(_cat_setup_records(selected), restore)
+  return samples.to(device), torch.cat(labels)[restore].to(device)
 
 
 def _trim_setup_replay(records, outcomes, max_count):
@@ -127,26 +127,15 @@ def _trim_setup_replay(records, outcomes, max_count):
     records.pop(0)
   if total > int(max_count) and outcomes:
     keep = int(max_count)
-    record = records[0]
     index = torch.arange(total - keep, total, dtype=torch.long)
-    records[0] = SetupSamples(
-      layouts=record.layouts[index.numpy()].copy(),
-      selected_log_probs=record.selected_log_probs.index_select(0, index),
-      behavior_log_probs=record.behavior_log_probs.index_select(0, index),
-      legal_masks=record.legal_masks.index_select(0, index),
-      outcome_logits=record.outcome_logits.index_select(0, index),
-      entropy=record.entropy.index_select(0, index),
-      policy_entropy=None
-      if record.policy_entropy is None
-      else record.policy_entropy.index_select(0, index),
-    )
+    records[0] = _slice_setup_samples(records[0], index)
     outcomes[0] = outcomes[0].index_select(0, index)
 
 
 def _serialize_setup_replay(records, outcomes):
   if not records or not outcomes:
     return None
-  merged = _cat_setup_records(records, torch.device("cpu"))
+  merged = _cat_setup_records(records)
   return {
     "layouts": merged.layouts,
     "selected_log_probs": merged.selected_log_probs.cpu(),
@@ -407,17 +396,7 @@ def _run(args, rank, device, output):
       )
       if len(terminal_indices):
         records = _subset_setup_samples(setup_samples, terminal_indices)
-        setup_records.append(
-          SetupSamples(
-            layouts=records.layouts,
-            selected_log_probs=records.selected_log_probs.cpu(),
-            behavior_log_probs=records.behavior_log_probs.cpu(),
-            legal_masks=records.legal_masks.cpu(),
-            outcome_logits=records.outcome_logits.cpu(),
-            entropy=records.entropy.cpu(),
-            policy_entropy=None if records.policy_entropy is None else records.policy_entropy.cpu(),
-          )
-        )
+        setup_records.append(records.to("cpu"))
         done_tensor = torch.as_tensor(terminal_indices, device=device, dtype=torch.long)
         setup_outcomes.append(outcomes[done_tensor].reshape(-1).detach().cpu())
       pending_reset_indices = terminal_indices
