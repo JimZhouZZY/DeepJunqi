@@ -110,7 +110,10 @@ def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypat
   expected_returns = np.where(
     authentic_win,
     1 - (batch.terminal_plies[environment] - 500) / 150,
-    np.where(authentic_loss | (environment >= 5), -1, np.where(environment == 3, -0.3, 0)),
+    np.select(
+      [authentic_loss | (environment >= 5), environment == 3, environment == 4],
+      [-1, -1 + 0.7 / 300, -299 / 300],
+    ),
   )
   np.testing.assert_allclose(rollout.terminal_returns, expected_returns, atol=1e-7)
   assert rollout.obs["global"][:, 2].max() == limit - 1
