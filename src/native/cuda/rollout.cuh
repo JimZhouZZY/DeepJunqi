@@ -7,7 +7,6 @@
 namespace {
 
 constexpr int threads = 128;
-static_assert(history_capacity <= threads);
 
 __device__ int relative_seat(int seat, int viewer) {
   return seat < seats ? (seat + seats - viewer) % seats : -1;
@@ -48,12 +47,14 @@ __device__ void observe_passes(const State &game, int viewer, int count, int lan
         remaining[relative_seat(seat, viewer)] = State::pass_limit - game.passes[seat];
       }
     }
-    if (history && lane < limit) {
-      history[lane] = -1;
-      if (lane >= limit - count) {
-        const auto &event = game.events[(game.ply - limit + lane) % history_capacity];
-        if (event.src == no_cell && event.dst == no_cell) {
-          history[lane] = relative_seat(event.actor, viewer);
+    if (history) {
+      for (int slot = lane; slot < history_capacity && slot < limit; slot += threads) {
+        history[slot] = -1;
+        if (slot >= limit - count) {
+          const auto &event = game.events[(game.ply - limit + slot) % history_capacity];
+          if (event.src == no_cell && event.dst == no_cell) {
+            history[slot] = relative_seat(event.actor, viewer);
+          }
         }
       }
     }
@@ -148,8 +149,9 @@ __global__ void read_positions(const DeviceGame *games, const DeviceBoard *topol
     state[10] = count;
     state[11] = relative_seat(game.first, viewer);
   }
-  if (lane < limit) {
-    observe_event(game, rotation, viewer, count, lane, limit, history + index * limit * 10);
+  // 长窗口由同一块线程分段读取，合法动作的扫描宽度保持不变。
+  for (int slot = lane; slot < history_capacity && slot < limit; slot += threads) {
+    observe_event(game, rotation, viewer, count, slot, limit, history + index * limit * 10);
   }
   observe_passes(game, viewer, count, lane, limit,
                  pass_history ? pass_history + index * limit : nullptr,

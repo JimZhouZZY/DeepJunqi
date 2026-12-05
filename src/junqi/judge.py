@@ -41,7 +41,7 @@ from junqi_four_dark import (
   _snapshot_at as snapshot_at,
 )
 
-from . import CELLS, KINDS, LAYOUT_SIZE, RULESET, SEATS
+from . import CELLS, KINDS, LAYOUT_SIZE, MAX_HISTORY, RULESET, SEATS
 
 
 class Geometry(NamedTuple):
@@ -145,7 +145,7 @@ __all__ += [
   "report_resign",
 ]
 
-HISTORY_CAPACITY = 128
+HISTORY_CAPACITY = MAX_HISTORY
 DEFAULT_LEGAL_WIDTH = 640
 _P = ctypes.c_void_p
 _I = ctypes.c_int
