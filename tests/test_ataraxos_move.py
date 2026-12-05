@@ -19,8 +19,10 @@ class AtaraxosMoveTests(unittest.TestCase):
     self.assertEqual(model.cell_projection.in_features, 179)
     extended = AtaraxosMoveNet(width=16, depth=1, heads=2, history_length=128)
     self.assertEqual(extended.cell_projection.in_features, 307)
+    longest = AtaraxosMoveNet(width=16, depth=1, heads=2, history_length=256)
+    self.assertEqual(longest.cell_projection.in_features, 563)
     with self.assertRaisesRegex(ValueError, "invalid history length"):
-      AtaraxosMoveNet(history_length=129)
+      AtaraxosMoveNet(history_length=257)
     count = sum(parameter.numel() for parameter in model.parameters())
     self.assertGreater(count, 14_000_000)
     self.assertLess(count, 15_000_000)

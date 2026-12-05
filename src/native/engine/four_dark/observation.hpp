@@ -7,7 +7,7 @@ namespace junqi {
 inline constexpr std::size_t kCellFeatures = 8;
 inline constexpr std::size_t kEventFeatures = 10;
 inline constexpr std::size_t kGlobalFeatures = 12;
-inline constexpr std::size_t kMaxHistory = 128;
+inline constexpr std::size_t kMaxHistory = 256;
 
 // PlayerView contains the facts that may be exposed to the policy for one seat.
 struct VisibleCell {

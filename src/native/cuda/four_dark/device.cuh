@@ -3,7 +3,7 @@
 inline constexpr int cells = 129;
 inline constexpr int seats = 4;
 inline constexpr int kinds = 12;
-inline constexpr int history_capacity = 128;
+inline constexpr int history_capacity = 256;
 inline constexpr int no_cell = 255;
 
 namespace legal_detail {
