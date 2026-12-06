@@ -1,12 +1,10 @@
 """冻结行棋策略，以完整换边对局训练神经网络或表格布阵策略。"""
 
 import argparse
-import hashlib
 import json
 import math
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -19,6 +17,7 @@ from . import KINDS, LAYOUT_SIZE, Kind, deployment_mask, judge
 from .agent import (
   AtaraxosSetupPolicy,
   SetupPolicy,
+  SetupSamples,
   kind_choices,
   load_move_model,
   load_setup_policy,
@@ -26,10 +25,13 @@ from .agent import (
   masked_probabilities,
   setup_geometry,
 )
+from .agent import sample_two_dark_setup_pool as sample_setup_pool
 from .arena import play_batch, play_leg
 from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
 from .judge import two_dark
+from .judge import two_dark_setup_layouts as canonical_to_engine_layouts
 from .networks import AtaraxosSetupNet
+from .rewards import two_dark_draw_reward
 
 
 def _reinforce_step(policy, sampled, masks, scores, lr, initial):
@@ -410,98 +412,7 @@ def train_neural(argv=None):
     parser.error(str(error))
 
 
-@dataclass
-class SetupSamples:
-  layouts: np.ndarray
-  selected_log_probs: torch.Tensor
-  behavior_log_probs: torch.Tensor
-  legal_masks: torch.Tensor
-  outcome_logits: torch.Tensor
-  entropy: torch.Tensor
-  policy_entropy: torch.Tensor | None = None
-
-  def to(self, device):
-    return SetupSamples(
-      layouts=self.layouts,
-      selected_log_probs=self.selected_log_probs.to(device),
-      behavior_log_probs=self.behavior_log_probs.to(device),
-      legal_masks=self.legal_masks.to(device),
-      outcome_logits=self.outcome_logits.to(device),
-      entropy=self.entropy.to(device),
-      policy_entropy=None if self.policy_entropy is None else self.policy_entropy.to(device),
-    )
-
-  @property
-  def pool_hash(self) -> str:
-    return hashlib.sha256(self.layouts.tobytes()).hexdigest()
-
-
 TWO_LAYOUT_SIZE = len(two_dark.DEPLOYMENT_CELLS)
-
-
-def canonical_to_engine_layouts(layouts):
-  """把统一视角的阵型换成 CUDA 格序。红方顺序相同，黑方按部署行翻转。"""
-  layouts = np.asarray(layouts, dtype=np.uint8)
-  if layouts.ndim != 3 or layouts.shape[1:] != (2, TWO_LAYOUT_SIZE):
-    raise ValueError(f"expected [N, 2, {TWO_LAYOUT_SIZE}] canonical layouts")
-  converted = layouts.copy()
-  converted[:, 1] = layouts[:, 1, two_dark.BLACK_SETUP_SLOTS]
-  return converted
-
-
-def sample_setup_pool(
-  model: AtaraxosSetupNet,
-  count: int,
-  rng: np.random.Generator,
-  device: torch.device,
-  temperature: float = 1.0,
-  *,
-  generator: torch.Generator | None = None,
-) -> SetupSamples:
-  """按原生布阵掩码逐格采样，保留当时的动作概率、胜负与熵预测供 PPO 更新。"""
-  if count < 1:
-    raise ValueError("setup pool count must be positive")
-  choices = kind_choices(two_dark.PIECE_KINDS)
-  layouts = np.empty((count, TWO_LAYOUT_SIZE), dtype=np.uint8)
-  selected = []
-  behavior = []
-  legal_history = []
-  policy_entropies = []
-  previous = torch.full((count, 1), two_dark.PIECE_KINDS, dtype=torch.long, device=device)
-  caches = [None] * len(model.blocks)
-  prefixes = [[] for _ in range(count)]
-  model.eval()
-  with torch.inference_mode():
-    for slot in range(TWO_LAYOUT_SIZE):
-      masks = two_dark.deployment_masks(prefixes, slot)
-      legal = torch.as_tensor(choices[masks], device=device, dtype=torch.bool)
-      logits = model.next_logits(previous, slot, caches).float() / max(float(temperature), 1e-6)
-      safe = logits.masked_fill(~legal, -torch.inf)
-      distribution = torch.distributions.Categorical(logits=safe)
-      piece = torch.multinomial(
-        distribution.probs, 1, replacement=True, generator=generator
-      ).squeeze(-1)
-      selected.append(distribution.log_prob(piece))
-      log_behavior = safe.log_softmax(-1)
-      behavior.append(log_behavior)
-      policy_entropies.append(-(log_behavior.exp() * log_behavior.masked_fill(~legal, 0.0)).sum(-1))
-      legal_history.append(legal)
-      piece_cpu = piece.cpu().numpy().astype(np.uint8)
-      layouts[:, slot] = piece_cpu
-      for prefix, kind in zip(prefixes, piece_cpu):
-        prefix.append(int(kind))
-      previous = piece[:, None]
-    layout_tensor = torch.as_tensor(layouts, device=device, dtype=torch.long)
-    _, outcome_logits, entropy = model(layout_tensor)
-  return SetupSamples(
-    layouts=layouts,
-    selected_log_probs=torch.stack(selected, dim=1),
-    behavior_log_probs=torch.stack(behavior, dim=1),
-    legal_masks=torch.stack(legal_history, dim=1),
-    outcome_logits=outcome_logits.detach(),
-    entropy=entropy.detach(),
-    policy_entropy=torch.stack(policy_entropies, dim=1).detach(),
-  )
 
 
 def setup_loss(
@@ -548,13 +459,8 @@ def setup_loss(
   target_scalar = target[..., 2] - target[..., 0]
   scalar_delta = target_scalar - old_scalar
   if draw_penalty or draw_material_beta:
-    draw_cost = torch.full_like(outcomes, draw_penalty)
-    if draw_material_beta:
-      if remaining_pieces is None:
-        raise ValueError("material draw penalty requires terminal piece counts")
-      initial_pieces = 2 * len(two_dark.DEPLOYMENT_CELLS)
-      draw_cost += draw_material_beta * remaining_pieces / initial_pieces
-    scalar_delta[:, -1] -= draw_cost * (outcome_class == 1)
+    reward = two_dark_draw_reward(draw_penalty, draw_material_beta, remaining_pieces)
+    scalar_delta[:, -1] += reward * (outcome_class == 1)
   returns = torch.zeros_like(old_prob)
   advantages = torch.zeros_like(scalar_delta)
   next_returns = torch.zeros_like(old_prob[:, 0])

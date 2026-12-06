@@ -7,7 +7,7 @@
 #include "setup_generator.hpp"
 #include "setup_validator.hpp"
 #include "state.hpp"
-#include "two_square.hpp"
+#include "draw_rules.hpp"
 #include "types.hpp"
 #include <cstdint>
 #include <memory>
@@ -205,10 +205,10 @@ private:
 
   std::unordered_map<std::uint64_t, int> repetition_counts_;
   int no_capture_ply_ = 0;
-  int repetition_mode_ = 0;
+  RepetitionRule repetition_mode_ = RepetitionRule::threefold;
   TwoSquareTrail trails_[2];
-  int no_capture_ply_limit_ = 200;
-  int max_ply_ = 1000;
+  int no_capture_ply_limit_ = default_no_combat_limit;
+  int max_ply_ = max_game_plies;
   std::string terminal_reason_ = "NONE";
 };
 

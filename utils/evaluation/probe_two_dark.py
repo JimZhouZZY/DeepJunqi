@@ -13,7 +13,7 @@ import torch
 from junqi import judge
 from junqi.agent import load_move_model
 from junqi.arena import checkpoint_setups
-from junqi.checkpoint import atomic_save
+from junqi.checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save
 from junqi.move_train import (
   SegmentConfig,
   _power_schedule,
@@ -22,8 +22,6 @@ from junqi.move_train import (
   join_segments,
   segment_loss_terms,
 )
-from junqi.setup_train import canonical_to_engine_layouts
-from junqi.two_dark_coordinates import BOARD_XY, LEGACY_ZERO
 
 
 def load_policy(path, device, coordinate_format):
@@ -45,7 +43,7 @@ def capture(args):
   saved = checkpoint["config"]
   config = replace(segment_config(saved), envs=args.envs)
   setups = checkpoint_setups(checkpoint, 2 * args.envs, device, args.seed, args.layout_library)
-  layouts = canonical_to_engine_layouts(setups.reshape(args.envs, 2, -1))
+  layouts = judge.two_dark_setup_layouts(setups.reshape(args.envs, 2, -1))
   first = np.arange(args.envs) % 2
   batch = judge.CudaBatch(
     layouts,

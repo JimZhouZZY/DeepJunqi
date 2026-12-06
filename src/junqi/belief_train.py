@@ -8,76 +8,24 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch import nn
 from torch.nn import functional as F
 
 from . import judge
 from .agent import load_move_model, select_actions
 from .arena import checkpoint_setups
-from .checkpoint import atomic_save
-from .setup_train import canonical_to_engine_layouts
-from .two_dark_coordinates import BOARD_XY, LEGACY_ZERO
+from .checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save
+from .networks import TwoDarkBeliefNet
 
 TWO = judge.two_dark
 CELLS, PIECE_KINDS = TWO.CELLS, TWO.PIECE_KINDS
 PIECES = len(TWO.DEPLOYMENT_CELLS)
 
 
-class TwoDarkBeliefNet(nn.Module):
-  """Score each enemy origin token using the current public board and history."""
-
-  def __init__(self, history=32, width=96, depth=2, heads=4):
-    super().__init__()
-    self.history = history
-    self.register_buffer("kind_bits", 1 << torch.arange(PIECE_KINDS), persistent=False)
-    self.register_buffer("cell_ids", torch.arange(CELLS), persistent=False)
-    self.cell_input = nn.Linear(8 + PIECE_KINDS + 2 * history, width)
-    self.candidate_input = nn.Linear(PIECE_KINDS, width)
-    self.board_position = nn.Embedding(CELLS, width)
-    self.token_position = nn.Parameter(torch.randn(PIECES, width) * 0.05)
-    self.dead = nn.Parameter(torch.zeros(1, 1, width))
-    self.layers = nn.Sequential(
-      *(
-        nn.TransformerEncoderLayer(
-          width, heads, 4 * width, dropout=0.1, batch_first=True, norm_first=True
-        )
-        for _ in range(depth)
-      ),
-      nn.LayerNorm(width),
-    )
-    self.head = nn.Linear(width, PIECE_KINDS)
-
-  def forward(self, observation, positions, masks):
-    cells, events = observation["cells"], observation["history"]
-    squares = self.cell_ids[None, :, None]
-    history = (squares == events[:, None, :, 2]).float()
-    origins = (squares == events[:, None, :, 1]).float()
-    support = (observation["piece_support"][..., None].long() & self.kind_bits) != 0
-    scaled = cells.float() / 12
-    board = self.cell_input(
-      torch.cat(
-        (
-          scaled,
-          support.float(),
-          history - origins,
-          history * events[:, None, :, 3].clamp_min(0) / 3,
-        ),
-        dim=-1,
-      )
-    )
-    board = board + self.board_position(self.cell_ids)
-    seen = board.gather(1, positions.clamp_min(0)[..., None].expand(-1, -1, board.shape[-1]))
-    seen = torch.where(positions[..., None] >= 0, seen, self.dead)
-    allowed = (masks[..., None].long() & self.kind_bits) != 0
-    tokens = seen + self.token_position + self.candidate_input(allowed.float())
-    return self.head(self.layers(torch.cat((board, tokens), dim=1))[:, -PIECES:])
-
-
 @torch.no_grad()
 def collect(model, checkpoint, args, device):
   """Labels come from the sampled layout; network inputs use only the active seat's view."""
   setups = checkpoint_setups(checkpoint, 2 * args.envs, device, args.seed, args.layout_library)
-  layouts = canonical_to_engine_layouts(setups.reshape(args.envs, 2, PIECES))
+  layouts = judge.two_dark_setup_layouts(setups.reshape(args.envs, 2, PIECES))
   first = np.arange(args.envs) % 2
   saved = checkpoint["config"]
   batch = judge.CudaBatch(

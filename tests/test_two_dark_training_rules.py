@@ -9,10 +9,11 @@ import pytest
 import torch
 
 from junqi import arena, judge
-from junqi.agent import load_move_weights
+from junqi.agent import load_move_weights, restore_two_dark_move_weights
+from junqi.checkpoint import BOARD_XY, COORDINATE_FORMAT_KEY, LEGACY_ZERO
+from junqi.joint_train import replay_for_rank, restore_training_config
 from junqi.move_train import _td_lambda_gae
 from junqi.networks import AtaraxosMoveNet
-from junqi.two_dark_coordinates import COORDINATE_FORMAT_KEY, LEGACY_ZERO
 
 TWO = judge.two_dark
 
@@ -202,8 +203,76 @@ def test_legacy_zero_checkpoint_preserves_logits_on_board_coordinates():
   legacy = {**inputs, "cells": board.clone()}
   legacy["cells"][..., 6:8] = 0
   legal = torch.tensor([[5, 12, 55], [15, 19, 36]])
-  with torch.inference_mode():
-    expected = original(legacy, legal, return_outcome_logits=True)
-    actual = adapted(inputs, legal, return_outcome_logits=True)
-  for left, right in zip(expected, actual, strict=True):
-    torch.testing.assert_close(left, right, atol=5e-6, rtol=5e-6)
+  original.eval()
+  for name, weight in original.state_dict().items():
+    assert torch.equal(weight, adapted.state_dict()[name])
+  for autocast in (False, True):
+    with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+      expected = original(legacy, legal, return_outcome_logits=True)
+      actual = adapted(inputs, legal, return_outcome_logits=True)
+    for left, right in zip(expected, actual, strict=True):
+      torch.testing.assert_close(left, right, atol=0, rtol=0)
+
+
+def test_legacy_resume_preserves_adam_and_explicit_migration_resets_coordinate_columns():
+  dimensions = dict(ruleset=TWO.RULESET, width=16, depth=1, heads=2, history_length=2)
+  original, learner, ema = (AtaraxosMoveNet(**dimensions) for _ in range(3))
+  optimizer = torch.optim.Adam(original.parameters())
+  sum(p.square().sum() for p in original.parameters()).backward()
+  optimizer.step()
+  checkpoint = {
+    COORDINATE_FORMAT_KEY: LEGACY_ZERO,
+    "model": original.state_dict(),
+    "ema_model": original.state_dict(),
+    "optimizer": optimizer.state_dict(),
+  }
+  order = [name for name, _ in original.named_parameters()]
+  param_id = checkpoint["optimizer"]["param_groups"][0]["params"][
+    order.index("cell_projection.weight")
+  ]
+  moment = checkpoint["optimizer"]["state"][param_id]["exp_avg"]
+  columns = learner.coordinate_columns
+  original_moment = moment.clone()
+
+  assert (
+    restore_two_dark_move_weights(
+      checkpoint, learner, ema, source_format=None, migrate=False, keep_optimizer=True
+    )
+    == LEGACY_ZERO
+  )
+  assert learner.legacy_zero_coordinates and ema.legacy_zero_coordinates
+  assert torch.equal(moment, original_moment)
+
+  assert (
+    restore_two_dark_move_weights(
+      checkpoint, learner, ema, source_format=None, migrate=True, keep_optimizer=True
+    )
+    == BOARD_XY
+  )
+  assert not learner.legacy_zero_coordinates and not ema.legacy_zero_coordinates
+  assert not moment[:, columns].any()
+  assert not learner.cell_projection.weight[:, columns].any()
+  torch.testing.assert_close(moment[:, : columns.start], original_moment[:, : columns.start])
+  torch.testing.assert_close(moment[:, columns.stop :], original_moment[:, columns.stop :])
+
+
+def test_joint_resume_restores_config_and_keeps_rank_replays_distinct():
+  settings = dict(width=32, depth=1, heads=4, history_limit=4, envs=64, updates=3)
+  checkpoint = {
+    "format": "two-dark-ataraxos-v5",
+    "config": settings,
+    "world_size": 2,
+    "setup_replay_by_rank": [{"rank": 0}, {"rank": 1}],
+  }
+  args = SimpleNamespace(
+    **{**settings, "envs": 96, "updates": 14}, resume="latest.pt", resume_override_config=False
+  )
+  restore_training_config(args, checkpoint, world_size=2)
+  assert (args.envs, args.updates) == (64, 14)
+  assert args.repetition_rule == "threefold"
+  assert args.draw_material_beta == 0
+  assert replay_for_rank(checkpoint, 1) == {"rank": 1}
+  assert replay_for_rank(checkpoint, 2) is None
+  assert replay_for_rank({"setup_replay": {"legacy": True}}, 1) == {"legacy": True}
+  with pytest.raises(ValueError, match="used 2 workers"):
+    restore_training_config(args, checkpoint, world_size=1)

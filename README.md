@@ -26,7 +26,7 @@ flowchart TD
   api["junqi/__init__.py · 四暗 Game / Batch<br/>judge.py · 玩法选择、阵型及 CUDA 批量裁判"]
   subgraph cpu["原生 CPU 裁判 · src/native/engine"]
     four["four_dark/ · junqi_four_dark<br/>bindings.cpp Python 绑定 · board.cpp 棋盘 · engine.cpp 走子、战斗与终局<br/>observation.cpp 观测 · batch.cpp 批量环境"]
-    two["two_dark/ · junqi_two_dark<br/>bindings.cpp Python 绑定 · board / state 棋盘与状态 · environment 回合与终局<br/>move_generator / combat_resolver 移动与战斗<br/>setup_generator / setup_validator 布阵 · observation 观测"]
+    two["two_dark/ · junqi_two_dark<br/>bindings.cpp Python 绑定 · board / state 棋盘与状态 · environment 回合与终局<br/>move_generator / combat_resolver 移动与战斗<br/>draw_rules.hpp · CPU/CUDA 共用的和棋规则<br/>setup_generator / setup_validator 布阵 · observation 观测"]
   end
   subgraph gpu["CUDA 批量裁判 · src/native/cuda"]
     gfour["four_dark/ · 四席组队"]
@@ -46,22 +46,26 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库与里程碑评测<br/>monitor.py / titan/ / eit/ · 训练与监控"]
+    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py / titan/ / eit/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
     joint["joint_train.py · 双暗联合训练"]
+    belief["belief_train.py · 双暗暗子身份预测训练"]
+    rewards["rewards.py · 行棋与布阵共用的训练回报"]
     move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
     agent["agent.py · 策略装配、输入适配与权重推理"]
-    nets["networks.py · 行棋与布阵网络"]
+    nets["networks.py · 行棋、布阵与信念网络"]
     heur["heuristics.py · 四暗策略与双暗教师"]
     ckpt["checkpoint.py · 权重、优化器与断点"]
     judge["judge.py / 原生接口 · 局面、合法动作与推进"]
-    joint --> move & setup
+    joint --> move & setup & rewards
+    move & setup --> rewards
+    belief --> arena & agent & nets & judge
     move & setup & arena --> agent
     setup --> arena
-    agent --> nets & heur & ckpt
+    agent --> nets & heur & ckpt & judge
     move & arena --> judge
   end
   elo --> arena

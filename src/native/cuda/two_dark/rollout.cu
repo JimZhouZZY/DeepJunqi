@@ -47,7 +47,7 @@ __device__ void initialize_game(DeviceGame &game, const DeviceBoard &board,
   DeviceEvent opening{};
   advance_turn(game, board, game.first, opening);
   game.repetition_size = 0;
-  if (!game.done && game.repetition_mode == 0)
+  if (!game.done && game.repetition_mode == RepetitionRule::threefold)
     step_detail::repetition_count(game, step_detail::state_key(game));
 }
 
@@ -56,9 +56,9 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
-  games[index].repetition_mode = 0;
-  games[index].no_combat_limit = step_detail::quiet_limit;
-  games[index].ply_limit = step_detail::max_ply;
+  games[index].repetition_mode = RepetitionRule::threefold;
+  games[index].no_combat_limit = junqi::twodark::default_no_combat_limit;
+  games[index].ply_limit = junqi::twodark::max_game_plies;
   initialize_game(games[index], *topology, layouts, index, first[index]);
 }
 
@@ -77,7 +77,7 @@ __global__ void configure_rules(DeviceGame *games, int count, int repetition_mod
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
-  games[index].repetition_mode = repetition_mode;
+  games[index].repetition_mode = static_cast<RepetitionRule>(repetition_mode);
   games[index].no_combat_limit = no_combat_limit;
   games[index].ply_limit = ply_limit;
 }
@@ -87,6 +87,8 @@ __global__ void configure_rules(DeviceGame *games, int count, int repetition_mod
 extern "C" int junqi_two_cuda_configure_rules(DeviceGame *games, int count, int repetition_mode,
                                                int no_combat_limit, int ply_limit,
                                                cudaStream_t stream) {
+  if (!junqi::twodark::valid_draw_rules(repetition_mode, no_combat_limit, ply_limit))
+    return cudaErrorInvalidValue;
   configure_rules<<<(count + 63) / 64, 64, 0, stream>>>(games, count, repetition_mode,
                                                         no_combat_limit, ply_limit);
   return cudaGetLastError();

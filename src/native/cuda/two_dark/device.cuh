@@ -12,9 +12,10 @@ inline constexpr int camp = 2;
 inline constexpr int headquarters = 3;
 } // namespace legal_detail
 
-#include "../../engine/two_dark/two_square.hpp"
+#include "../../engine/two_dark/draw_rules.hpp"
 #include "../board.cuh"
 using DeviceBoard = BoardTopology;
+using junqi::twodark::RepetitionRule;
 
 struct DeviceGame {
   unsigned char owner[cells], kind[cells], moved[cells], known_engineer[cells];
@@ -22,7 +23,8 @@ struct DeviceGame {
   unsigned char remaining[seats][seats][kinds];
   unsigned char alive[seats], revealed_flags[seats], turn, first, done;
   int winner, ply, quiet_plies;
-  int repetition_mode, no_combat_limit, ply_limit;
+  RepetitionRule repetition_mode;
+  int no_combat_limit, ply_limit;
   junqi::twodark::TwoSquareTrail trails[seats];
   DeviceEvent events[history_capacity];
   unsigned long long repetition_keys[repetition_capacity];

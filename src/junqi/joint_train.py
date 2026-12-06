@@ -15,14 +15,18 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from . import judge
+from .agent import SetupSamples, restore_two_dark_move_weights, sample_two_dark_setup_pool
 from .checkpoint import (
+  BOARD_XY,
+  COORDINATE_FORMAT_KEY,
+  LEGACY_ZERO,
   atomic_save,
   device_rng_state,
   reconcile_metrics,
   restore_device_rng,
   training_output,
 )
-from .judge import CudaBatch
+from .judge import CudaBatch, two_dark_setup_layouts
 from .move_train import (
   SegmentConfig,
   collect_segment,
@@ -33,19 +37,8 @@ from .move_train import (
   update_ema,
 )
 from .networks import AtaraxosMoveNet, AtaraxosSetupNet
-from .setup_train import (
-  SetupSamples,
-  canonical_to_engine_layouts,
-  sample_setup_pool,
-  setup_loss,
-)
-from .two_dark_coordinates import (
-  BOARD_XY,
-  COORDINATE_FORMAT_KEY,
-  LEGACY_ZERO,
-  checkpoint_coordinate_format,
-  migrate_zero_coordinate_checkpoint,
-)
+from .rewards import two_dark_draw_reward
+from .setup_train import setup_loss
 
 
 def _seat_slots(env_indices):
@@ -265,6 +258,63 @@ def _setup_update(
   return stats
 
 
+def restore_training_config(args, checkpoint, world_size):
+  """续训生成新对局，保留训练参数与原先的进程分配。"""
+  saved = checkpoint["config"]
+  if args.resume and not args.resume_override_config:
+    rng_states = checkpoint.get("rng_states")
+    saved_world_size = checkpoint.get("world_size", len(rng_states) if rng_states else world_size)
+    if saved_world_size != world_size:
+      raise ValueError(
+        f"checkpoint used {saved_world_size} workers, got {world_size}; "
+        "use --resume-override-config to change worker count"
+      )
+    run_options = {
+      "output_dir",
+      "updates",
+      "checkpoint_every",
+      "milestone_updates",
+      "retain_every",
+      "resume",
+      "warm_start",
+      "source_coordinate_format",
+      "migrate_legacy_coordinates",
+      "reset_optimizer",
+      "resume_override_config",
+    }
+    for key in (vars(args).keys() & saved.keys()) - run_options:
+      setattr(args, key, saved[key])
+    # 旧联合训练在引擎中固定重复规则与无战斗上限，早期断点没有记录。
+    if checkpoint.get("format") == "two-dark-ataraxos-v5":
+      args.repetition_rule = saved.get("repetition_rule", "threefold")
+      args.no_combat_limit = saved.get("no_combat_limit", judge.two_dark.NO_CAPTURE_LIMIT)
+      args.draw_penalty = saved.get("draw_penalty", 0.0)
+      args.draw_material_beta = saved.get("draw_material_beta", 0.0)
+
+  for key in ("width", "depth", "heads", "history_limit"):
+    setattr(args, key, int(saved[key]))
+  if "setup_model" in checkpoint:
+    for key in ("setup_width", "setup_depth", "setup_heads"):
+      setattr(args, key, int(saved[key]))
+
+
+def gather_checkpoint_replay(records, outcomes, rank, group):
+  """在 CPU 收集各 rank 的回放，避免 NCCL 把回放搬入显存。"""
+  local = _serialize_setup_replay(records, outcomes)
+  if group is None:
+    return [local]
+  replays = [None] * dist.get_world_size(group) if rank == 0 else None
+  dist.gather_object(local, replays, dst=0, group=group)
+  return replays
+
+
+def replay_for_rank(checkpoint, rank):
+  if "setup_replay_by_rank" not in checkpoint:
+    return checkpoint.get("setup_replay")
+  replays = checkpoint["setup_replay_by_rank"]
+  return replays[rank] if rank < len(replays) else None
+
+
 def run(args):
   distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
   if distributed:
@@ -272,17 +322,19 @@ def run(args):
   try:
     rank = dist.get_rank() if distributed else 0
     device = device_for_rank()
+    replay_group = dist.new_group(backend="gloo") if distributed else None
     output = Path(args.output_dir)
     with training_output(output, args.resume):
-      _run(args, rank, device, output)
+      _run(args, rank, device, output, replay_group)
   finally:
     if distributed:
       dist.destroy_process_group()
 
 
-def _run(args, rank, device, output):
+def _run(args, rank, device, output, replay_group):
   torch.set_float32_matmul_precision("high")
   distributed = dist.is_initialized()
+  world_size = dist.get_world_size() if distributed else 1
   checkpoint = None
   source_path = args.resume or args.warm_start
   if source_path:
@@ -295,12 +347,7 @@ def _run(args, rank, device, output):
       raise ValueError("unsupported two-dark checkpoint format")
     if args.resume and checkpoint.get("evaluation_only"):
       raise ValueError("evaluation snapshot has no optimizer state; resume from latest.pt")
-    saved = checkpoint["config"]
-    for key in ("width", "depth", "heads", "history_limit"):
-      setattr(args, key, int(saved[key]))
-    if "setup_model" in checkpoint:
-      for key in ("setup_width", "setup_depth", "setup_heads"):
-        setattr(args, key, int(saved[key]))
+    restore_training_config(args, checkpoint, world_size)
   seed = int(args.seed) + rank * 100003
   torch.manual_seed(seed)
   rng = np.random.default_rng(seed)
@@ -375,14 +422,16 @@ def _run(args, rank, device, output):
 
   start_update = 1
   env_steps_total = 0
+  coordinate_format = BOARD_XY
   if checkpoint is not None:
-    coordinate_format = checkpoint_coordinate_format(checkpoint, args.source_coordinate_format)
-    if coordinate_format == LEGACY_ZERO:
-      if not args.resume or args.reset_optimizer:
-        checkpoint.pop("optimizer", None)
-      migrate_zero_coordinate_checkpoint(checkpoint, [name for name, _ in move.named_parameters()])
-    move.load_state_dict(checkpoint["model"])
-    move_ema.load_state_dict(checkpoint.get("ema_model", checkpoint["model"]))
+    coordinate_format = restore_two_dark_move_weights(
+      checkpoint,
+      move,
+      move_ema,
+      source_format=args.source_coordinate_format,
+      migrate=args.migrate_legacy_coordinates,
+      keep_optimizer=args.resume and not args.reset_optimizer,
+    )
     if "setup_model" in checkpoint:
       setup_model.load_state_dict(checkpoint["setup_model"])
       setup_ema.load_state_dict(checkpoint.get("setup_ema_model", checkpoint["setup_model"]))
@@ -400,8 +449,10 @@ def _run(args, rank, device, output):
         if "numpy_rng" in rng_states[rank]:
           rng.bit_generator.state = rng_states[rank]["numpy_rng"]
 
-  setup_samples = sample_setup_pool(setup_model, args.envs * 2, rng, device, args.setup_temperature)
-  layouts = canonical_to_engine_layouts(
+  setup_samples = sample_two_dark_setup_pool(
+    setup_model, args.envs * 2, rng, device, args.setup_temperature
+  )
+  layouts = two_dark_setup_layouts(
     setup_samples.layouts.reshape(args.envs, 2, len(judge.two_dark.DEPLOYMENT_CELLS))
   )
   first = np.arange(args.envs, dtype=np.uint8) % 2
@@ -419,7 +470,7 @@ def _run(args, rank, device, output):
   opponent_team = torch.full((args.envs,), -1, dtype=torch.int32, device=device)
   segments = []
   setup_records, setup_outcomes = _deserialize_setup_replay(
-    checkpoint.get("setup_replay") if args.resume else None
+    replay_for_rank(checkpoint, rank) if args.resume else None
   )
   for index, targets in enumerate(setup_outcomes):
     if targets.ndim == 1:
@@ -486,7 +537,7 @@ def _run(args, rank, device, output):
       update_ema(setup_ema, setup_model, args.ema_decay)
     _trim_setup_replay(setup_records, setup_outcomes, args.setup_replay_size)
 
-    pool_samples = sample_setup_pool(
+    pool_samples = sample_two_dark_setup_pool(
       setup_model,
       args.envs * 2,
       rng,
@@ -503,7 +554,7 @@ def _run(args, rank, device, output):
       ).astype(np.uint8)
       batch.reset_at(
         pending_reset_indices,
-        canonical_to_engine_layouts(
+        two_dark_setup_layouts(
           replacement.layouts.reshape(
             len(pending_reset_indices), 2, len(judge.two_dark.DEPLOYMENT_CELLS)
           )
@@ -573,8 +624,7 @@ def _run(args, rank, device, output):
       "repetition_draws": draw_count - ply_count - quiet_count,
       "mean_draw_remaining_pieces": mean_remaining,
       "mean_draw_reward": (
-        -args.draw_penalty
-        - args.draw_material_beta * mean_remaining / (2 * len(judge.two_dark.DEPLOYMENT_CELLS))
+        two_dark_draw_reward(args.draw_penalty, args.draw_material_beta, mean_remaining)
         if draw_count
         else None
       ),
@@ -592,14 +642,25 @@ def _run(args, rank, device, output):
       "cuda_reserved_gib": torch.cuda.memory_reserved(device) / (1024**3),
       "cuda_max_allocated_gib": torch.cuda.max_memory_allocated(device) / (1024**3),
     }
-    current_rng = {**device_rng_state(device), "numpy_rng": rng.bit_generator.state}
+    milestone = args.milestone_updates and update % args.milestone_updates == 0
+    retain = args.retain_every and update % args.retain_every == 0
+    save_latest = (
+      milestone
+      or retain
+      or update % args.checkpoint_every == 0
+      or update == start_update + args.updates - 1
+    )
+    gathered = [row] if not distributed else [None] * world_size if rank == 0 else None
     if distributed:
-      gathered = [None] * dist.get_world_size() if rank == 0 else None
-      gathered_rng = [None] * dist.get_world_size() if rank == 0 else None
       dist.gather_object(row, gathered, dst=0)
-      dist.gather_object(current_rng, gathered_rng, dst=0)
-    else:
-      gathered, gathered_rng = [row], [current_rng]
+    if save_latest:
+      current_rng = {**device_rng_state(device), "numpy_rng": rng.bit_generator.state}
+      gathered_rng = (
+        [current_rng] if not distributed else [None] * world_size if rank == 0 else None
+      )
+      if distributed:
+        dist.gather_object(current_rng, gathered_rng, dst=0, group=replay_group)
+      setup_replays = gather_checkpoint_replay(setup_records, setup_outcomes, rank, replay_group)
     if rank == 0:
       env_steps_total += sum(int(item["steps"]) for item in gathered)
       for item in gathered:
@@ -609,14 +670,6 @@ def _run(args, rank, device, output):
           json.dumps({"update": update, "env_steps_total": env_steps_total, "ranks": gathered})
           + "\n"
         )
-      milestone = args.milestone_updates and update % args.milestone_updates == 0
-      retain = args.retain_every and update % args.retain_every == 0
-      save_latest = (
-        milestone
-        or retain
-        or update % args.checkpoint_every == 0
-        or update == start_update + args.updates - 1
-      )
       if save_latest:
         weights = {
           "format": "two-dark-ataraxos-v5",
@@ -627,7 +680,7 @@ def _run(args, rank, device, output):
             if args.warm_start
             else "coldstart-dynamic-setup"
           ),
-          COORDINATE_FORMAT_KEY: BOARD_XY,
+          COORDINATE_FORMAT_KEY: coordinate_format,
           "config": vars(args),
           "update": update,
           "env_steps_total": env_steps_total,
@@ -645,7 +698,9 @@ def _run(args, rank, device, output):
           **weights,
           "optimizer": move_optimizer.state_dict(),
           "setup_optimizer": setup_optimizer.state_dict(),
-          "setup_replay": _serialize_setup_replay(setup_records, setup_outcomes),
+          "setup_replay": setup_replays[0],
+          "setup_replay_by_rank": setup_replays,
+          "world_size": world_size,
           "setup_pool_hash": pool_hash,
           "rng_states": gathered_rng,
           "resume_semantics": "setup pool and in-flight games are regenerated on resume",
@@ -678,7 +733,17 @@ def main():
     "--warm-start", help="initialize model weights and start a new training timeline"
   )
   parser.add_argument("--source-coordinate-format", choices=(BOARD_XY, LEGACY_ZERO))
+  parser.add_argument(
+    "--migrate-legacy-coordinates",
+    action="store_true",
+    help="convert legacy weights to train on actual coordinates",
+  )
   parser.add_argument("--reset-optimizer", action="store_true")
+  parser.add_argument(
+    "--resume-override-config",
+    action="store_true",
+    help="use command-line training settings when resuming",
+  )
   parser.add_argument("--envs", type=int, default=96)
   parser.add_argument("--max-plies", type=int, default=1000)
   parser.add_argument("--no-combat-limit", type=int, default=100)
@@ -725,8 +790,10 @@ def main():
     parser.error(
       "require positive --updates and --checkpoint-every, and nonnegative --milestone-updates"
     )
-  if args.source_coordinate_format and not (args.resume or args.warm_start):
-    parser.error("--source-coordinate-format requires --resume or --warm-start")
+  if (args.source_coordinate_format or args.migrate_legacy_coordinates) and not (
+    args.resume or args.warm_start
+  ):
+    parser.error("coordinate options require --resume or --warm-start")
   if not 1 <= args.max_plies <= judge.two_dark.MAX_PLY or args.no_combat_limit < 0:
     parser.error("invalid two-dark ply limits")
   if args.retain_every < 0:

@@ -10,7 +10,14 @@ from time import perf_counter
 import numpy as np
 
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
-from .agent import CheckpointPolicy, load_move_model, make_policy, select_actions, select_rows
+from .agent import (
+  CheckpointPolicy,
+  load_move_model,
+  make_policy,
+  sample_two_dark_setup_checkpoint,
+  select_actions,
+  select_rows,
+)
 from .checkpoint import latest_snapshots, write_json
 from .heuristics import HiddenMacV7Teacher
 
@@ -608,41 +615,17 @@ def evaluate_two_models(candidate, opponent, *, layouts, batch_size, seed, devic
 
 def checkpoint_setups(checkpoint, count, device, seed, layout_library=None, *, use_ema=True):
   """Sample an owned setup policy, or draw red-side templates from an explicit bank."""
-  import torch
-
-  from .networks import AtaraxosSetupNet
-  from .setup_train import sample_setup_pool
-
   if layout_library:
     return prepare_layouts(layout_library, count, seed)[:, 0].copy()
   if checkpoint is None:
     return prepare_layouts(None, count, seed)[:, 0].copy()
-  key = "setup_ema_model" if use_ema and "setup_ema_model" in checkpoint else "setup_model"
-  if key not in checkpoint:
-    raise ValueError("own-layout evaluation requires setup weights or an explicit layout bank")
-  config = checkpoint["config"]
-  # Module initialization should not perturb the game's sampling seed.
-  with torch.random.fork_rng(devices=[]):
-    setup = AtaraxosSetupNet(
-      width=config["setup_width"], depth=config["setup_depth"], heads=config["setup_heads"]
-    )
-  setup.load_state_dict(checkpoint[key])
-  setup.to(device).eval()
-  generator = torch.Generator(device=device).manual_seed(seed)
-  return sample_setup_pool(
-    setup,
-    count,
-    np.random.default_rng(seed),
-    device,
-    config.get("setup_temperature", 1.0),
-    generator=generator,
-  ).layouts
+  return sample_two_dark_setup_checkpoint(checkpoint, count, device, seed, use_ema=use_ema)
 
 
 def evaluate_two(argv):
   import torch
 
-  from .two_dark_coordinates import BOARD_XY, LEGACY_ZERO, checkpoint_coordinate_format
+  from .checkpoint import BOARD_XY, LEGACY_ZERO, checkpoint_coordinate_format
 
   if argv[:1] == ["heuristic"]:
     return _teacher_main(argv[1:])
@@ -707,16 +690,14 @@ def evaluate_two(argv):
       coordinate_format=args.reference_coordinate_format,
     )
   if args.own_layouts:
-    from .setup_train import canonical_to_engine_layouts
-
     own = checkpoint_setups(
       checkpoint, args.games, device, args.seed, args.layout_library, use_ema=args.use_ema
     )
 
     def own_pair(opponent_layouts):
       return (
-        canonical_to_engine_layouts(np.stack((own, opponent_layouts), axis=1)),
-        canonical_to_engine_layouts(np.stack((opponent_layouts, own), axis=1)),
+        judge.two_dark_setup_layouts(np.stack((own, opponent_layouts), axis=1)),
+        judge.two_dark_setup_layouts(np.stack((opponent_layouts, own), axis=1)),
       )
 
     random_layouts = (

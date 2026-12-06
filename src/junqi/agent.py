@@ -1,9 +1,14 @@
 """把本席观测交给策略，返回合法行棋或布阵决策。"""
 
+from __future__ import annotations
+
+import hashlib
 import json
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -19,8 +24,21 @@ from . import (
   board,
   deployment_mask,
 )
-from .checkpoint import move_checkpoint_weights, read_checkpoint, read_setup_checkpoint, write_json
+from .checkpoint import (
+  BOARD_XY,
+  LEGACY_ZERO,
+  checkpoint_coordinate_format,
+  migrate_zero_coordinate_checkpoint,
+  move_checkpoint_weights,
+  read_checkpoint,
+  read_setup_checkpoint,
+  write_json,
+)
 from .heuristics import HEURISTICS, HeuristicPolicy, last_flag_mask, quiet_reversal_mask
+
+if TYPE_CHECKING:
+  import torch
+
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
 HUMAN_LAYOUT_FORMAT = "junqi-human-layouts-v2"
@@ -525,6 +543,120 @@ class AtaraxosSetupPolicy(_SetupSampler):
     return cls(model, device)
 
 
+@dataclass
+class SetupSamples:
+  layouts: np.ndarray
+  selected_log_probs: torch.Tensor
+  behavior_log_probs: torch.Tensor
+  legal_masks: torch.Tensor
+  outcome_logits: torch.Tensor
+  entropy: torch.Tensor
+  policy_entropy: torch.Tensor | None = None
+
+  def to(self, device):
+    return SetupSamples(
+      layouts=self.layouts,
+      selected_log_probs=self.selected_log_probs.to(device),
+      behavior_log_probs=self.behavior_log_probs.to(device),
+      legal_masks=self.legal_masks.to(device),
+      outcome_logits=self.outcome_logits.to(device),
+      entropy=self.entropy.to(device),
+      policy_entropy=None if self.policy_entropy is None else self.policy_entropy.to(device),
+    )
+
+  @property
+  def pool_hash(self) -> str:
+    return hashlib.sha256(self.layouts.tobytes()).hexdigest()
+
+
+def sample_two_dark_setup_pool(
+  model,
+  count: int,
+  rng: np.random.Generator,
+  device: torch.device,
+  temperature: float = 1.0,
+  *,
+  generator: torch.Generator | None = None,
+) -> SetupSamples:
+  """按原生布阵掩码逐格采样，保留当时的动作概率、胜负与熵预测供 PPO 更新。"""
+  import torch
+
+  from .judge import two_dark
+
+  if count < 1:
+    raise ValueError("setup pool count must be positive")
+  slots = len(two_dark.DEPLOYMENT_CELLS)
+  choices = kind_choices(two_dark.PIECE_KINDS)
+  layouts = np.empty((count, slots), dtype=np.uint8)
+  selected = []
+  behavior = []
+  legal_history = []
+  policy_entropies = []
+  previous = torch.full((count, 1), two_dark.PIECE_KINDS, dtype=torch.long, device=device)
+  caches = [None] * len(model.blocks)
+  prefixes = [[] for _ in range(count)]
+  model.eval()
+  with torch.inference_mode():
+    for slot in range(slots):
+      masks = two_dark.deployment_masks(prefixes, slot)
+      legal = torch.as_tensor(choices[masks], device=device, dtype=torch.bool)
+      logits = model.next_logits(previous, slot, caches).float() / max(float(temperature), 1e-6)
+      safe = logits.masked_fill(~legal, -torch.inf)
+      distribution = torch.distributions.Categorical(logits=safe)
+      piece = torch.multinomial(
+        distribution.probs, 1, replacement=True, generator=generator
+      ).squeeze(-1)
+      selected.append(distribution.log_prob(piece))
+      log_behavior = safe.log_softmax(-1)
+      behavior.append(log_behavior)
+      policy_entropies.append(-(log_behavior.exp() * log_behavior.masked_fill(~legal, 0.0)).sum(-1))
+      legal_history.append(legal)
+      piece_cpu = piece.cpu().numpy().astype(np.uint8)
+      layouts[:, slot] = piece_cpu
+      for prefix, kind in zip(prefixes, piece_cpu):
+        prefix.append(int(kind))
+      previous = piece[:, None]
+    layout_tensor = torch.as_tensor(layouts, device=device, dtype=torch.long)
+    _, outcome_logits, entropy = model(layout_tensor)
+  return SetupSamples(
+    layouts=layouts,
+    selected_log_probs=torch.stack(selected, dim=1),
+    behavior_log_probs=torch.stack(behavior, dim=1),
+    legal_masks=torch.stack(legal_history, dim=1),
+    outcome_logits=outcome_logits.detach(),
+    entropy=entropy.detach(),
+    policy_entropy=torch.stack(policy_entropies, dim=1).detach(),
+  )
+
+
+def sample_two_dark_setup_checkpoint(checkpoint, count, device, seed, *, use_ema=True):
+  """Sample canonical layouts using a joint checkpoint's setup policy."""
+  import torch
+
+  from .networks import AtaraxosSetupNet
+
+  key = "setup_ema_model" if use_ema and "setup_ema_model" in checkpoint else "setup_model"
+  if key not in checkpoint:
+    raise ValueError("own-layout evaluation requires setup weights or an explicit layout bank")
+  config = checkpoint["config"]
+  # Module initialization should not perturb the game's sampling seed.
+  with torch.random.fork_rng(devices=[]):
+    setup = AtaraxosSetupNet(
+      width=config["setup_width"], depth=config["setup_depth"], heads=config["setup_heads"]
+    )
+  setup.load_state_dict(checkpoint[key])
+  setup.to(device).eval()
+  generator = torch.Generator(device=device).manual_seed(seed)
+  return sample_two_dark_setup_pool(
+    setup,
+    count,
+    np.random.default_rng(seed),
+    device,
+    config.get("setup_temperature", 1.0),
+    generator=generator,
+  ).layouts
+
+
 class HumanLayoutPolicy(_SetupSampler):
   """Uniform over distinct layouts in their original recorded orientations."""
 
@@ -608,18 +740,29 @@ def load_move_weights(
   model = make_move_network(ruleset=ruleset, **config).to(device)
   weights = move_checkpoint_weights(checkpoint) if has_pass_policy else checkpoint[key]
   if two:
-    from .two_dark_coordinates import (
-      LEGACY_ZERO,
-      checkpoint_coordinate_format,
-      migrate_zero_coordinate_weights,
+    model.legacy_zero_coordinates = (
+      checkpoint_coordinate_format(checkpoint, coordinate_format) == LEGACY_ZERO
     )
-
-    if checkpoint_coordinate_format(checkpoint, coordinate_format) == LEGACY_ZERO:
-      weights = migrate_zero_coordinate_weights(weights)
   elif coordinate_format is not None:
     raise ValueError("coordinate override requires a two-dark checkpoint")
   model.load_state_dict(weights)
   return model.eval(), key
+
+
+def restore_two_dark_move_weights(
+  checkpoint, model, ema, *, source_format, migrate, keep_optimizer
+):
+  """Restore both policies with the observation encoding recorded in the checkpoint."""
+  coordinate_format = checkpoint_coordinate_format(checkpoint, source_format)
+  if migrate:
+    if coordinate_format != LEGACY_ZERO:
+      raise ValueError("--migrate-legacy-coordinates requires a legacy-zero-v1 source")
+    migrate_zero_coordinate_checkpoint(checkpoint, model, keep_optimizer=keep_optimizer)
+    coordinate_format = BOARD_XY
+  model.legacy_zero_coordinates = ema.legacy_zero_coordinates = coordinate_format == LEGACY_ZERO
+  model.load_state_dict(checkpoint["model"])
+  ema.load_state_dict(checkpoint.get("ema_model", checkpoint["model"]))
+  return coordinate_format
 
 
 def load_move_model(path, device, *, ruleset=RULESET, use_ema=False, coordinate_format=None):

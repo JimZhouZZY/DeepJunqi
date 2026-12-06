@@ -36,11 +36,11 @@ python -m torch.distributed.run --standalone --nproc-per-node="$JUNQI_GPU_COUNT"
 
 和局给双方相同的策略奖励 `-draw_penalty - draw_material_beta × N / 50`，其中 `N` 是两方终局剩余棋子数，50 是开局总数。这个标量进入行棋和布阵的优势估计。价值头仍预测胜、和、负三个类别。评测沿用胜局 1 分、和局 0.5 分、败局 0 分。`metrics.jsonl` 记录决胜局数、各类和局数和平均和局奖励。
 
-常规恢复使用 `--resume runs/two-dark/latest.pt` 及该运行的训练参数。优化器、布阵回放、NumPy 和 PyTorch 随机数状态从文件恢复，进行中的对局与阵型池重新生成。`--warm-start` 载入权重并从 update 1 建立新运行。评测快照位于 `evaluation-schedule/`，可以用于热启动。按 `--retain-every N` 归档的完整断点位于 `retained/`，评测清理只处理评测目录内的快照。启用剩余棋子惩罚时，恢复早期布阵回放会跳过缺少棋子数的历史和局标签。
+常规恢复使用 `--resume runs/two-dark/latest.pt`，自动沿用训练参数并校验进程数。可用 `--resume-override-config` 显式更换训练参数或进程数，网络尺寸沿用快照。新断点逐进程保存布阵回放与 NumPy、PyTorch 随机状态，完整恢复也加载优化器，进行中的对局与阵型池重新生成。旧断点如只保存主进程回放，恢复时各进程沿用该份回放。`--warm-start` 载入权重并从 update 1 建立新运行。评测快照位于 `evaluation-schedule/`，可以用于热启动。按 `--retain-every N` 归档的完整断点位于 `retained/`，评测清理只处理评测目录内的快照。启用剩余棋子惩罚时，恢复早期布阵回放会跳过缺少棋子数的历史和局标签。
 
 ## 坐标兼容
 
-新 checkpoint 标记 `board-xy-v1`。对已知用全零坐标训练且无标签的权重，续训或热启动时明确传 `--source-coordinate-format legacy-zero-v1`。线性投影迁移保留旧模型的初始前向行为，并清零坐标列对应的 Adam 动量。未指定格式的无标签快照沿用上游的真实坐标约定。工作台上传权重时可选择“旧版全零坐标”，本地实战可在开局前选择重复走子规则。只加载可信来源的权重。
+新建模型标记 `board-xy-v1`。已知用全零坐标训练的无标签权重，续训或热启动用 `--source-coordinate-format legacy-zero-v1` 声明来源。默认沿用来源编码，旧棋力推理只在该模型输入端代入全零坐标。要将旧模型迁移到真实坐标继续训练，加 `--migrate-legacy-coordinates`，它会把旧坐标的常数项并入线性层偏置，并清零坐标列对应的 Adam 动量。未指定格式的无标签快照沿用上游的真实坐标约定。工作台上传权重时可选择“旧版全零坐标”，本地实战可在开局前选择重复走子规则。只加载可信来源的权重。
 
 ## 固定基准评测和看板
 

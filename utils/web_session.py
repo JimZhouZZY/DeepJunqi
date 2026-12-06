@@ -611,7 +611,7 @@ class TwoDarkPolicy:
 
     checkpoint = torch.load(source, map_location="cpu", weights_only=True)
     model, _ = load_move_weights(
-      checkpoint, "cpu", ruleset=two_dark.RULESET, use_ema=True, coordinate_format=coordinate_format
+      checkpoint, "cpu", ruleset=two_dark.RULESET, coordinate_format=coordinate_format
     )
     return cls(
       model.float().eval(),

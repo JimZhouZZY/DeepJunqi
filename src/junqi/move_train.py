@@ -33,12 +33,16 @@ from .agent import (
   make_policy,
   masked_action_logits,
   pad_legal,
+  restore_two_dark_move_weights,
   sample_actions,
   subset_legal,
   subset_observation,
   tensor_observation,
 )
 from .checkpoint import (
+  BOARD_XY,
+  COORDINATE_FORMAT_KEY,
+  LEGACY_ZERO,
   atomic_save,
   checkpoint_state,
   device_rng_state,
@@ -56,13 +60,7 @@ from .checkpoint import (
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
 from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
-from .two_dark_coordinates import (
-  BOARD_XY,
-  COORDINATE_FORMAT_KEY,
-  LEGACY_ZERO,
-  checkpoint_coordinate_format,
-  migrate_zero_coordinate_checkpoint,
-)
+from .rewards import two_dark_draw_reward
 
 INITIAL_PIECES = SEATS * LAYOUT_SIZE
 QUIET_LIMIT = 70
@@ -1802,13 +1800,11 @@ def _td_lambda_gae(
   scalar_targets = targets_grid[..., 2] - targets_grid[..., 0]
   scalar_delta = scalar_targets - scalar_values
   if draw_penalty or draw_material_beta:
-    draw_cost = torch.full_like(sorted_outcomes, draw_penalty)
-    if draw_material_beta:
-      if remaining_pieces is None:
-        raise ValueError("material draw penalty requires terminal piece counts")
-      initial_pieces = 2 * len(judge.two_dark.DEPLOYMENT_CELLS)
-      draw_cost += draw_material_beta * remaining_pieces[order] / initial_pieces
-    scalar_delta[positions, trajectory_ids] -= draw_cost * (sorted_done & (sorted_outcomes == 0))
+    counts = (
+      remaining_pieces[order] if draw_material_beta and remaining_pieces is not None else None
+    )
+    reward = two_dark_draw_reward(draw_penalty, draw_material_beta, counts)
+    scalar_delta[positions, trajectory_ids] += reward * (sorted_done & (sorted_outcomes == 0))
   has_next_grid = valid_grid & (
     torch.arange(max_length, device=outcomes.device)[:, None] + 1 < lengths[None, :]
   )
@@ -2382,13 +2378,16 @@ def _train_segments(args, rank, device, output):
   ).to(device)
   update = 1
   env_steps_total = 0
+  coordinate_format = BOARD_XY
   if checkpoint is not None:
-    if checkpoint_coordinate_format(checkpoint, args.source_coordinate_format) == LEGACY_ZERO:
-      if not restoring or args.reset_optimizer:
-        checkpoint.pop("optimizer", None)
-      migrate_zero_coordinate_checkpoint(checkpoint, [name for name, _ in model.named_parameters()])
-    model.load_state_dict(checkpoint["model"])
-    ema_model.load_state_dict(checkpoint.get("ema_model", checkpoint["model"]))
+    coordinate_format = restore_two_dark_move_weights(
+      checkpoint,
+      model,
+      ema_model,
+      source_format=args.source_coordinate_format,
+      migrate=args.migrate_legacy_coordinates,
+      keep_optimizer=restoring and not args.reset_optimizer,
+    )
     if restoring:
       if not args.reset_optimizer:
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -2495,7 +2494,7 @@ def _train_segments(args, rank, device, output):
       atomic_save(
         {
           "format": "two-dark-ataraxos-v2",
-          COORDINATE_FORMAT_KEY: BOARD_XY,
+          COORDINATE_FORMAT_KEY: coordinate_format,
           "phase": "ppo",
           "config": asdict(config),
           "update": update,
@@ -2520,6 +2519,11 @@ def segment_main(argv):
   source.add_argument("--resume")
   source.add_argument("--warm-start")
   parser.add_argument("--source-coordinate-format", choices=(BOARD_XY, LEGACY_ZERO))
+  parser.add_argument(
+    "--migrate-legacy-coordinates",
+    action="store_true",
+    help="convert legacy weights to train on actual coordinates",
+  )
   parser.add_argument("--resume-override-config", action="store_true")
   parser.add_argument("--reset-optimizer", action="store_true")
   parser.add_argument("--layout-library")
@@ -2558,8 +2562,10 @@ def segment_main(argv):
   parser.add_argument("--seed", type=int, default=20261121)
   parser.add_argument("--initial-env-steps", type=int, default=0)
   args = parser.parse_args(argv)
-  if args.source_coordinate_format and not (args.resume or args.warm_start):
-    parser.error("--source-coordinate-format requires --resume or --warm-start")
+  if (args.source_coordinate_format or args.migrate_legacy_coordinates) and not (
+    args.resume or args.warm_start
+  ):
+    parser.error("coordinate options require --resume or --warm-start")
   train_segments(args)
 
 

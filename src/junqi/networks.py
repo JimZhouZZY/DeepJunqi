@@ -235,7 +235,10 @@ class AtaraxosMoveNet(nn.Module):
       self.register_buffer(
         "phase_scale", torch.tensor([1024, 70], dtype=torch.int32), persistent=False
       )
-    features = 4 + self.seats + 1 + 2 * (kinds + 1) + 4 + kinds + 2 * history_length
+    coordinate_offset = 4 + self.seats + 1 + 2 * (kinds + 1) + 2
+    self.coordinate_columns = slice(coordinate_offset, coordinate_offset + 2)
+    self.legacy_zero_coordinates = False
+    features = coordinate_offset + 2 + kinds + 2 * history_length
     self.cell_projection = nn.Linear(features, width)
     # 历史 checkpoint 以各自的属性名保存价值投影，避免同一层注册两次。
     projection = nn.Linear(2 + 2 * self.seats, width)
@@ -327,6 +330,9 @@ class AtaraxosMoveNet(nn.Module):
     origin = self.cell_ids[:, None] == events[:, None, :, 1]
     destination = self.cell_ids[:, None] == events[:, None, :, 2]
     coords = cells[..., 6:8].float() if bounded else cells[..., 6:8]
+    # 旧权重只在本模型的输入处代入全零坐标，其他对手仍读取原始观测。
+    if self.legacy_zero_coordinates:
+      coords = torch.zeros_like(coords)
     return torch.cat(
       (
         categorical(cells[..., 0], 4),
@@ -482,3 +488,56 @@ class AtaraxosSetupNet(nn.Module):
     for i, block in enumerate(self.blocks):
       features, caches[i] = block(features, caches[i])
     return self.policy(self.output_norm(features[:, 0]))
+
+
+class TwoDarkBeliefNet(nn.Module):
+  """Score each enemy origin token using the current public board and history."""
+
+  def __init__(self, history=32, width=96, depth=2, heads=4):
+    super().__init__()
+    cells, _, kinds, pieces = judge.geometry(judge.two_dark.RULESET)
+    self.history = history
+    self.register_buffer("kind_bits", 1 << torch.arange(kinds), persistent=False)
+    self.register_buffer("cell_ids", torch.arange(cells), persistent=False)
+    self.cell_input = nn.Linear(8 + kinds + 2 * history, width)
+    self.candidate_input = nn.Linear(kinds, width)
+    self.board_position = nn.Embedding(cells, width)
+    self.token_position = nn.Parameter(torch.randn(pieces, width) * 0.05)
+    self.dead = nn.Parameter(torch.zeros(1, 1, width))
+    self.layers = nn.Sequential(
+      *(
+        nn.TransformerEncoderLayer(
+          width, heads, 4 * width, dropout=0.1, batch_first=True, norm_first=True
+        )
+        for _ in range(depth)
+      ),
+      nn.LayerNorm(width),
+    )
+    self.head = nn.Linear(width, kinds)
+
+  def forward(self, observation, positions, masks):
+    cells, events = observation["cells"], observation["history"]
+    squares = self.cell_ids[None, :, None]
+    history = (squares == events[:, None, :, 2]).float()
+    origins = (squares == events[:, None, :, 1]).float()
+    support = (observation["piece_support"][..., None].long() & self.kind_bits) != 0
+    scaled = cells.float() / 12
+    board = self.cell_input(
+      torch.cat(
+        (
+          scaled,
+          support.float(),
+          history - origins,
+          history * events[:, None, :, 3].clamp_min(0) / 3,
+        ),
+        dim=-1,
+      )
+    )
+    board = board + self.board_position(self.cell_ids)
+    seen = board.gather(1, positions.clamp_min(0)[..., None].expand(-1, -1, board.shape[-1]))
+    seen = torch.where(positions[..., None] >= 0, seen, self.dead)
+    allowed = (masks[..., None].long() & self.kind_bits) != 0
+    tokens = seen + self.token_position + self.candidate_input(allowed.float())
+    return self.head(
+      self.layers(torch.cat((board, tokens), dim=1))[:, -self.token_position.size(0) :]
+    )
