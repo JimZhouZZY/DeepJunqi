@@ -18,6 +18,13 @@ import {
 let playing = false;
 let started = false;
 let analysisEnabled = true;
+let turnTimer;
+
+// 每次落子完成后，由新局面的行棋席决定是否继续自动推进。
+function scheduleModelTurn(ready, player, advance) {
+  clearTimeout(turnTimer);
+  if (playing && ready && player?.human === false) turnTimer = setTimeout(advance, 300);
+}
 
 function renderMatchButton(disabled, done = false) {
   const active = playing && !done;
@@ -129,7 +136,6 @@ async function startFourDark() {
   let busy = false;
   const showHistory = moveHistory(seek);
   let players;
-  let timer = null;
   const storedFormationKey = "junqi.four-dark.manual-layout.v1";
   let formation = null;
   let formationSource = -1;
@@ -781,7 +787,6 @@ async function startFourDark() {
     const frame = frames[viewedPly];
     const live = isLive();
     renderStartButton();
-    const watching = !current.players?.some((p) => p.human) && current.mode !== "external";
     const external = current.mode === "external";
     const playerTurn = canMove();
     const turn = frame.turn;
@@ -792,8 +797,6 @@ async function startFourDark() {
           ? teams[frame.winner] + "队胜"
           : "和棋";
     document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
-    el("advance").hidden = !playing || !watching || Boolean(review) || !live || frame.done;
-    el("advance").disabled = busy;
     const pass = el("pass");
     const remaining = frame.pass_remaining?.[turn] ?? 0;
     pass.hidden = !playerTurn || !config.pass_limit || !frame.pass_remaining;
@@ -1064,12 +1067,9 @@ async function startFourDark() {
     }
   }
 
-  // 真人回合结束后自动推进模型；观战由用户请求模型生成新走法。
   function schedule() {
-    clearTimeout(timer);
-    if (!playing || !current || review || !isLive() || current.done || busy) return;
-    if (current.players?.some((p) => p.human) && !canMove())
-      timer = setTimeout(() => apply("advance"), 280);
+    const ready = isLive() && !review && !current.done && !busy;
+    scheduleModelTurn(ready, current?.players?.[current.turn], () => apply("advance"));
   }
 
   function resetSelection() {
@@ -1377,7 +1377,7 @@ async function startFourDark() {
     error();
     reportError();
     busy = true;
-    clearTimeout(timer);
+    clearTimeout(turnTimer);
     renderControls();
     try {
       const state = await request("/api/games/" + id + "/" + path, { ...data, ply });
@@ -1739,7 +1739,7 @@ async function startFourDark() {
   });
   bindOpeningButton(async (refresh) => {
     startingGame = true;
-    clearTimeout(timer);
+    clearTimeout(turnTimer);
     closeMoveReport();
     renderStartButton();
     try {
@@ -1761,7 +1761,7 @@ async function startFourDark() {
     if (started && !current.done) {
       playing = !playing;
       if (playing) viewedPly = current.ply;
-      clearTimeout(timer);
+      clearTimeout(turnTimer);
       closeMoveReport();
       resetSelection();
       render();
@@ -1831,7 +1831,6 @@ async function startFourDark() {
     render();
     analyze();
   });
-  el("advance").addEventListener("click", () => apply("advance"));
   el("undo").addEventListener("click", () => apply("undo"));
   el("pass").addEventListener("click", () => apply("pass"));
   el("resign").addEventListener("click", chooseResignation);
@@ -1914,12 +1913,11 @@ async function startTwoDark() {
   const sideName = (side) => (side === 1 ? "红方" : "黑方");
   let gameId = "",
     lastLiveId = "",
-    timer,
     players,
     config;
   const manual = (op, data = {}) => request("/api/two-dark/" + op, data);
   const api = (op, data = {}) => manual(gameId ? gameId + "/" + op : op, data);
-  const humanTurn = () => !live.players || live.players[live.current_player === 1 ? 0 : 1].human;
+  const currentPlayer = () => live?.players?.[live.current_player === 1 ? 0 : 1];
   function canPlay() {
     return (
       (mode === "setup" ? !started : playing) &&
@@ -1928,7 +1926,7 @@ async function startTwoDark() {
       !state.done &&
       !busy &&
       !seeking &&
-      humanTurn()
+      currentPlayer()?.human !== false
     );
   }
   function viewer() {
@@ -1937,17 +1935,8 @@ async function startTwoDark() {
     return choice === "1" ? -1 : choice === "0" ? 1 : choice === "actor" ? state.current_player : 1;
   }
   function schedule() {
-    clearTimeout(timer);
-    if (
-      playing &&
-      live.players?.some((p) => p.human) &&
-      !humanTurn() &&
-      !live.done &&
-      live === state &&
-      !busy &&
-      !seeking
-    )
-      timer = setTimeout(() => change("advance", { ply: live.ply }), 300);
+    const ready = live && live === state && !live.done && !busy && !seeking;
+    scheduleModelTurn(ready, currentPlayer(), () => change("advance", { ply: live.ply }));
   }
   const showHistory = moveHistory(seek);
   let evaluations = new WeakMap();
@@ -1973,7 +1962,7 @@ async function startTwoDark() {
       return;
     const ticket = ++navigation;
     seeking = true;
-    clearTimeout(timer);
+    clearTimeout(turnTimer);
     try {
       const frame = ply === live.ply ? live : await api("position", { ply });
       if (ticket !== navigation) return;
@@ -2227,8 +2216,6 @@ async function startTwoDark() {
     el("edit-layout").textContent = editing ? "完成布阵" : "编辑布阵";
     el("undo").hidden = !playing || Boolean(state.players) || !current || !state.ply;
     el("export-record").hidden = Boolean(state.players);
-    el("advance").hidden =
-      !playing || !current || state.done || !state.players || state.players.some((p) => p.human);
     el("undo").disabled = busy;
     el("board-hint").hidden = !state.done;
     el("board-hint").textContent = state.done
@@ -2382,7 +2369,6 @@ async function startTwoDark() {
     selectedFrom = null;
     render();
   };
-  el("advance").onclick = () => change("advance", { ply: live.ply });
   el("combat-dialog").onclose = () => {
     pending = selectedFrom = null;
     render();
@@ -2451,7 +2437,7 @@ async function startTwoDark() {
     if (busy) return;
     busy = true;
     renderMatchButton(true);
-    clearTimeout(timer);
+    clearTimeout(turnTimer);
     ++navigation;
     seeking = false;
     try {
@@ -2515,7 +2501,7 @@ async function startTwoDark() {
       if (busy) return;
       if (!started || live.done) return enterGame(true);
       playing = !playing;
-      clearTimeout(timer);
+      clearTimeout(turnTimer);
       if (playing) {
         ++navigation;
         seeking = false;
