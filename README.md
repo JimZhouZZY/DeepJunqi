@@ -128,7 +128,7 @@ python -m utils.web
 
 打开“双暗军棋”，在左侧“设置”为红黑双方分别选择真人、强启发式、随机策略或已添加的模型，然后开始实战。可拖动棋子、切换视角或回看走子。同步外部对局时选择“手动录入”。[本机工作台](http://127.0.0.1:8765) · [手动对弈说明](docs/two-dark-human-adapter.md)
 
-### 行棋训练
+### 训练：行棋
 
 行棋策略从本席可见的局面选择走法，通过自博弈学习。开局默认使用裁判生成的随机合法阵型，也可用 `--layout-library` 指定阵型库。以下示例使用一张 GPU 和支持 NCCL 的 PyTorch，采集两个片段后更新行棋网络。构建 CUDA 裁判前，按设备设置 `CUDA_ARCH`。[双暗构建与训练环境](docs/two-dark-handoff.md)
 
@@ -139,7 +139,7 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m junqi.move_tr
 
 也可先用 `junqi.move_train --ruleset two-dark-v1 imitate` 模仿启发式教师，再转入自博弈。[教师模仿与热启动](docs/two-dark-warm-start.md)
 
-### 布阵与联合训练
+### 训练：布阵与联合训练
 
 单独训练布阵时，固定行棋策略，让布阵网络根据对局结果学习如何摆放 25 枚棋子。以下命令读取上一步的行棋权重，保存布阵权重和可供后续对局抽样的阵型库。
 
@@ -153,7 +153,7 @@ python -m junqi.setup_train --ruleset two-dark-v1 --move-checkpoint runs/two-dar
 python -m junqi.joint_train --output-dir runs/two-dark-joint --envs 32 --updates 3
 ```
 
-### 信念训练
+### 训练：信念
 
 信念模型估计每枚存活敌子属于各个棋种的概率。固定已有行棋策略生成自博弈棋谱，以开局布阵中的真实身份作标签。模型从行动方可见的棋面和走子历史学习，在裁判给出的候选棋种中预测身份。只有仍有多个候选的敌子参与训练和验证。
 
