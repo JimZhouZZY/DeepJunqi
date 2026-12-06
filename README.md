@@ -44,8 +44,8 @@ flowchart TD
 flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
-    ui["web.py / replay.py / assets/ · 四暗对弈与复盘<br/>two_dark_page/ · 双暗手动对弈、阵型库、评测与看板"]
-    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>monitor.py / titan/ / eit/ · 训练与监控"]
+    ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
+    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库与里程碑评测<br/>monitor.py / titan/ / eit/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
@@ -118,10 +118,10 @@ ctest --test-dir build-native -C Release --output-on-failure
 ### 可视化
 
 ```sh
-python -m utils.two_dark_page.human_adapter
+python -m utils.web
 ```
 
-也可双击 `utils/two_dark_page/open_human_adapter.cmd`。在页面录入布阵、走法和战果；添加 `--checkpoint 路径` 可查看模型的候选走法与胜和负概率。[手动对弈说明](docs/two-dark-human-adapter.md)
+打开“双暗军棋”，在左侧“设置”为红黑双方分别选择真人、强启发式、随机策略或已添加的模型，然后开始实战。可拖动棋子、切换视角或回看走子。同步外部对局时选择“手动录入”。[本机工作台](http://127.0.0.1:8765) · [手动对弈说明](docs/two-dark-human-adapter.md)
 
 ### 训练：行棋 & 布阵
 
@@ -156,7 +156,7 @@ python -m junqi.arena --ruleset two-dark-v1 --checkpoint runs/two-dark/latest.pt
 python -m utils.web
 ```
 
-打开本机工作台，选择人机对弈或模型互弈，可切换席位视角并检查候选走法。训练后，用 `--model "当前模型=runs/demo/train/latest.pt"` 载入权重，多个模型可重复添加。`--layouts` 可指定布阵策略或人类阵型池。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/four-dark-workbench.md)
+打开“四暗军棋”，在左侧“设置”点“添加模型”可一次载入多份本地权重，为四席分别选择真人、内置策略或模型，点击“开始对局”。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/four-dark-workbench.md)
 
 用北南队的强启发式与东西队的随机策略对弈，生成棋谱并导出可逐步播放的 HTML。
 

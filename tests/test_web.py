@@ -5,9 +5,11 @@ import unittest
 from base64 import b64encode
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from unittest.mock import patch
 
 import numpy as np
 
@@ -25,7 +27,14 @@ from junqi import (
   transform_action,
 )
 from junqi.agent import make_policy
-from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
+from utils.web import Handler
+from utils.web_session import (
+  RequestError,
+  Scenario,
+  TwoDarkSession,
+  Workbench,
+  load_scenarios,
+)
 
 
 class RankedPolicy:
@@ -182,7 +191,293 @@ class ScenarioTests(unittest.TestCase):
     self.assertEqual(result["recorded_move"]["action"], PASS_ACTION)
 
 
+class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_manual_restart_restores_the_opening_and_discards_previous_moves(self):
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      board = game.board.copy()
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      game.commit(source, target, 0)
+      self.assertEqual(game.request("restart", {}), opening)
+      self.assertEqual(game.board, board)
+      self.assertEqual(game.request("restart", {}), opening)
+      with self.assertRaises(ValueError):
+        game.undo()
+
+  def test_live_reuses_both_setups_after_changing_seats(self):
+    app = Workbench([])
+    seats = [{"human": True}] * 2
+    preview = app.two_dark_request("live", {"players": seats})
+    active = app.two_dark_request(
+      "live",
+      {"players": [seats[0], {"human": False, "model": "random"}], "opening_id": preview["id"]},
+    )
+    before, after = (app.two_games[state["id"]] for state in (preview, active))
+    self.assertEqual((before.red_setup, before.black_setup), (after.red_setup, after.black_setup))
+    with self.assertRaises(RequestError):
+      app.two_dark_request("live", {"players": seats, "opening_id": "missing"})
+
+    with patch("utils.web_session.default_setups", side_effect=AssertionError("意外重新抽阵")):
+      for _ in range(3):
+        game = app.two_games[active["id"]]
+        game.play(game._legal_actions()[0])
+        self.assertEqual(game.at_ply(0).board, before.board)
+        active = app.two_dark_request(active["id"] + "/restart", {"players": seats})
+        self.assertEqual(active["ply"], 0)
+        self.assertEqual(app.two_games[active["id"]].board, before.board)
+
+  def test_strong_seats_play_the_teachers_best_move_in_both_orientations(self):
+    app = Workbench([])
+    start = app.two_dark_request("live", {"players": [{"model": "strong", "human": False}] * 2})
+    game = app.two_games[start["id"]]
+    for ply in range(2):
+      legal = game._legal_actions()
+      analysis = game.live_request("suggest", {"count": len(legal)})
+      moves = analysis["suggestions"]
+      self.assertIsNone(analysis["value"])
+      self.assertAlmostEqual(sum(m["probability"] for m in moves), 1, places=5)
+      self.assertGreater(moves[0]["probability"], moves[-1]["probability"])
+      state = game.live_request("advance", {"ply": ply})
+      self.assertEqual(
+        [state["history"][-1][k] for k in ("from", "to")], [moves[0][k] for k in ("from", "to")]
+      )
+
+  def test_two_dark_sampling_uses_the_full_policy_distribution(self):
+    app = Workbench([])
+    players = [{"model": "strong", "human": False}] * 2
+    opening = app.two_dark_request("live", {"players": players})
+    for temperature in (1, 0.5):
+      with self.subTest(temperature=temperature):
+        state = app.two_dark_request(
+          "live", {"opening_id": opening["id"], "players": players, "temperature": temperature}
+        )
+        game = app.two_games[state["id"]]
+        moves = game.suggest(len(state["legal_actions"]))["suggestions"]
+        weights = np.array([move["probability"] for move in moves]) ** (1 / temperature)
+        with patch("utils.web_session.np.random.default_rng") as rng:
+          choose = rng.return_value.choice
+          choose.return_value = len(moves) - 1
+          after = game.live_request("advance", {"ply": 0})
+          np.testing.assert_allclose(choose.call_args.kwargs["p"], weights / weights.sum())
+        self.assertEqual(
+          [after["history"][0][k] for k in ("from", "to")], [moves[-1][k] for k in ("from", "to")]
+        )
+
+  def test_live_game_replays_native_battles_and_rejects_out_of_turn_moves(self):
+    app = Workbench([])
+    players = [{"human": True, "model": "random"}, {"human": False, "model": "random"}]
+    start = app.two_dark_request("live", {"players": players})
+    self.assertEqual(start["players"][0], {"human": True, "model": None})
+    self.assertFalse(app.two_dark_request(start["id"] + "/suggest", {})["available"])
+    game = app.two_games[start["id"]]
+    referee = judge.two_dark.Environment()
+    referee.reset(game.red_setup, game.black_setup)
+    opening = game.state()
+    for ply in range(16):
+      frame = game.state()
+      if frame["done"]:
+        break
+      own = frame["current_player"] == judge.two_dark.RED
+      action = frame["legal_actions"][0]
+      with self.assertRaises(RequestError):
+        wrong = "advance" if own else "move"
+        app.two_dark_request(start["id"] + "/" + wrong, {"action": action, "ply": ply})
+      op = "move" if own else "advance"
+      after = app.two_dark_request(start["id"] + "/" + op, {"action": action, "ply": ply})
+      event = after["history"][-1]
+      self.assertEqual(event["piece"], frame["cells"][event["from"]]["face"])
+      self.assertEqual(event["revealed"], frame["cells"][event["from"]]["revealed"])
+      self.assertEqual(referee.step(event["from"], event["to"]), event["result"])
+      self.assertEqual(game.board, referee.perfect_state())
+      self.assertEqual(game.quiet_plies, referee.no_capture_ply)
+      self.assertEqual(after["done"], referee.game_over)
+
+    self.assertEqual(game.at_ply(0).state(), opening)
+    self.assertEqual(game.at_ply(1).history, game.history[:1])
+    self.assertIsNone(app.manual_game)
+
+  def test_model_import_preserves_board_and_keeps_rulesets_separate(self):
+    import torch
+
+    from junqi.networks import AtaraxosTwoMoveNet, PolicyValueNet
+
+    app = Workbench([])
+    four_config = {"width": 16, "history_length": 4}
+    two_config = {"width": 16, "depth": 2, "heads": 4}
+    four = BytesIO()
+    two = BytesIO()
+    torch.save(
+      {"model_config": four_config, "model": PolicyValueNet(**four_config).state_dict()}, four
+    )
+    torch.save(
+      {
+        "config": {**two_config, "history_limit": 4},
+        "model": AtaraxosTwoMoveNet(**two_config, history_length=4).state_dict(),
+      },
+      two,
+    )
+    with TemporaryDirectory() as folder:
+      app.manual_game = TwoDarkSession(session_dir=Path(folder))
+      self.assertFalse(app.two_dark_request("suggest", {})["available"])
+      opening = app.two_dark_request("position", {})
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      live = app.two_dark_request("commit", {"from": source, "to": target, "result": 0})
+
+      four.seek(0)
+      first = app.add_model("four-dark-v1", "开局.pt", four)
+      self.assertEqual(app.config["two_models"], [])
+      two.seek(0)
+      second = app.add_model("two-dark-v1", "开局.pt", two)
+      self.assertTrue(app.two_dark_request("suggest", {"ply": 0})["available"])
+      self.assertEqual(app.two_dark_request("position", {})["history"], live["history"])
+      self.assertEqual(app.config["models"], [first])
+
+      game = app.two_dark_request("live", {"players": [{"human": True}] * 2})
+      route = game["id"] + "/"
+      prediction = app.two_dark_request(route + "suggest", {"model": second["id"], "ply": 0})
+      self.assertIsNotNone(prediction["value"])
+      self.assertIsNone(app.two_games[game["id"]].policy)
+      move = {"action": game["legal_actions"][0], "ply": 0}
+      app.two_dark_request(route + "move", move)
+      self.assertEqual(
+        app.two_dark_request(route + "suggest", {"model": second["id"], "ply": 0}), prediction
+      )
+      with self.assertRaises(RequestError):
+        app.two_dark_request(route + "move", move)
+      with self.assertRaises(RequestError):
+        app.two_dark_request("commit", {"from": source, "to": target, "result": 0, "ply": 0})
+
+      for ruleset, wrong in (("two-dark-v1", four), ("four-dark-v1", two)):
+        wrong.seek(0)
+        with self.assertRaises(RequestError):
+          app.add_model(ruleset, "选错.pt", wrong)
+      self.assertEqual(app.config["two_model"], second["id"])
+      self.assertEqual(app.config["two_models"], [second])
+      self.assertEqual(app.config["models"], [first])
+
+      two.seek(0)
+      third = app.add_model("two-dark-v1", "开局.pt", two)
+      self.assertNotEqual(third["label"], second["label"])
+      app.two_dark_request("select-model", {"model": second["id"]})
+      self.assertIs(app.manual_game.policy, app.two_policies[second["id"]])
+
+  def test_recorded_history_names_follow_the_observers_information(self):
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      src, dst = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      moved = game.commit(src, dst, 0)
+      self.assertEqual(moved["history"][0]["piece"], opening["cells"][src]["label"])
+      self.assertIsNone(game.set_side(-opening["my_side"])["history"][0]["piece"])
+      self.assertNotIn("piece", game.export()["history"][0])
+
+  def test_revisit_then_undo_uses_the_original_private_position(self):
+
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      live = game.commit(source, target, 0)
+      self.assertEqual(live["ply"], 1)
+      self.assertEqual(live["legal_actions"], [])
+      self.assertTrue(all(c["type"] is None for c in live["cells"] if c["owner"] == 1))
+
+      historical = game.request("position", {"ply": 0})
+      self.assertEqual(historical, opening)
+      self.assertIsNot(game.at_ply(0).environment, game.environment)
+      self.assertEqual(game.state(), live)
+      with self.assertRaises(ValueError):
+        game.request("position", {"ply": 2})
+      self.assertEqual(game.undo(), opening)
+
+
 class WebTests(unittest.TestCase):
+  def test_live_seats_use_configured_models_and_views_at_each_ply(self):
+    players = [
+      {"human": seat in (0, 2), "model": None if seat in (0, 2) else "model-1"}
+      for seat in range(SEATS)
+    ]
+    state = self.app.create({"mode": "live", "players": players, "seat": 0})
+    session = self.app.get(state["id"])
+    for ply in range(4):
+      turn = state["turn"]
+      self.assertEqual(state["players"], players)
+      for seat, perspective in enumerate(state["perspectives"]):
+        view = judge.observe_for(session.game, seat, history_limit=0)
+        self.assertEqual(perspective["kinds"], view["cells"][:, 2].tolist())
+      self.assertEqual(bool(state["legal"]), players[turn]["human"])
+      result = self.app.update(session.id, "analysis", {"ply": ply})
+      self.assertEqual(result["seat"], turn)
+      self.assertEqual(result["value"] is None, players[turn]["human"])
+      if players[turn]["human"]:
+        state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
+      else:
+        state = self.app.update(session.id, "advance", {"ply": ply})
+
+  def test_start_uses_the_preview_layout_with_new_turn_order_and_players(self):
+    options = {"mode": "live", "seat": 0, "players": [{"human": True}] * SEATS}
+    preview = self.app.create(options)
+    changed = {
+      **options,
+      "first": 2,
+      "direction": 1,
+      "players": [{"model": "model-1", "human": False}] * SEATS,
+      "opening_id": preview["id"],
+    }
+    active = self.app.create(changed)
+    self.assertEqual((active["turn"], active["direction"]), (2, 1))
+    self.assertEqual(active["players"], changed["players"])
+    for seat in range(SEATS):
+      self.assertEqual(
+        preview["perspectives"][seat]["kinds"], active["perspectives"][seat]["kinds"]
+      )
+    with self.assertRaises(RequestError):
+      self.app.create({**changed, "opening_id": "missing"})
+
+    layouts = judge.record(self.app.get(preview["id"]).game)["layouts"]
+    with patch.object(self.app, "opening_layouts", side_effect=AssertionError("意外重新抽阵")):
+      for first in range(SEATS):
+        self.app.update(active["id"], "advance", {"ply": 0})
+        active = self.app.update(active["id"], "restart", {**changed, "first": first})
+        self.assertEqual((active["ply"], active["turn"]), (0, first))
+        np.testing.assert_array_equal(
+          judge.record(self.app.get(active["id"]).game)["layouts"], layouts
+        )
+
+  def test_human_analysis_can_revisit_final_move_without_changing_the_board(self):
+    players = [{"human": True}] * SEATS
+    opening = self.app.create({"mode": "live", "players": players, "seat": 0})
+    session = self.app.get(opening["id"])
+    session.max_plies = 1
+    query = {"ply": 0, "model": "model-1"}
+    before = self.app.update(session.id, "analysis", query)
+    move = {"ply": 0, "action": opening["legal"][0]}
+    final = self.app.update(session.id, "move", move)
+    self.assertTrue(final["done"])
+    self.assertIsNotNone(before["value"])
+    self.assertEqual(self.app.update(session.id, "analysis", query), before)
+    for ply in (0, 1):
+      with self.assertRaises(RequestError):
+        self.app.update(session.id, "move", {**move, "ply": ply})
+    self.assertEqual(session.state(), final)
+
   def test_strong_policy_supports_analysis_and_play_without_network_values(self):
     app = Workbench([("strong", "强启发式", make_policy("strong")), ("random", "随机策略", None)])
     state = app.create({"mode": "watch", "seat": 0, "north_south": "strong", "east_west": "strong"})
@@ -336,6 +631,16 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.policy.view["history"].shape, (5, 10))
     next_state = self.app.update(session.id, "advance", {"ply": 0})
     self.assertEqual(next_state["history"][0][1:3], list(divmod(expected, len(state["cells"]))))
+
+  def test_sampling_temperature_only_changes_play_distribution(self):
+    session, _ = self.create("watch", temperature=0.5)
+    result = self.app.update(session.id, "analysis", {"ply": 0})
+    decision = session.decision
+    logits = np.arange(len(decision.actions)) / len(decision.actions)
+    raw = np.exp(logits)
+    sampled = np.exp(logits / session.temperature)
+    self.assertAlmostEqual(result["moves"][0]["probability"], raw[-1] / raw.sum())
+    np.testing.assert_allclose(decision.sampling_probabilities, sampled / sampled.sum())
 
   def test_watch_perspectives_match_each_seat_at_each_ply(self):
     session, state = self.create("watch")

@@ -1,146 +1,167 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-ruleset="__RULESET__">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#f5f3ee" />
-    <title>四暗军棋 · 对弈与分析</title>
+    <title>DeepJunqi</title>
     <link rel="stylesheet" href="/style.css" />
-    <script src="/app.js" defer></script>
+    <script src="/app.js" type="module"></script>
   </head>
   <body>
     <header class="masthead">
       <div class="shell brand">
-        <span class="seal" aria-hidden="true">棋</span><span>四暗军棋</span>
+        <span>DeepJunqi</span>
+        <nav aria-label="玩法">
+          <a href="/four-dark">四暗军棋</a><a href="/two-dark">双暗军棋</a>
+        </nav>
       </div>
     </header>
     <main class="shell">
-      <div class="page-head">
-        <h1>对弈与分析</h1>
-        <div class="page-actions">
-          <div class="segmented" role="group" aria-label="对局模式">
-            <button id="human-mode" type="button" aria-pressed="false">人机对弈</button>
-            <button id="watch-mode" type="button" aria-pressed="true">模型互弈</button>
-            <button id="manual-mode" type="button" aria-pressed="false" hidden>手动录入</button>
-            <button id="scenario-mode" type="button" aria-pressed="false" hidden>局面复盘</button>
-          </div>
-          <button class="primary" id="new-game" type="button" disabled>
-            <span aria-hidden="true">＋</span> 新对局
-          </button>
-        </div>
-      </div>
-      <p class="error" id="error" role="alert" hidden></p>
+      <p class="action-status muted" id="error" role="status" hidden></p>
       <div class="workspace">
-        <section class="panel board-panel" aria-label="棋盘与对局控制">
-          <div class="board-head">
-            <div class="turn" role="status">
-              <span class="seat-dots" aria-hidden="true"
-                ><i id="turn-dot" class="dot"></i><i id="partner-dot" class="dot" hidden></i
-              ></span>
-              <span id="turn">正在加载棋盘…</span>
-            </div>
-            <label id="perspective-label" class="muted perspective" hidden
-              >视角
-              <select id="perspective" aria-label="棋盘视角">
-                <option value="actor" selected>跟随行棋方</option>
-                <option value="0">橙色</option>
-                <option value="3">紫色</option>
-                <option value="2">绿色</option>
-                <option value="1">蓝色</option>
-                <option value="public">公开视角</option>
-                <option value="referee">查看全部棋子</option>
-              </select>
-            </label>
-          </div>
-          <div class="board-stage">
-            <div class="board" id="board" aria-label="四暗军棋棋盘" role="group">
-              <canvas id="map" width="1200" height="1200" aria-hidden="true"></canvas>
-              <div id="cells" class="cell-layer"></div>
-              <canvas id="candidate-map" width="1200" height="1200" aria-hidden="true"></canvas>
-              <section
-                class="move-report"
-                id="move-report"
-                role="dialog"
-                aria-labelledby="move-report-title"
-                hidden
+        <aside class="settings panel section" aria-labelledby="settings-title">
+          <div class="section-head"><h2 id="settings-title">设置</h2></div>
+          <div class="settings-fields">
+            <label
+              >模式<select id="setup-mode">
+                <option value="live">实战</option>
+                <option value="external">手动录入</option>
+                <option value="scenario" hidden disabled>局面复盘</option>
+              </select></label
+            >
+            <ul id="loaded-models" aria-label="已添加的模型" hidden></ul>
+            <button id="load-model" class="primary" type="button" disabled>添加模型</button>
+            <input id="model-file" type="file" multiple accept=".pt,.pth,.ckpt" hidden />
+            <div id="players"></div>
+            <label class="four-only" id="external-model-label" hidden
+              >我方模型<select id="external-model"></select
+            ></label>
+            <label id="two-model-label" class="two-only matchup-model muted" hidden
+              >分析模型<select id="two-model"></select
+            ></label>
+            <form id="setup-form" class="four-only settings-fields">
+              <label id="seat-label"
+                >我的颜色
+                <select id="seat">
+                  <option value="0" selected>橙色</option>
+                  <option value="3">紫色</option>
+                  <option value="2">绿色</option>
+                  <option value="1">蓝色</option>
+                </select></label
               >
-                <div class="section-head">
-                  <h3 id="move-report-title"></h3>
-                  <button
-                    id="cancel-move-report"
-                    type="button"
-                    class="text-button report-close"
-                    aria-label="关闭录入菜单"
-                  >
-                    ×
-                  </button>
-                </div>
-                <p id="report-flag-guide" class="muted" hidden>
-                  对照线上翻旗的位置，选带旗标的大本营。
-                </p>
-                <div id="report-choices" class="report-choices"></div>
-                <p id="report-error" class="error" role="alert" hidden></p>
-              </section>
-            </div>
-          </div>
-          <div class="board-controls">
-            <div class="timeline">
-              <span id="position" class="numbers">第 0 步</span>
-              <input
-                id="timeline"
-                type="range"
-                min="0"
-                max="0"
-                value="0"
-                aria-label="回看已走步数"
-                disabled
-              />
-              <button id="return-live" type="button" class="text-button" hidden>回到当前</button>
-            </div>
-            <div class="controls">
-              <div class="transport" id="transport">
-                <button
-                  id="previous"
-                  type="button"
-                  title="回看上一步"
-                  aria-label="回看上一步"
-                  disabled
-                >
-                  ←
-                </button>
-                <button id="play" class="primary" type="button" aria-pressed="false" disabled>
-                  ▶ 播放
-                </button>
-                <button id="next" type="button" disabled>
-                  下一步 <span aria-hidden="true">→</span>
-                </button>
-                <button id="pass" type="button" hidden disabled>跳过</button>
-                <button id="resign" type="button" hidden disabled>投降</button>
-                <button id="undo" type="button" hidden disabled>悔棋</button>
-                <button id="supplement-flag" type="button" hidden>补录亮旗</button>
-                <button id="supplement-result" type="button" hidden>补录退场或终局</button>
-              </div>
-              <label id="speed-label" class="speed muted"
-                >速度
-                <select id="speed" aria-label="播放速度">
-                  <option value="1.6">0.5×</option>
-                  <option value="1" selected>1×</option>
-                  <option value="0.5">2×</option>
-                  <option value="0.25">4×</option>
+              <label>
+                先手颜色
+                <select id="first-seat">
+                  <option value="0" selected>橙色</option>
+                  <option value="3">紫色</option>
+                  <option value="2">绿色</option>
+                  <option value="1">蓝色</option>
                 </select>
               </label>
-              <p id="board-hint" class="muted" hidden></p>
-            </div>
-            <div class="board-overlay">
-              <label
-                class="board-overlay-option"
-                title="箭头颜色对应行棋方。按实际概率使用固定色标，概率越高，箭头越深、越粗。"
-              >
-                <input type="checkbox" id="move-overlay" disabled />
-                在棋盘显示候选走法
+              <label>
+                行棋顺序
+                <select id="direction">
+                  <option value="-1" selected>橙 → 紫 → 绿 → 蓝</option>
+                  <option value="1">橙 → 蓝 → 绿 → 紫</option>
+                </select>
               </label>
-              <label id="move-count-option" class="move-count-option" hidden>
-                <span>显示前</span>
+              <section id="manual-setup" class="manual-setup" hidden aria-label="手动录入设置">
+                <details id="formation-editor">
+                  <summary>编辑本席阵型</summary>
+                  <p class="muted formation-help">
+                    请核对本席与线上阵型。依次点选两枚棋子交换位置。军旗在大本营，地雷在后两排，炸弹避开前排。
+                  </p>
+                  <div class="formation-actions">
+                    <button id="import-formation" type="button">导入 JQL</button>
+                    <input id="formation-file" type="file" accept=".jql" hidden />
+                  </div>
+                  <p id="formation-status" class="muted" role="status"></p>
+                  <p id="formation-orientation" class="muted formation-help" hidden></p>
+                  <div
+                    id="formation-grid"
+                    class="formation-grid"
+                    role="group"
+                    aria-describedby="formation-orientation"
+                    hidden
+                  ></div>
+                  <details id="formation-paste">
+                    <summary>粘贴阵型 JSON</summary>
+                    <label class="muted" for="formation-json"
+                      >按本席布阵顺序填入 25 个棋种编号。</label
+                    >
+                    <textarea
+                      id="formation-json"
+                      rows="3"
+                      spellcheck="false"
+                      placeholder="[0, 1, …]"
+                    ></textarea>
+                    <button id="paste-formation" type="button" disabled>应用阵型</button>
+                  </details>
+                </details>
+              </section>
+              <p class="action-status muted" id="setup-error" role="status" hidden></p>
+            </form>
+            <label id="temperature-label"
+              >模型出招
+              <select id="temperature">
+                <option value="0" selected>一选</option>
+                <option value="1">按策略原概率</option>
+                <option value="0.5">按策略概率平方后归一化</option>
+              </select></label
+            >
+            <form id="scenario-form" class="settings-fields" hidden>
+              <label
+                >棋谱
+                <select id="scenario-select" required></select
+              ></label>
+              <label
+                >分析模型
+                <select id="scenario-model" required></select
+              ></label>
+              <button class="primary" id="open-scenario">打开棋谱</button>
+            </form>
+            <div class="two-only settings-fields">
+              <div id="two-record-settings" hidden>
+                <div class="settings-fields">
+                  <label class="muted perspective"
+                    >我方席位<select id="mySide">
+                      <option value="1">红方</option>
+                      <option value="-1">黑方</option>
+                    </select></label
+                  >
+                  <label
+                    >己方布阵（红方相对坐标，25 或 30 格）<textarea
+                      id="two-layout"
+                      placeholder="输入己方布阵编码"
+                    ></textarea>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <button id="refresh-layout" type="button" disabled>刷新布局</button>
+            <button class="primary" id="start" type="submit" form="setup-form" disabled>
+              开始对局
+            </button>
+            <div class="board-overlay">
+              <label id="perspective-label" class="muted perspective" hidden
+                >视角
+                <select id="perspective" aria-label="棋盘视角">
+                  <option value="0">橙色</option>
+                  <option value="3">紫色</option>
+                  <option value="2">绿色</option>
+                  <option value="1">蓝色</option>
+                  <option value="public" selected>裁判（上帝）</option>
+                  <option value="actor">当前行棋</option>
+                </select>
+              </label>
+
+              <label class="board-overlay-option">
+                <input type="checkbox" id="move-overlay" disabled />
+                显示候选箭头
+              </label>
+              <label id="move-count-option" class="move-count-option">
+                <span>候选数</span>
                 <input
                   type="range"
                   id="move-count"
@@ -154,28 +175,68 @@
               </label>
             </div>
           </div>
+        </aside>
+        <section class="board-panel" aria-label="棋盘与对局控制">
+          <div class="board" id="board" aria-label="军棋棋盘" role="group">
+            <canvas id="map" width="1200" height="1200" aria-hidden="true"></canvas>
+            <div id="cells" class="cell-layer"></div>
+            <canvas id="candidate-map" width="1200" height="1200" aria-hidden="true"></canvas>
+            <section
+              class="move-report"
+              id="move-report"
+              role="dialog"
+              aria-labelledby="move-report-title"
+              hidden
+            >
+              <div class="section-head">
+                <h3 id="move-report-title"></h3>
+                <button
+                  id="cancel-move-report"
+                  type="button"
+                  class="text-button report-close"
+                  aria-label="关闭录入菜单"
+                >
+                  ×
+                </button>
+              </div>
+              <p id="report-flag-guide" class="muted" hidden>
+                对照线上翻旗的位置，选带旗标的大本营。
+              </p>
+              <div id="report-choices" class="report-choices"></div>
+              <p id="report-error" class="action-status muted" role="status" hidden></p>
+            </section>
+          </div>
+          <div class="board-controls">
+            <button class="two-only" id="edit-layout" type="button">编辑布阵</button>
+            <button class="two-only" id="export-record" type="button">导出记录</button>
+            <button id="pass" type="button" hidden disabled>跳过</button>
+            <button id="resign" type="button" hidden disabled>投降</button>
+            <button id="undo" type="button" hidden disabled>悔棋</button>
+            <button id="supplement-flag" type="button" hidden>补录亮旗</button>
+            <button id="supplement-result" type="button" hidden>补录退场或终局</button>
+          </div>
         </section>
         <aside class="sidebar" aria-label="分析和走子记录">
-          <section id="matchup" class="panel section matchup" aria-labelledby="match-title">
+          <section id="matchup" class="panel section" aria-labelledby="match-title">
             <div class="section-head">
               <h2 id="match-title">对阵</h2>
-              <span id="layout-label" class="muted"></span>
+              <span id="match-status" role="status"></span>
             </div>
-            <div class="team-row">
+            <div class="team-row" id="match-teams">
               <div class="team" id="team-a-display">
                 <span
                   ><span class="seat-dots" aria-hidden="true"
-                    ><i class="dot" data-seat="0"></i><i class="dot" data-seat="2"></i
+                    ><i class="dot" data-seat="0"></i><i class="dot four-only" data-seat="2"></i
                   ></span>
-                  橙绿队</span
+                  <span id="team-a-name">橙绿队</span></span
                 ><strong id="team-a">—</strong>
               </div>
               <div class="team" id="team-b-display">
                 <span
                   ><span class="seat-dots" aria-hidden="true"
-                    ><i class="dot" data-seat="1"></i><i class="dot" data-seat="3"></i
+                    ><i class="dot four-only" data-seat="3"></i><i class="dot" data-seat="1"></i
                   ></span>
-                  紫蓝队</span
+                  <span id="team-b-name">紫蓝队</span></span
                 ><strong id="team-b">—</strong>
               </div>
             </div>
@@ -192,27 +253,27 @@
             </div>
             <p id="scenario-description" class="muted"></p>
             <p id="scenario-question" class="scenario-question"></p>
-            <button id="scenario-target" class="text-button" type="button"></button>
-            <div id="scenario-highlights" class="scenario-highlights" hidden></div>
+            <span id="scenario-target" class="muted"></span>
             <details id="scenario-answer" hidden>
               <summary>查看参考解答</summary>
               <p id="scenario-answer-text"></p>
               <div id="scenario-expected" class="scenario-highlights" hidden></div>
             </details>
           </section>
-          <section class="panel section analysis" aria-labelledby="analysis-title">
+          <section
+            id="analysis-panel"
+            class="panel section analysis"
+            aria-labelledby="analysis-title"
+          >
             <div class="section-head">
               <h2 id="analysis-title">模型分析</h2>
-              <button type="button" id="request-analysis" class="text-button" hidden>
-                显示提示
-              </button>
               <span id="analysis-seat" class="muted"></span>
             </div>
             <p id="scenario-model-label" class="muted" hidden></p>
-            <p id="analysis-status" class="muted analysis-status" role="status">正在加载模型…</p>
+            <p id="analysis-status" class="muted analysis-status" role="status" hidden></p>
             <div id="value-box" hidden>
               <div class="value-heading">
-                <span>模型局面估计</span><span id="value-score" class="numbers"></span>
+                <span id="value-title"></span><strong id="value-score" class="numbers"></strong>
               </div>
               <div id="value-bar" class="value-bar" aria-hidden="true"><i></i><i></i><i></i></div>
               <div id="value-labels" class="value-labels numbers"></div>
@@ -220,16 +281,20 @@
             <div id="policy" hidden>
               <div class="policy-head">
                 <h3>候选走法</h3>
-                <span id="policy-instruction" class="muted">策略概率</span>
+                <span class="muted">策略概率</span>
               </div>
               <div id="policy-moves" class="policy-moves"></div>
-              <details id="more-moves" hidden>
-                <summary>更多走法</summary>
-                <div id="extra-moves" class="policy-moves"></div>
-              </details>
               <div id="recorded-move" class="recorded-move" hidden></div>
             </div>
           </section>
+          <button
+            id="toggle-analysis"
+            type="button"
+            aria-controls="analysis-panel"
+            aria-expanded="true"
+          >
+            关闭分析
+          </button>
           <section id="piece-info" class="panel section" aria-labelledby="piece-title" hidden>
             <div class="section-head">
               <h2 id="piece-title">棋子信息</h2>
@@ -237,141 +302,85 @@
             </div>
             <p id="piece-text" class="muted"></p>
           </section>
-          <section class="panel section log" aria-labelledby="log-title">
-            <div class="section-head"><h2 id="log-title">走子记录</h2></div>
-            <p id="quiet" class="quiet-readings muted numbers"></p>
-            <div id="history" class="history"><p class="muted">尚未走子</p></div>
+          <section class="panel section" aria-labelledby="log-title">
+            <div class="section-head">
+              <h2 id="log-title">走子历史</h2>
+              <span id="position" class="muted numbers"></span>
+            </div>
+            <div id="history" class="history" role="group" aria-label="按步选择局面"></div>
           </section>
         </aside>
       </div>
     </main>
-    <dialog id="setup" aria-labelledby="setup-title">
-      <form id="setup-form" class="setup-form">
-        <div class="section-head">
-          <h2 id="setup-title">新对局</h2>
-          <button id="close-setup" type="button" class="text-button">取消</button>
+    <dialog id="combat-dialog" aria-labelledby="modalTitle">
+      <form id="combat-form">
+        <h2 id="modalTitle">记录战果</h2>
+        <p class="muted" id="modalMove"></p>
+        <div class="result-grid">
+          <button type="button" data-result="1">攻击方胜</button
+          ><button type="button" data-result="2">防守方胜</button
+          ><button type="button" data-result="3">同归于尽</button
+          ><button type="button" data-result="0">返回修改</button>
         </div>
-        <label
-          >模式
-          <select id="setup-mode">
-            <option value="human">人机对弈</option>
-            <option value="watch">模型互弈</option>
-            <option value="external" hidden disabled>手动录入</option>
-          </select></label
-        >
-        <label id="seat-label"
-          >我的颜色
-          <select id="seat">
-            <option value="0" selected>橙色</option>
-            <option value="3">紫色</option>
-            <option value="2">绿色</option>
-            <option value="1">蓝色</option>
-          </select></label
-        >
-        <label>
-          先手颜色
-          <select id="first-seat">
-            <option value="0" selected>橙色</option>
-            <option value="3">紫色</option>
-            <option value="2">绿色</option>
-            <option value="1">蓝色</option>
-          </select>
-        </label>
-        <label>
-          行棋顺序
-          <select id="direction">
-            <option value="-1" selected>逆时针</option>
-            <option value="1">顺时针</option>
-          </select>
-        </label>
-        <label id="north-south-label">
-          <span id="north-south-caption">橙绿队模型</span>
-          <select id="north-south" required></select>
-        </label>
-        <label id="east-west-label">
-          <span id="east-west-caption">紫蓝队模型</span>
-          <select id="east-west" required></select>
-        </label>
-        <label id="temperature-label"
-          >模型出招
-          <select id="temperature">
-            <option value="1">按策略概率采样</option>
-            <option value="0.5">低温采样</option>
-            <option value="0">只走最高概率</option>
-          </select></label
-        >
-        <section id="manual-setup" class="manual-setup" hidden aria-label="手动录入设置">
-          <details id="formation-editor">
-            <summary>编辑本席阵型</summary>
-            <p class="muted formation-help">
-              请核对本席与线上阵型。依次点选两枚棋子交换位置。军旗在大本营，地雷在后两排，炸弹避开前排。
-            </p>
-            <div class="formation-actions">
-              <button id="sample-formation" type="button">重抽本席</button>
-              <button id="import-formation" type="button">导入 JQL</button>
-              <input id="formation-file" type="file" accept=".jql" hidden />
-            </div>
-            <p id="formation-status" class="muted" role="status"></p>
-            <p id="formation-orientation" class="muted formation-help" hidden></p>
-            <div id="formation-grid" class="formation-grid" role="group" aria-describedby="formation-orientation" hidden></div>
-            <details id="formation-paste">
-              <summary>粘贴阵型 JSON</summary>
-              <label class="muted" for="formation-json">按本席布阵顺序填入 25 个棋种编号。</label>
-              <textarea id="formation-json" rows="3" spellcheck="false" placeholder="[0, 1, …]"></textarea>
-              <button id="paste-formation" type="button" disabled>应用阵型</button>
-            </details>
-          </details>
-        </section>
-        <div class="quiet-observation">
-          <label for="setup-quiet-alpha">静默和棋观测 α</label>
-          <div class="quiet-slider">
-            <input
-              type="range"
-              id="setup-quiet-alpha"
-              min="1"
-              max="5"
-              step="0.1"
-              value="1"
-              aria-describedby="quiet-urgency-help"
-            />
-            <output for="setup-quiet-alpha" id="setup-quiet-alpha-value" class="numbers"
-              >1.0</output
-            >
+        <div class="side-grid">
+          <div>
+            <label for="revealType">防守方明牌类型，可留空</label
+            ><select id="revealType">
+              <option value="">不记录</option>
+              <option value="1">雷</option>
+              <option value="2">炸</option>
+              <option value="3">旗</option>
+              <option value="10">工</option>
+              <option value="20">排</option>
+              <option value="30">连</option>
+              <option value="40">营</option>
+              <option value="50">团</option>
+              <option value="60">旅</option>
+              <option value="70">师</option>
+              <option value="80">军</option>
+              <option value="90">司</option>
+            </select>
           </div>
-          <p id="quiet-urgency-help" class="muted">
-            1.0 使用实际步数。数值越大，模型感到和棋越近。裁判仍按连续 70 步无交战判和。
-          </p>
-          <canvas
-            id="quiet-curve"
-            role="img"
-            aria-label="实际无交战步数与模型观测步数的关系"
-            aria-describedby="quiet-curve-key quiet-example"
-          ></canvas>
-          <div class="quiet-curve-key muted" id="quiet-curve-key">
-            <span>模型观测</span>
-            <span class="quiet-curve-baseline">实际值（α = 1）</span>
+          <div style="display: flex; align-items: end">
+            <label><input type="checkbox" id="engineerRevealed" />工兵已公开</label>
           </div>
-          <p id="quiet-example" class="quiet-example muted numbers"></p>
         </div>
-        <p class="error" id="setup-error" role="alert" hidden></p>
-        <button class="primary start" id="start" type="submit">开始对局</button>
-      </form>
-    </dialog>
-    <dialog id="scenario-picker" aria-labelledby="scenario-picker-title">
-      <form id="scenario-form" class="setup-form">
-        <div class="section-head">
-          <h2 id="scenario-picker-title">局面复盘</h2>
-          <button id="close-scenario-picker" type="button" class="text-button">取消</button>
+        <div class="marshal-grid">
+          <label><input type="checkbox" id="attackerMarshal" />攻击方是司令，阵亡后亮旗</label
+          ><label><input type="checkbox" id="defenderMarshal" />防守方是司令，阵亡后亮旗</label>
         </div>
-        <label
-          >棋谱
-          <select id="scenario-select" required></select
-        ></label>
-        <label
-          >分析模型
-          <select id="scenario-model" required></select
-        ></label>
-        <button class="primary start" id="open-scenario" type="submit">打开棋谱</button>
+        <div class="flag-grid" style="margin-top: 10px">
+          <div>
+            <label for="redFlagPosition">红方军旗位置</label
+            ><select id="redFlagPosition">
+              <option value="">不指定</option>
+              <option value="1">左侧大本营</option>
+              <option value="3">右侧大本营</option>
+            </select>
+          </div>
+          <div>
+            <label for="blackFlagPosition">黑方军旗位置</label
+            ><select id="blackFlagPosition">
+              <option value="">不指定</option>
+              <option value="56">左侧大本营</option>
+              <option value="58">右侧大本营</option>
+            </select>
+          </div>
+        </div>
+        <div class="side-grid" style="margin-top: 10px">
+          <label><input type="checkbox" id="terminal" />这一步后对局结束</label>
+          <div>
+            <label for="terminalWinner">终局结果</label
+            ><select id="terminalWinner">
+              <option value="attacker">攻击方胜</option>
+              <option value="defender">防守方胜</option>
+              <option value="draw">和棋</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top: 12px">
+          <button type="button" id="cancelModal">取消</button>
+        </div>
       </form>
     </dialog>
   </body>

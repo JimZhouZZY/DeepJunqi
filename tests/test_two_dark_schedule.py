@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from utils.two_dark_page import eval_watch, schedule
+from utils.evaluation import eval_watch, schedule
 
 
 def evaluation(games):
