@@ -121,7 +121,7 @@ ctest --test-dir build-native -C Release --output-on-failure
 python -m utils.web
 ```
 
-打开“双暗军棋”，在左侧“设置”配置红黑双方的模型和真人席位，然后开始实战。可拖动棋子、切换视角或回看走子。同步外部对局时选择“手动录入”。[本机工作台](http://127.0.0.1:8765) · [手动对弈说明](docs/two-dark-human-adapter.md)
+打开“双暗军棋”，在左侧“设置”为红黑双方分别选择真人、强启发式、随机策略或已添加的模型，然后开始实战。可拖动棋子、切换视角或回看走子。同步外部对局时选择“手动录入”。[本机工作台](http://127.0.0.1:8765) · [手动对弈说明](docs/two-dark-human-adapter.md)
 
 ### 训练：行棋 & 布阵
 
@@ -156,7 +156,7 @@ python -m junqi.arena --ruleset two-dark-v1 --checkpoint runs/two-dark/latest.pt
 python -m utils.web
 ```
 
-打开“四暗军棋”，在左侧“设置”载入本地权重，为四席选择模型或勾选真人执棋，点击“开始对局”。可使用内置策略直接开局，也可多次添加权重进行对比。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/four-dark-workbench.md)
+打开“四暗军棋”，在左侧“设置”点“添加模型”可一次载入多份本地权重，为四席分别选择真人、内置策略或模型，点击“开始对局”。[本机工作台](http://127.0.0.1:8765) · [工作台与复盘](docs/four-dark-workbench.md)
 
 用北南队的强启发式与东西队的随机策略对弈，生成棋谱并导出可逐步播放的 HTML。
 

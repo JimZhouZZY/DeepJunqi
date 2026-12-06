@@ -191,10 +191,28 @@ class ScenarioTests(unittest.TestCase):
 
 
 class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_strong_seats_play_the_teachers_best_move_in_both_orientations(self):
+    app = Workbench([])
+    start = app.two_dark_request("live", {"players": [{"model": "strong", "human": False}] * 2})
+    game = app.two_games[start["id"]]
+    for ply in range(2):
+      legal = game._legal_actions()
+      analysis = game.live_request("suggest", {"count": len(legal)})
+      moves = analysis["suggestions"]
+      self.assertIsNone(analysis["value"])
+      self.assertAlmostEqual(sum(m["probability"] for m in moves), 1, places=5)
+      self.assertGreater(moves[0]["probability"], moves[-1]["probability"])
+      state = game.live_request("advance", {"ply": ply})
+      self.assertEqual(
+        [state["history"][-1][k] for k in ("from", "to")], [moves[0][k] for k in ("from", "to")]
+      )
+
   def test_live_game_replays_native_battles_and_rejects_out_of_turn_moves(self):
     app = Workbench([])
     players = [{"human": True, "model": "random"}, {"human": False, "model": "random"}]
     start = app.two_dark_request("live", {"players": players})
+    self.assertEqual(start["players"][0], {"human": True, "model": None})
+    self.assertFalse(app.two_dark_request(start["id"] + "/suggest", {})["available"])
     game = app.two_games[start["id"]]
     referee = judge.two_dark.Environment()
     referee.reset(game.red_setup, game.black_setup)
@@ -301,7 +319,7 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
 class WebTests(unittest.TestCase):
   def test_live_seats_use_configured_models_and_views_at_each_ply(self):
     players = [
-      {"human": seat in (0, 2), "model": "random" if seat == 2 else "model-1"}
+      {"human": seat in (0, 2), "model": None if seat in (0, 2) else "model-1"}
       for seat in range(SEATS)
     ]
     state = self.app.create({"mode": "live", "players": players, "seat": 0})
@@ -315,7 +333,7 @@ class WebTests(unittest.TestCase):
       self.assertEqual(bool(state["legal"]), players[turn]["human"])
       result = self.app.update(session.id, "analysis", {"ply": ply})
       self.assertEqual(result["seat"], turn)
-      self.assertEqual(result["value"] is None, turn == 2)
+      self.assertEqual(result["value"] is None, players[turn]["human"])
       if players[turn]["human"]:
         state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
       else:

@@ -61,15 +61,16 @@ def _read_players(data, seat_count, model_ids):
   players = data.get("players")
   if not isinstance(players, list) or len(players) != seat_count:
     raise RequestError("请配置全部席位。")
+  seats = []
   for player in players:
-    if (
-      not isinstance(player, dict)
-      or type(player.get("human")) is not bool
-      or not isinstance(player.get("model"), str)
-      or player["model"] not in model_ids
-    ):
-      raise RequestError("请为每席选择模型和执棋方式。")
-  return players
+    if not isinstance(player, dict) or type(player.get("human")) is not bool:
+      raise RequestError("请选择执棋方。")
+    human = player["human"]
+    model = None if human else player.get("model")
+    if not human and (not isinstance(model, str) or model not in model_ids):
+      raise RequestError("找不到选定的策略。")
+    seats.append({"human": human, "model": model})
+  return seats
 
 
 def _read_quiet_urgency_alpha(data):
@@ -287,7 +288,7 @@ class FourDarkSession:
   game: Game
   mode: str
   seat: int
-  teams: tuple[str, ...]
+  teams: tuple[str | None, ...]
   temperature: float
   rng: np.random.Generator
   quiet_urgency_alpha: float = 1.0
@@ -904,32 +905,13 @@ class TwoDarkSession:
       import torch
 
       viewer = self.current_player
-      relative_legal = [
-        relative_cell(action // two_dark.CELLS, viewer) * two_dark.CELLS
-        + relative_cell(action % two_dark.CELLS, viewer)
-        for action in legal
-      ]
-      legal_tensor = torch.full((1, len(relative_legal)), -1, dtype=torch.int64)
-      legal_tensor[0, :] = torch.as_tensor(relative_legal, dtype=torch.int64)
+      legal_tensor = self._relative_actions(legal, viewer)
       with torch.inference_mode():
         logits, outcome_logits = self.policy.model(
           self._model_observation(viewer), legal_tensor, return_outcome_logits=True
         )
         probabilities = logits.softmax(-1)[0]
         outcome = outcome_logits.softmax(-1)[0]
-      order = torch.argsort(probabilities, descending=True)[: max(1, int(count))].tolist()
-      suggestions = []
-      for index in order:
-        action = legal[int(index)]
-        source, destination = divmod(action, two_dark.CELLS)
-        suggestions.append(
-          {
-            "from": source,
-            "to": destination,
-            "probability": float(probabilities[int(index)]),
-            "move": self._move_text(source, destination),
-          }
-        )
       return {
         "available": True,
         "model": self.policy.config if self.policy else None,
@@ -940,8 +922,38 @@ class TwoDarkSession:
           "win": float(outcome[2]),
           "score": float(outcome[2] - outcome[0]),
         },
-        "suggestions": suggestions,
+        "suggestions": self._rank_moves(legal, probabilities, count),
       }
+
+  @staticmethod
+  def _relative_actions(legal, viewer):
+    import torch
+
+    return torch.tensor(
+      [
+        [
+          relative_cell(action // two_dark.CELLS, viewer) * two_dark.CELLS
+          + relative_cell(action % two_dark.CELLS, viewer)
+          for action in legal
+        ]
+      ],
+      dtype=torch.int64,
+    )
+
+  def _rank_moves(self, legal, probabilities, count):
+    order = probabilities.argsort(descending=True, stable=True)[: max(1, int(count))].tolist()
+    suggestions = []
+    for index in order:
+      source, destination = divmod(legal[index], two_dark.CELLS)
+      suggestions.append(
+        {
+          "from": source,
+          "to": destination,
+          "probability": float(probabilities[index]),
+          "move": self._move_text(source, destination),
+        }
+      )
+    return suggestions
 
   @staticmethod
   def _move_text(source: int, destination: int) -> str:
@@ -1322,6 +1334,7 @@ class TwoDarkLiveSession(TwoDarkSession):
     self.lock = threading.RLock()
     self.seed = seed
     self.players = players
+    self.teacher = None
     self.policies = policies
     self.red_setup, self.black_setup = default_setups(seed)
     self.environment = two_dark.Environment()
@@ -1400,7 +1413,27 @@ class TwoDarkLiveSession(TwoDarkSession):
   def suggest(self, count=10):
     if self.policy or self.done:
       return super().suggest(count)
+    player = self.players[side_index(self.current_player)]
+    if player["human"]:
+      return {"available": False, "reason": "真人执棋"}
     legal = self._legal_actions()
+    if player["model"] == "strong" and legal:
+      import torch
+
+      from junqi.heuristics import HiddenMacV7Teacher
+
+      if self.teacher is None:
+        self.teacher = HiddenMacV7Teacher()
+      actions = self._relative_actions(legal, self.current_player)
+      _, scores = self.teacher.choose(
+        self._model_observation(self.current_player), actions, torch.tensor([len(legal)])
+      )
+      probabilities = (scores[0] / self.teacher.temperature).softmax(-1)
+      return {
+        "available": True,
+        "value": None,
+        "suggestions": self._rank_moves(legal, probabilities, count),
+      }
     return {
       "available": bool(legal),
       "value": None,
@@ -1421,7 +1454,7 @@ class TwoDarkLiveSession(TwoDarkSession):
     if operation == "move" and human:
       self.play(data["action"])
     elif operation == "advance" and not human:
-      if self.policy is None:
+      if self.players[side_index(self.current_player)]["model"] == "random":
         action = int(np.random.default_rng().choice(self._legal_actions()))
       else:
         move = self.suggest(1)["suggestions"][0]
@@ -1520,7 +1553,7 @@ class Workbench:
   def two_dark_request(self, operation, data):
     with self.lock:
       if operation == "live":
-        players = _read_players(data, 2, self.two_policies.keys() | {"random"})
+        players = _read_players(data, 2, self.two_policies.keys() | {"strong", "random"})
         game = TwoDarkLiveSession(
           int(np.random.default_rng().integers(2**31)), players, self.two_policies
         )
@@ -1800,6 +1833,8 @@ class Workbench:
     if operation == "analysis" and external and game.turn != session.seat:
       raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
 
+    if operation == "analysis" and session.mode == "live" and human_turn:
+      return {"available": False, "seat": game.turn, "moves": [], "value": None}
     policy = self.policies[session.teams[game.turn % len(session.teams)]]
     if operation == "advance":
       decision = session.predict(policy)

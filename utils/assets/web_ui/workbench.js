@@ -39,20 +39,24 @@ export function bindModelPicker(onLoad) {
   button.disabled = false;
   button.onclick = () => input.click();
   input.onchange = async () => {
-    const file = input.files[0];
-    if (!file) return;
+    const files = [...input.files];
+    if (!files.length) return;
     input.value = "";
     button.disabled = true;
     button.textContent = "正在载入…";
-    error();
     try {
-      const query = new URLSearchParams({ name: file.name });
-      const model = await request("/api/models/" + ruleset + "?" + query, file);
-      await onLoad(model);
-    } catch (exception) {
-      error(exception.message);
+      for (const file of files) {
+        try {
+          const query = new URLSearchParams({ name: file.name });
+          const model = await request("/api/models/" + ruleset + "?" + query, file);
+          onLoad(model);
+        } catch (exception) {
+          // 单个文件不适用时，继续载入同批的其他模型。
+          console.warn(file.name, exception);
+        }
+      }
     } finally {
-      button.textContent = "选择模型";
+      button.textContent = "添加模型";
       button.disabled = false;
     }
   };
@@ -107,27 +111,30 @@ export function showCandidates(buttons = candidateRows) {
 }
 
 export function playerSettings(names, models) {
+  const options = [
+    { id: "human", label: "真人" },
+    { id: "strong", label: "强启发式" },
+    { id: "random", label: "随机策略" },
+    ...models.filter((model) => !["strong", "random"].includes(model.id)),
+  ];
   const fields = names.map((name, i) => {
-    const row = document.createElement("div");
+    const row = document.createElement("label");
     row.className = "player-setting";
     const select = document.createElement("select");
-    select.setAttribute("aria-label", name + "方模型");
-    for (const model of models) select.add(new Option(model.label, model.id));
-    const human = document.createElement("input");
-    human.type = "checkbox";
-    human.checked = i === 0;
-    human.setAttribute("aria-label", name + "方由人执棋");
-    const label = document.createElement("label");
-    label.append(human, "真人");
-    row.append(span(name, "player-color"), select, label);
+    select.setAttribute("aria-label", name + "方执棋");
+    for (const model of options) select.add(new Option(model.label, model.id));
+    select.value = i === 0 ? "human" : (models[0]?.id ?? "strong");
+    row.append(span(name, "player-color"), select);
     el("players").append(row);
-    return { select, human };
+    return select;
   });
   return {
     values: () =>
-      fields.map(({ select, human }) => ({ model: select.value, human: human.checked })),
+      fields.map(({ value }) =>
+        value === "human" ? { human: true, model: null } : { human: false, model: value },
+      ),
     add(model) {
-      for (const { select } of fields) select.add(new Option(model.label, model.id));
+      for (const select of fields) select.add(new Option(model.label, model.id));
     },
   };
 }
