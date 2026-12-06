@@ -2,7 +2,7 @@
 
 DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队的四暗军棋。两种玩法都从布阵开始，玩家根据走子和交战逐步推断暗子的身份。项目用 C++ 实现裁判，以 Python 组织策略、训练和评估，参考 Ataraxos 的方法分别建模布阵与行棋，并用对局结果训练策略。[Ataraxos 论文](https://www.nature.com/articles/s41586-026-11036-y)
 
-**双暗军棋**使用 12 行 5 列的棋盘，红黑双方各布置 25 枚棋子，轮流行动。夺得军旗或使对方无棋可走即胜。同一局面第三次出现、连续 200 个半回合无交战或对局达到 1000 个半回合时判和。[双暗规则与接口](docs/two-dark-rules.md)
+**双暗军棋**使用 12 行 5 列的棋盘，红黑双方各布置 25 枚棋子，轮流行动。玩家知道己方棋子的身份，通过走子和战果推断敌方暗子。夺旗或使对方无棋可走即胜。默认规则下，同一局面第三次出现、连续 200 手无交战或全局达到 1000 手时判和，每手指一方行动一次。[双暗规则与接口](docs/two-dark-rules.md)
 
 **四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/four-dark-rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
@@ -128,22 +128,40 @@ python -m utils.web
 
 打开“双暗军棋”，在左侧“设置”为红黑双方分别选择真人、强启发式、随机策略或已添加的模型，然后开始实战。可拖动棋子、切换视角或回看走子。同步外部对局时选择“手动录入”。[本机工作台](http://127.0.0.1:8765) · [手动对弈说明](docs/two-dark-human-adapter.md)
 
-### 训练：行棋 & 布阵
+### 行棋训练
 
-双暗用 CUDA 裁判批量推进棋局。先构建共享库，固定布阵来源的行棋自博弈用支持 NCCL 的 PyTorch 启动。下面使用一张 GPU 采集两个片段，从第二个片段开始更新行棋网络。构建前按设备设置 `CUDA_ARCH`。[双暗构建与训练环境](docs/two-dark-handoff.md)
+行棋策略从本席可见的局面选择走法，通过自博弈学习。开局默认使用裁判生成的随机合法阵型，也可用 `--layout-library` 指定阵型库。以下示例使用一张 GPU 和支持 NCCL 的 PyTorch，采集两个片段后更新行棋网络。构建 CUDA 裁判前，按设备设置 `CUDA_ARCH`。[双暗构建与训练环境](docs/two-dark-handoff.md)
 
 ```sh
 bash utils/build_cuda.sh --ruleset two-dark-v1
 python -m torch.distributed.run --standalone --nproc-per-node=1 -m junqi.move_train --ruleset two-dark-v1 --output-dir runs/two-dark --updates 2
 ```
 
-默认从裁判采样随机合法阵型，`--layout-library` 可指定固定阵型库。要单独学习布阵，冻结上一步的行棋策略，保存布阵权重及生成的阵型库。
+也可先用 `junqi.move_train --ruleset two-dark-v1 imitate` 模仿启发式教师，再转入自博弈。[教师模仿与热启动](docs/two-dark-warm-start.md)
+
+### 布阵与联合训练
+
+单独训练布阵时，固定行棋策略，让布阵网络根据对局结果学习如何摆放 25 枚棋子。以下命令读取上一步的行棋权重，保存布阵权重和可供后续对局抽样的阵型库。
 
 ```sh
 python -m junqi.setup_train --ruleset two-dark-v1 --move-checkpoint runs/two-dark/latest.pt --output runs/two-dark/setup.pt --layout-bank runs/two-dark/layouts.npz --updates 1
 ```
 
-双暗还支持两条训练路径。`junqi.move_train --ruleset two-dark-v1 imitate` 用启发式教师预训练行棋网络；`junqi.joint_train` 用同一批自博弈对局学习布阵和行棋，并在新局开始时更新所用阵型。联合训练默认限制两格反复走子，连续 100 手无战斗判和，并按终局剩余子数惩罚和局。[教师模仿与热启动](docs/two-dark-warm-start.md) · [联合训练与续训](docs/two-dark-handoff.md)
+要同时学习布阵和行棋，可用 `junqi.joint_train`。两套策略共用同一批对局，新局从当前布阵策略生成的阵型池中取阵。联合训练默认禁止同一棋子在两格间往返时的第四手，连续 100 手无交战判和。和棋时双方都承担基础罚分，终局剩子越多，附加罚分越高。[联合训练与续训](docs/two-dark-handoff.md#联合训练)
+
+```sh
+python -m junqi.joint_train --output-dir runs/two-dark-joint --envs 32 --updates 3
+```
+
+### 信念训练
+
+信念模型估计每枚存活敌子属于各个棋种的概率。固定已有行棋策略生成自博弈棋谱，以开局布阵中的真实身份作标签。模型从行动方可见的棋面和走子历史学习，在裁判给出的候选棋种中预测身份。只有仍有多个候选的敌子参与训练和验证。
+
+```sh
+python -m junqi.belief_train --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
+```
+
+示例使用联合训练权重中的布阵策略生成开局。如果使用单独训练的行棋权重，则加上 `--layout-library runs/two-dark/layouts.npz` 指定阵型来源。验证按整局划分，对照候选棋种等概率猜测的基线，报告负对数似然和身份识别准确率。[信念训练说明](docs/two-dark-handoff.md#固定局面诊断和信念训练)
 
 ### 对战评估
 
