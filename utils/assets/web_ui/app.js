@@ -85,7 +85,7 @@ function bindOpeningButton(changeOpening) {
 
 function preferredView(players) {
   const seat = players?.findIndex((player) => player.human) ?? -1;
-  return seat >= 0 ? String(seat) : "actor";
+  return seat >= 0 ? String(seat) : "public";
 }
 
 function renderAnalysisControls(done) {
@@ -1625,7 +1625,7 @@ async function startFourDark() {
     el("seat-label").hidden = !external;
     el("manual-setup").hidden = !external;
     el("external-model-label").hidden = !external;
-    el("temperature-label").hidden = external;
+    el("temperature-label").hidden = mode !== "live";
     if (external && el("formation-editor").open) ensureFormation();
     renderStartButton();
   }
@@ -2444,7 +2444,7 @@ async function startTwoDark() {
       } else if (start || opening !== "keep" || !liveOpening) {
         liveOpening = await openLiveGame(
           "/api/two-dark/live",
-          { players: players.values() },
+          { players: players.values(), temperature: Number(el("temperature").value) },
           opening === "refresh" ? null : liveOpening,
           live,
         );
@@ -2459,6 +2459,7 @@ async function startTwoDark() {
       selectedFrom = preview = pending = null;
       el("players").hidden = external;
       el("two-record-settings").hidden = !external;
+      el("temperature-label").hidden = external;
       el("two-model-label").hidden = !external || !config.two_models.length;
       configureView();
       render();

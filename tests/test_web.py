@@ -247,6 +247,27 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
         [state["history"][-1][k] for k in ("from", "to")], [moves[0][k] for k in ("from", "to")]
       )
 
+  def test_two_dark_sampling_uses_the_full_policy_distribution(self):
+    app = Workbench([])
+    players = [{"model": "strong", "human": False}] * 2
+    opening = app.two_dark_request("live", {"players": players})
+    for temperature in (1, 0.5):
+      with self.subTest(temperature=temperature):
+        state = app.two_dark_request(
+          "live", {"opening_id": opening["id"], "players": players, "temperature": temperature}
+        )
+        game = app.two_games[state["id"]]
+        moves = game.suggest(len(state["legal_actions"]))["suggestions"]
+        weights = np.array([move["probability"] for move in moves]) ** (1 / temperature)
+        with patch("utils.web_session.np.random.default_rng") as rng:
+          choose = rng.return_value.choice
+          choose.return_value = len(moves) - 1
+          after = game.live_request("advance", {"ply": 0})
+          np.testing.assert_allclose(choose.call_args.kwargs["p"], weights / weights.sum())
+        self.assertEqual(
+          [after["history"][0][k] for k in ("from", "to")], [moves[-1][k] for k in ("from", "to")]
+        )
+
   def test_live_game_replays_native_battles_and_rejects_out_of_turn_moves(self):
     app = Workbench([])
     players = [{"human": True, "model": "random"}, {"human": False, "model": "random"}]

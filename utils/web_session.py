@@ -1351,10 +1351,11 @@ class TwoDarkSession:
 class TwoDarkLiveSession(TwoDarkSession):
   """本地完整对局由原生裁判结算；回看时从原布阵重放到指定步。"""
 
-  def __init__(self, seed, players, policies, *, setups=None):
+  def __init__(self, seed, players, policies, *, temperature=0, setups=None):
     self.lock = threading.RLock()
     self.seed = seed
     self.players = players
+    self.temperature = temperature
     self.teacher = None
     self.policies = policies
     self.red_setup, self.black_setup = default_setups(seed) if setups is None else setups
@@ -1416,10 +1417,14 @@ class TwoDarkLiveSession(TwoDarkSession):
       }
     )
 
-  def reopen(self, players):
+  def reopen(self, players, temperature):
     """重开与回看共用本局实际布阵，生成器只用于抽取新阵。"""
     return TwoDarkLiveSession(
-      self.seed, players, self.policies, setups=(self.red_setup.copy(), self.black_setup.copy())
+      self.seed,
+      players,
+      self.policies,
+      temperature=temperature,
+      setups=(self.red_setup.copy(), self.black_setup.copy()),
     )
 
   def at_ply(self, ply):
@@ -1427,7 +1432,7 @@ class TwoDarkLiveSession(TwoDarkSession):
       raise ValueError("历史步数超出当前棋谱。")
     if ply == len(self.history):
       return self
-    position = self.reopen(self.players)
+    position = self.reopen(self.players, self.temperature)
     for event in self.history[:ply]:
       position.play(event["from"] * two_dark.CELLS + event["to"])
     return position
@@ -1496,10 +1501,18 @@ class TwoDarkLiveSession(TwoDarkSession):
     if operation == "move" and human:
       self.play(data["action"])
     elif operation == "advance" and not human:
+      legal = self._legal_actions()
       if self.players[side_index(self.current_player)]["model"] == "random":
-        action = int(np.random.default_rng().choice(self._legal_actions()))
+        action = int(np.random.default_rng().choice(legal))
       else:
-        move = self.suggest(1)["suggestions"][0]
+        moves = self.suggest(len(legal) if self.temperature else 1)["suggestions"]
+        move = moves[0]
+        if self.temperature:
+          # 用全部合法走法采样，界面的候选显示条数仅影响展示。
+          weights = np.array([item["probability"] for item in moves])
+          if self.temperature == 0.5:
+            weights **= 2
+          move = moves[np.random.default_rng().choice(len(moves), p=weights / weights.sum())]
         action = move["from"] * two_dark.CELLS + move["to"]
       self.play(action)
     else:
@@ -1599,12 +1612,15 @@ class Workbench:
         operation = "live"
       if operation == "live":
         players = _read_players(data, 2, self.two_policies.keys() | {"strong", "random"})
+        temperature = data.get("temperature", 0)
+        if type(temperature) not in (int, float) or temperature not in (0, 0.5, 1):
+          raise RequestError("未知的模型出招方式。")
         opening = self._opening(data, self.two_games)
         if opening is None:
           seed = int(np.random.default_rng().integers(2**31))
-          game = TwoDarkLiveSession(seed, players, self.two_policies)
+          game = TwoDarkLiveSession(seed, players, self.two_policies, temperature=temperature)
         else:
-          game = opening.reopen(players)
+          game = opening.reopen(players, temperature)
         game_id = token_hex(16)
         if len(self.two_games) == _MAX_SESSIONS:
           self.two_games.pop(next(iter(self.two_games)))
@@ -1733,7 +1749,7 @@ class Workbench:
       human_seats = tuple(i for i, p in enumerate(players) if p["human"])
     elif any(not isinstance(name, str) or name not in self.policies for name in teams):
       raise RequestError("请从模型列表中选择双方策略。")
-    temperature = data.get("temperature", 1.0)
+    temperature = data.get("temperature", 0.0 if mode == "live" else 1.0)
     if type(temperature) not in (int, float) or not 0 <= temperature <= float_info.max:
       raise RequestError("采样温度必须是有限的非负数。")
     if "quiet_urgency_alpha" in data:

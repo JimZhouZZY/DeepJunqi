@@ -66,14 +66,6 @@
                   <option value="1">橙 → 蓝 → 绿 → 紫</option>
                 </select>
               </label>
-              <label id="temperature-label"
-                >模型出招
-                <select id="temperature">
-                  <option value="1">多样</option>
-                  <option value="0.5">稳健</option>
-                  <option value="0">总选首选</option>
-                </select></label
-              >
               <section id="manual-setup" class="manual-setup" hidden aria-label="手动录入设置">
                 <details id="formation-editor">
                   <summary>编辑本席阵型</summary>
@@ -110,6 +102,14 @@
               </section>
               <p class="action-status muted" id="setup-error" role="status" hidden></p>
             </form>
+            <label id="temperature-label"
+              >模型出招
+              <select id="temperature">
+                <option value="0" selected>一选</option>
+                <option value="1">按策略原概率</option>
+                <option value="0.5">按策略概率平方后归一化</option>
+              </select></label
+            >
             <form id="scenario-form" class="settings-fields" hidden>
               <label
                 >棋谱
@@ -147,12 +147,12 @@
               <label id="perspective-label" class="muted perspective" hidden
                 >视角
                 <select id="perspective" aria-label="棋盘视角">
-                  <option value="actor" selected>跟随行棋方</option>
                   <option value="0">橙色</option>
                   <option value="3">紫色</option>
                   <option value="2">绿色</option>
                   <option value="1">蓝色</option>
-                  <option value="public">裁判（上帝）</option>
+                  <option value="public" selected>裁判（上帝）</option>
+                  <option value="actor">当前行棋</option>
                 </select>
               </label>
 
