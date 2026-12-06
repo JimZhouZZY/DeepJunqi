@@ -14,6 +14,17 @@ import {
   showCandidates,
 } from "./workbench.js";
 
+// 浏览器只在开始与结束之间提交走子；暂停看谱不会改变这项状态。
+let playing = false;
+function renderMatchButton(disabled) {
+  const start = el("start");
+  start.textContent = playing ? "结束对局" : "开始对局";
+  start.disabled = disabled;
+  start.hidden = el("setup-mode").value === "scenario";
+  el("setup-mode").disabled = playing;
+  for (const select of el("players").querySelectorAll("select")) select.disabled = playing;
+}
+
 if (document.documentElement.dataset.ruleset === "two-dark") await startTwoDark();
 else await startFourDark();
 
@@ -70,6 +81,7 @@ async function startFourDark() {
   let formationSource = -1;
   let formationRequest = null;
   let startingGame = false;
+  let previewSettings;
   let reportAnchor = -1;
   let reportFlagCells = [];
   const analyses = new Map();
@@ -497,8 +509,7 @@ async function startFourDark() {
     candidatePen.setTransform(scale, 0, 0, scale, 0, 0);
     const frame = frames[viewedPly];
     const last = frame?.history.at(-1);
-    if (moves.length) drawCandidates(frame, moves);
-    else if (!el("move-overlay").checked && last?.[1] >= 0) {
+    if (last?.[1] >= 0) {
       const before = frames[viewedPly - 1];
       const action = last[1] * points.length + last[2];
       const route = moveWaypoints(before ?? frame, action);
@@ -506,12 +517,13 @@ async function startFourDark() {
         {
           ...candidatePath(route, frame.cells),
           color: seatColors[last[0]],
-          opacity: 0.8,
+          opacity: 1,
           weight: 0.8,
         },
         context,
       );
     }
+    if (moves.length) drawCandidates(frame, moves);
   }
 
   function isLive() {
@@ -520,6 +532,7 @@ async function startFourDark() {
 
   function canMove() {
     return (
+      playing &&
       !review &&
       isLive() &&
       !current.done &&
@@ -714,6 +727,7 @@ async function startFourDark() {
   function renderControls() {
     const frame = frames[viewedPly];
     const live = isLive();
+    renderStartButton();
     const watching = !current.players?.some((p) => p.human) && current.mode !== "external";
     const external = current.mode === "external";
     const playerTurn = canMove();
@@ -725,7 +739,7 @@ async function startFourDark() {
           ? teams[frame.winner] + "队胜"
           : "和棋";
     document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
-    el("advance").hidden = !watching || Boolean(review) || !live || frame.done;
+    el("advance").hidden = !playing || !watching || Boolean(review) || !live || frame.done;
     el("advance").disabled = busy;
     const pass = el("pass");
     const remaining = frame.pass_remaining?.[turn] ?? 0;
@@ -739,13 +753,17 @@ async function startFourDark() {
           ? "跳过（剩 1 次，退场）"
           : "跳过（已用完）";
     const resign = el("resign");
-    resign.hidden = !external || !config.resign_supported || !live || frame.done;
+    resign.hidden = !playing || !external || !config.resign_supported || !live || frame.done;
     resign.disabled = resign.hidden || busy;
-    el("undo").hidden = !external;
+    el("undo").hidden = !playing || !external;
     el("undo").disabled = !external || !live || current.ply === 0 || busy;
-    el("supplement-flag").hidden = !external || !live || !current.report_flags?.length;
+    el("supplement-flag").hidden = !playing || !external || !live || !current.report_flags?.length;
     el("supplement-result").hidden =
-      !external || !live || !current.ply || (current.done && !current.report_retire?.length);
+      !playing ||
+      !external ||
+      !live ||
+      !current.ply ||
+      (current.done && !current.report_retire?.length);
     el("supplement-result").textContent = current.report_retire?.length
       ? current.done
         ? "补录退场"
@@ -1007,7 +1025,7 @@ async function startFourDark() {
   // 真人回合结束后自动推进模型；观战由用户请求模型生成新走法。
   function schedule() {
     clearTimeout(timer);
-    if (!current || review || !isLive() || current.done || busy) return;
+    if (!playing || !current || review || !isLive() || current.done || busy) return;
     if (current.players?.some((p) => p.human) && !canMove())
       timer = setTimeout(() => apply("advance"), 280);
   }
@@ -1311,7 +1329,7 @@ async function startFourDark() {
   async function apply(path, data = {}) {
     const undo = path === "undo";
     const amend = path === "amend";
-    if (review || !isLive() || busy || (current.done && !undo && !amend)) return;
+    if (!playing || review || !isLive() || busy || (current.done && !undo && !amend)) return;
     const { id, ply } = current;
     error();
     reportError();
@@ -1358,7 +1376,7 @@ async function startFourDark() {
   function renderStartButton() {
     const waitingForFormation =
       el("setup-mode").value === "external" && (formationRequest !== null || formation === null);
-    el("start").disabled = !players || startingGame || waitingForFormation;
+    renderMatchButton(!players || busy || startingGame || (!playing && waitingForFormation));
   }
 
   function renderFormation() {
@@ -1544,8 +1562,27 @@ async function startFourDark() {
     renderStartButton();
   }
 
-  async function createGame(options) {
+  function openingOptions() {
+    const mode = el("setup-mode").value;
+    const options = {
+      mode,
+      seat: Number(el("seat").value),
+      first: Number(el("first-seat").value),
+      direction: Number(el("direction").value),
+      temperature: mode === "external" ? 1 : Number(el("temperature").value),
+    };
+    if (mode === "external") {
+      options.layout = formation.slice();
+      options.north_south = options.east_west = el("external-model").value;
+    } else {
+      options.players = players.values();
+    }
+    return options;
+  }
+
+  async function createGame(options, start = false) {
     const state = await request("/api/games", options);
+    playing = start;
     review = null;
     current = state;
     frames = [state];
@@ -1632,27 +1669,29 @@ async function startFourDark() {
     renderStartButton();
     const start = el("start");
     if (start.disabled) return;
+    if (playing) {
+      playing = false;
+      clearTimeout(timer);
+      closeMoveReport();
+      resetSelection();
+      render();
+      return;
+    }
     startingGame = true;
     renderStartButton();
     error();
     setupError();
     try {
-      const mode = el("setup-mode").value;
-      const options = {
-        mode,
-        seat: Number(el("seat").value),
-        first: Number(el("first-seat").value),
-        direction: Number(el("direction").value),
-        players: players.values(),
-        north_south: el("external-model").value,
-        east_west: el("external-model").value,
-        temperature: mode === "external" ? 1 : Number(el("temperature").value),
-      };
-      if (mode === "external") {
-        options.layout = formation.slice();
+      const options = openingOptions();
+      if (previewSettings === JSON.stringify(options) && current && !review) {
+        playing = true;
+        render();
+        schedule();
+      } else {
+        await createGame(options, true);
       }
-      await createGame(options);
-      if (mode === "external") keepFormation(options.layout);
+      previewSettings = null;
+      if (options.mode === "external") keepFormation(options.layout);
     } catch (exception) {
       console.warn(exception);
     } finally {
@@ -1754,22 +1793,23 @@ async function startFourDark() {
       (src, dst) => chooseMove(src * points.length + dst),
     );
     const requested = new URLSearchParams(location.search).get("scenario");
+    startingGame = true;
+    renderStartButton();
     if (scenarios.some(({ id }) => id === requested)) {
       el("setup-mode").value = "scenario";
       el("scenario-select").value = requested;
       renderSetupMode();
       await loadScenario(requested, config.models[0].id);
     } else {
-      await createGame({
-        mode: "live",
-        seat: 0,
-        first: 0,
-        direction: -1,
-        players: players.values(),
-      });
+      const options = openingOptions();
+      await createGame(options);
+      previewSettings = JSON.stringify(options);
     }
   } catch (exception) {
     console.warn(exception);
+  } finally {
+    startingGame = false;
+    renderStartButton();
   }
 }
 
@@ -1786,7 +1826,7 @@ async function startTwoDark() {
   const api = (op, data = {}) => manual(gameId ? gameId + "/" + op : op, data);
   const humanTurn = () => !live.players || live.players[live.current_player === 1 ? 0 : 1].human;
   function canPlay() {
-    return state && state === live && !state.done && !busy && !seeking && humanTurn();
+    return playing && state && state === live && !state.done && !busy && !seeking && humanTurn();
   }
   function viewer() {
     const choice = el("perspective").value;
@@ -1796,6 +1836,7 @@ async function startTwoDark() {
   function schedule() {
     clearTimeout(timer);
     if (
+      playing &&
       live.players?.some((p) => p.human) &&
       !humanTurn() &&
       !live.done &&
@@ -1848,6 +1889,7 @@ async function startTwoDark() {
   async function mutate(op, data = {}) {
     if (busy) throw new Error("请等待当前操作完成。");
     busy = true;
+    renderMatchButton(true);
     ++navigation;
     try {
       const frame = await api(op, data);
@@ -1855,6 +1897,7 @@ async function startTwoDark() {
       selectedFrom = preview = null;
     } finally {
       busy = false;
+      renderMatchButton(false);
     }
   }
 
@@ -1952,28 +1995,37 @@ async function startTwoDark() {
 
   function drawArrows() {
     const ctx = layer("candidate-map");
+    function arrow(move, actor, opacity) {
+      const [x, y] = point(move.from),
+        [u, v] = point(move.to);
+      const angle = Math.atan2(v - y, u - x);
+      const dx = Math.cos(angle),
+        dy = Math.sin(angle);
+      const tipX = u - 0.31 * dx,
+        tipY = v - 0.31 * dy;
+      ctx.globalAlpha = opacity;
+      ctx.strokeStyle = ctx.fillStyle = seatColors[actor === 1 ? 0 : 1];
+      ctx.lineWidth = 0.055;
+      ctx.beginPath();
+      ctx.moveTo(x + 0.28 * dx, y + 0.28 * dy);
+      ctx.lineTo(tipX, tipY);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(tipX, tipY);
+      for (const delta of [-0.42, 0.42]) {
+        ctx.lineTo(tipX - 0.24 * Math.cos(angle + delta), tipY - 0.24 * Math.sin(angle + delta));
+      }
+      ctx.fill();
+    }
+    const last = state?.history.at(-1);
+    if (last) arrow(last, last.actor, 1);
     const moves = preview
       ? [preview]
       : el("move-overlay").checked
         ? suggestions.slice(0, el("move-count").valueAsNumber)
         : [];
     for (const move of moves) {
-      const [x, y] = point(move.from),
-        [u, v] = point(move.to);
-      const angle = Math.atan2(v - y, u - x);
-      ctx.globalAlpha = preview ? 0.72 : 0.28 + 0.38 * Math.sqrt(move.probability);
-      ctx.strokeStyle = ctx.fillStyle = seatColors[state.current_player === 1 ? 0 : 1];
-      ctx.lineWidth = 0.055;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(u, v);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(u, v);
-      for (const delta of [-0.42, 0.42]) {
-        ctx.lineTo(u - 0.24 * Math.cos(angle + delta), v - 0.24 * Math.sin(angle + delta));
-      }
-      ctx.fill();
+      arrow(move, state.current_player, preview ? 0.72 : 0.28 + 0.38 * Math.sqrt(move.probability));
     }
     ctx.globalAlpha = 1;
   }
@@ -2049,17 +2101,18 @@ async function startTwoDark() {
 
   function render() {
     if (!state) return;
+    renderMatchButton(busy);
     error();
     const editing = mode === "setup",
       current = state === live;
     const observation = editing ? null : state;
     if (observation !== analysisPosition) analyze(observation);
-    el("edit-layout").hidden = !current || !state.setup_editable;
+    el("edit-layout").hidden = !playing || !current || !state.setup_editable;
     el("edit-layout").textContent = editing ? "完成布阵" : "编辑布阵";
-    el("undo").hidden = Boolean(state.players) || !current || !state.ply;
+    el("undo").hidden = !playing || Boolean(state.players) || !current || !state.ply;
     el("export-record").hidden = Boolean(state.players);
     el("advance").hidden =
-      !current || state.done || !state.players || state.players.some((p) => p.human);
+      !playing || !current || state.done || !state.players || state.players.some((p) => p.human);
     el("undo").disabled = busy;
     el("board-hint").hidden = current && !state.done;
     el("board-hint").textContent = !current
@@ -2075,9 +2128,10 @@ async function startTwoDark() {
     );
     el("team-a").textContent = names?.[0] ?? (state.my_side === 1 ? "我方" : "对手");
     el("team-b").textContent = names?.[1] ?? (state.my_side === -1 ? "我方" : "对手");
+    el("randomButton").disabled = el("two-layout").disabled = playing;
     el("mySide").value = live.my_side;
     const layout = el("two-layout");
-    if (layout.dataset.initial !== live.my_setup) {
+    if (layout.dataset.initial !== live.my_setup || playing) {
       layout.value = layout.dataset.initial = live.my_setup;
     }
     showHistory(live, live.ply, state.ply, (ply) => {
@@ -2215,6 +2269,7 @@ async function startTwoDark() {
       button.dataset.result === "0" ? el("combat-dialog").close() : commit(+button.dataset.result);
   }
   async function change(op, options = {}) {
+    if (op !== "set-side" && (!playing || state !== live || seeking)) return;
     try {
       await mutate(op, options);
       mode = "play";
@@ -2229,17 +2284,9 @@ async function startTwoDark() {
     await change("set-side", { my_side: +el("mySide").value });
     configureView();
   };
-  el("newButton").onclick = () =>
-    change("new", {
-      my_side: live.my_side,
-      seed: live.seed,
-      [live.my_side === 1 ? "red_setup" : "black_setup"]: el("two-layout").value,
-    });
-  el("randomButton").onclick = () =>
-    change("new", {
-      my_side: live.my_side,
-      seed: Math.floor(Math.random() * 1e9),
-    });
+  el("randomButton").onclick = () => {
+    el("two-layout").value = "";
+  };
   el("export-record").onclick = async () => {
     try {
       const record = await api("export");
@@ -2270,19 +2317,50 @@ async function startTwoDark() {
       select.value = state.players ? "actor" : state.my_side === 1 ? "0" : "1";
     el("perspective-label").hidden = false;
   }
-  async function enterGame(newGame) {
+  let manualEnded = false;
+  let previewGame;
+  async function enterGame(start = false) {
     if (busy) return;
     busy = true;
+    renderMatchButton(true);
     clearTimeout(timer);
     ++navigation;
     seeking = false;
     try {
       const external = el("setup-mode").value === "external";
-      const next = external
-        ? await manual("position")
-        : newGame || !lastLiveId
-          ? await manual("live", { players: players.values() })
-          : await manual(lastLiveId + "/position");
+      let next;
+      if (external) {
+        const layout = el("two-layout").value.trim();
+        if (start && live && (manualEnded || live.done || layout !== live.my_setup)) {
+          const side = live.my_side;
+          const setup = {
+            my_side: side,
+            seed: layout ? live.seed : Math.floor(Math.random() * 1e9),
+          };
+          if (layout) setup[side === 1 ? "red_setup" : "black_setup"] = layout;
+          next = await manual("new", setup);
+        } else {
+          next = await manual("position");
+        }
+        if (start) manualEnded = false;
+      } else {
+        const seats = players.values();
+        if (
+          start &&
+          gameId === previewGame &&
+          live &&
+          JSON.stringify(seats) === JSON.stringify(live.players)
+        ) {
+          next = live;
+        } else if (start || !lastLiveId) {
+          next = await manual("live", { players: seats });
+          previewGame = start ? null : next.id;
+        } else {
+          next = await manual(lastLiveId + "/position");
+        }
+        if (start) previewGame = null;
+      }
+      playing = start;
       gameId = external ? "" : next.id || lastLiveId;
       if (gameId) lastLiveId = gameId;
       live = state = next;
@@ -2291,7 +2369,6 @@ async function startTwoDark() {
       el("players").hidden = external;
       el("two-record-settings").hidden = !external;
       el("two-model-label").hidden = !external || !config.two_models.length;
-      el("two-start").hidden = external;
       configureView();
       render();
     } catch (exception) {
@@ -2299,6 +2376,7 @@ async function startTwoDark() {
       console.warn(exception);
     } finally {
       busy = false;
+      renderMatchButton(false);
       if (live) schedule();
     }
   }
@@ -2310,8 +2388,17 @@ async function startTwoDark() {
     const models = el("two-model");
     for (const model of config.two_models) models.add(new Option(model.label, model.id));
     models.value = config.two_model ?? "";
-    el("two-start").disabled = false;
-    el("two-start").onclick = () => enterGame(true);
+    el("start").type = "button";
+    el("start").onclick = () => {
+      if (busy) return;
+      if (!playing) return enterGame(true);
+      playing = false;
+      if (!gameId) manualEnded = true;
+      clearTimeout(timer);
+      selectedFrom = preview = pending = null;
+      mode = "play";
+      render();
+    };
     el("setup-mode").onchange = () => enterGame(false);
     el("perspective").onchange = () => {
       selectedFrom = preview = null;
@@ -2324,7 +2411,7 @@ async function startTwoDark() {
       el("two-model-label").hidden = el("setup-mode").value !== "external";
       useModel(model.id);
     });
-    await enterGame(true);
+    await enterGame();
     bindPieceDrag(
       (src) =>
         canPlay() &&

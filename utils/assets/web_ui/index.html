@@ -110,7 +110,6 @@
                 </details>
               </section>
               <p class="action-status muted" id="setup-error" role="status" hidden></p>
-              <button class="primary start" id="start" type="submit" disabled>开始对局</button>
             </form>
             <form id="scenario-form" class="settings-fields" hidden>
               <label
@@ -133,16 +132,20 @@
                     </select></label
                   >
                   <label
-                    >己方布阵（红方相对坐标，25 或 30 格）<textarea id="two-layout"></textarea>
+                    >己方布阵（红方相对坐标，25 或 30 格）<textarea
+                      id="two-layout"
+                      placeholder="留空使用随机布阵"
+                    ></textarea>
                   </label>
                   <div class="game-actions">
-                    <button id="newButton" class="primary">开始对局</button>
-                    <button id="randomButton">随机开局</button>
+                    <button id="randomButton" type="button">使用随机布阵</button>
                   </div>
                 </div>
               </div>
-              <button type="button" class="primary" id="two-start" disabled>开始对局</button>
             </div>
+            <button class="primary start" id="start" type="submit" form="setup-form" disabled>
+              开始对局
+            </button>
             <div class="board-overlay">
               <label id="perspective-label" class="muted perspective" hidden
                 >视角

@@ -40,7 +40,7 @@ export function bindHistory(list, select) {
       if (Math.abs(wheel) >= 40) {
         const active = current();
         if (active) {
-          const ply = Number(active.dataset.ply) + Math.sign(wheel);
+          const ply = Number(active.dataset.ply) - Math.sign(wheel);
           choose(list.querySelector(`[data-ply="${ply}"]`));
         }
         wheel = 0;
