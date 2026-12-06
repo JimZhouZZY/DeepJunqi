@@ -18,7 +18,6 @@ from torch.nn.parallel import DistributedDataParallel
 
 from . import (
   CELLS,
-  LAYOUT_SIZE,
   MAX_HISTORY,
   NO_ACTION,
   PASS_ACTION,
@@ -26,6 +25,7 @@ from . import (
   SEATS,
   Batch,
   judge,
+  rewards,
 )
 from .agent import (
   load_move_weights,
@@ -60,9 +60,7 @@ from .checkpoint import (
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
 from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
-from .rewards import two_dark_draw_reward
 
-INITIAL_PIECES = SEATS * LAYOUT_SIZE
 QUIET_LIMIT = 70
 
 
@@ -153,13 +151,6 @@ class Workers:
       dist.destroy_process_group()
 
 
-def team_targets(absolute_winner, environment, absolute_seat):
-  winners = absolute_winner[environment]
-  return np.where(winners < 0, 0.0, np.where(winners == absolute_seat % 2, 1.0, -1.0)).astype(
-    np.float32
-  )
-
-
 class Rollout:
   """Host-side game data. Store legal action IDs ragged until the model call."""
 
@@ -204,7 +195,7 @@ class Rollout:
     self.logprobs = np.concatenate(logprobs)
     self.behavior = np.concatenate(behavior) if behavior[0] is not None else None
     env, seat = np.concatenate(environments), np.concatenate(seats)
-    self.targets = team_targets(absolute_winner, env, seat)
+    self.targets = rewards.four_dark_outcomes(absolute_winner[env], seat)
     self.outcome_probs = np.concatenate(outcomes) if outcomes[0] is not None else None
     if self.outcome_probs is not None:
       self.trajectories = env * SEATS + seat
@@ -214,8 +205,14 @@ class Rollout:
       self.quiet_draw_prediction = self.outcome_probs[:, 3].copy()
       self.outcome_probs = self.outcome_probs[:, :3].copy()
     if config is not None and config.max_plies:
-      base = self.targets - config.quiet_draw_penalty * self.quiet_draw_fraction
-      self.terminal_returns = length_adjusted_returns(base, finish_plies[env], config)
+      self.terminal_returns = rewards.four_dark_terminal_reward(
+        self.targets,
+        self.quiet_draw_fraction,
+        config.quiet_draw_penalty,
+        plies=finish_plies[env],
+        length_penalty_start=config.length_penalty_start,
+        max_plies=config.max_plies,
+      )
     self.chunks.clear()
 
   def __len__(self):
@@ -374,18 +371,6 @@ def _quiet_draw_mask(state):
   )
 
 
-def length_adjusted_returns(base, plies, config):
-  """Linearly move each base reward toward -1 as the game approaches the cap."""
-  if not config.max_plies:
-    return base
-  ramp = np.clip(
-    (plies - config.length_penalty_start) / (config.max_plies - config.length_penalty_start),
-    0,
-    1,
-  ).astype(np.float32)
-  return np.where(plies >= config.max_plies, -1.0, base - ramp * (base + 1.0))
-
-
 def _terminal_results(state, first, config):
   capped = state[:, 2] >= config.max_plies if config.max_plies else np.zeros(len(state), dtype=bool)
   relative_winner = state[:, 5]
@@ -414,9 +399,12 @@ def _rollout_predictions(model, inputs, legal, config):
 
 def _penalty_cap(config, cells, collisions):
   if config.quiet_draw_penalty_basis == "remaining-pieces":
-    return (cells[:, :, 1] >= 0).sum(axis=1) / INITIAL_PIECES
-  limit = config.quiet_draw_collision_limit
-  return (limit - collisions).clip(0) / limit
+    count = (cells[:, :, 1] >= 0).sum(axis=1)
+  else:
+    count = rewards.four_dark_collision_deficit(collisions, config.quiet_draw_collision_limit)
+  return rewards.four_dark_quiet_fraction(
+    count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
+  )
 
 
 def _finish_collection(rollout, config, state, first, plies, collisions, pieces, remaining):
@@ -437,13 +425,14 @@ def _finish_collection(rollout, config, state, first, plies, collisions, pieces,
   if collisions is not None:
     quiet = _quiet_draw_mask(state) & ~capped
     if pieces is not None:
-      fraction = pieces.astype(np.float32) / INITIAL_PIECES
-      stats["quiet_draw_remaining_pieces"] = int(pieces[quiet].sum())
+      count = pieces
+      stats["quiet_draw_remaining_pieces"] = int(count[quiet].sum())
     else:
-      limit = config.quiet_draw_collision_limit
-      deficit = np.maximum(limit - collisions, 0)
-      fraction = deficit.astype(np.float32) / limit
-      stats["quiet_draw_deficit"] = int(deficit[quiet].sum())
+      count = rewards.four_dark_collision_deficit(collisions, config.quiet_draw_collision_limit)
+      stats["quiet_draw_deficit"] = int(count[quiet].sum())
+    fraction = rewards.four_dark_quiet_fraction(
+      count.astype(np.float32), config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
+    )
     quiet_fraction = fraction * quiet if config.quiet_draw_penalty else np.zeros_like(fraction)
     stats.update(
       collisions=int(collisions.sum()),
@@ -893,7 +882,9 @@ def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
       quiet_target = (scalar_return - rollout.terminal_returns) / penalty_scale
       scalar_return = rollout.terminal_returns.copy()
     else:
-      scalar_return -= quiet_draw_penalty * rollout.quiet_draw_fraction
+      scalar_return[:] = rewards.four_dark_terminal_reward(
+        scalar_return, rollout.quiet_draw_fraction, quiet_draw_penalty
+      )
       quiet_target = rollout.quiet_draw_fraction.copy()
     # 保持 NumPy 1 和 2 各自与标量递推一致的运算精度。
     quiet_dtype = (np.float32(0) * 0.2).dtype
@@ -1506,10 +1497,13 @@ def run_workers(args, workers, output):
       stats["allow_pass"] = True
     if config.quiet_draw_penalty:
       if config.quiet_draw_penalty_basis == "remaining-pieces":
-        fraction = stats["quiet_draw_remaining_pieces"] / INITIAL_PIECES
+        quiet_count = stats["quiet_draw_remaining_pieces"]
       else:
         stats["quiet_draw_collision_limit"] = config.quiet_draw_collision_limit
-        fraction = stats["quiet_draw_deficit"] / config.quiet_draw_collision_limit
+        quiet_count = stats["quiet_draw_deficit"]
+      fraction = rewards.four_dark_quiet_fraction(
+        quiet_count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
+      )
       stats.update(
         quiet_draw_penalty=config.quiet_draw_penalty,
         quiet_draw_penalty_basis=config.quiet_draw_penalty_basis,
@@ -1803,7 +1797,7 @@ def _td_lambda_gae(
     counts = (
       remaining_pieces[order] if draw_material_beta and remaining_pieces is not None else None
     )
-    reward = two_dark_draw_reward(draw_penalty, draw_material_beta, counts)
+    reward = rewards.two_dark_draw_reward(draw_penalty, draw_material_beta, counts)
     scalar_delta[positions, trajectory_ids] += reward * (sorted_done & (sorted_outcomes == 0))
   has_next_grid = valid_grid & (
     torch.arange(max_length, device=outcomes.device)[:, None] + 1 < lengths[None, :]
@@ -1859,21 +1853,6 @@ def _select_advantage_rows(advantages, quantile, minimum, device):
   if len(selected) < minimum_count:
     selected = torch.unique(torch.cat((selected, torch.topk(magnitudes, k=minimum_count).indices)))
   return selected
-
-
-def terminal_outcomes(winner, done, relative_first):
-  relative_winner = torch.remainder(winner + relative_first, 2)
-  undecided = ~done | (winner < 0)
-  outcomes = torch.where(
-    undecided,
-    torch.zeros_like(winner, dtype=torch.float32),
-    torch.where(
-      relative_winner == 0,
-      torch.ones_like(winner, dtype=torch.float32),
-      -torch.ones_like(winner, dtype=torch.float32),
-    ),
-  )
-  return outcomes
 
 
 def _policy_step(model, observation, legal, counts, mask, device):
@@ -2061,7 +2040,7 @@ def join_segments(segments, final_global, update):
     "td_trajectories": trajectories,
     "td_groups": torch.cat([segment["groups"] + i * 10000 for i, segment in enumerate(segments)]),
     "td_game_done": terminal,
-    "outcomes": terminal_outcomes(row_winners, terminal, relative_first),
+    "outcomes": rewards.two_dark_outcomes(row_winners, terminal, relative_first),
     "update": update,
   }
   if all("final_remaining" in segment for segment in segments):
@@ -2638,13 +2617,13 @@ def _collect_labels(model, config, device, teacher):
   done = final_global[:, 4] != 0
   winner = winner[game_rows]
   done = done[game_rows]
-  rewards = terminal_outcomes(winner, done, first_relative)
+  outcomes = rewards.two_dark_outcomes(winner, done, first_relative)
   return (
     {
       "observation": observations,
       "legal": legal_rows,
       "teacher": teacher_rows,
-      "rewards": rewards,
+      "rewards": outcomes,
     },
     total_steps,
     int((done & (winner >= 0)).sum()),

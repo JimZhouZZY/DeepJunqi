@@ -52,7 +52,7 @@ flowchart TD
     arena["arena.py · 对局与换边评估"]
     joint["joint_train.py · 双暗联合训练"]
     belief["belief_train.py · 双暗暗子身份预测训练"]
-    rewards["rewards.py · 行棋与布阵共用的训练回报"]
+    rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
     move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
     agent["agent.py · 策略装配、输入适配与权重推理"]

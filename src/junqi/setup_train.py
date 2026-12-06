@@ -31,7 +31,7 @@ from .checkpoint import read_setup_checkpoint, save_setup_checkpoint
 from .judge import two_dark
 from .judge import two_dark_setup_layouts as canonical_to_engine_layouts
 from .networks import AtaraxosSetupNet
-from .rewards import two_dark_draw_reward
+from .rewards import two_dark_draw_reward, two_dark_outcomes
 
 
 def _reinforce_step(policy, sampled, masks, scores, lr, initial):
@@ -585,7 +585,7 @@ def play_selfplay(move_model, layouts, first, history_limit, device, max_plies, 
     )
   done = state[:, 4] != 0
   winner = state[:, 5]
-  return torch.where(done & (winner == 0), 1.0, torch.where(done & (winner == 1), -1.0, 0.0))
+  return two_dark_outcomes(winner, done).to(torch.get_default_dtype())
 
 
 def save_bank(setup_model, path, count, seed, device, temperature):

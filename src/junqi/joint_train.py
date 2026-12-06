@@ -33,11 +33,10 @@ from .move_train import (
   device_for_rank,
   join_segments,
   optimize_segments,
-  terminal_outcomes,
   update_ema,
 )
 from .networks import AtaraxosMoveNet, AtaraxosSetupNet
-from .rewards import two_dark_draw_reward
+from .rewards import two_dark_draw_reward, two_dark_outcomes
 from .setup_train import setup_loss
 
 
@@ -69,7 +68,7 @@ def _setup_outcomes(final_global, first, device):
   winner = final_global[:, 5].to(torch.int64)
   terminal = final_global[:, 4] != 0
   first_tensor = torch.as_tensor(first, device=device, dtype=torch.int64)
-  red_outcome = terminal_outcomes(winner, terminal, first_tensor).to(torch.get_default_dtype())
+  red_outcome = two_dark_outcomes(winner, terminal, first_tensor).to(torch.get_default_dtype())
   return terminal, torch.stack((red_outcome, -red_outcome), dim=1)
 
 
