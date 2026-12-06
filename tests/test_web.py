@@ -191,6 +191,19 @@ class ScenarioTests(unittest.TestCase):
 
 
 class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_live_reuses_both_setups_after_changing_seats(self):
+    app = Workbench([])
+    seats = [{"human": True}] * 2
+    preview = app.two_dark_request("live", {"players": seats})
+    active = app.two_dark_request(
+      "live",
+      {"players": [seats[0], {"human": False, "model": "random"}], "opening_id": preview["id"]},
+    )
+    before, after = (app.two_games[state["id"]] for state in (preview, active))
+    self.assertEqual((before.red_setup, before.black_setup), (after.red_setup, after.black_setup))
+    with self.assertRaises(RequestError):
+      app.two_dark_request("live", {"players": seats, "opening_id": "missing"})
+
   def test_strong_seats_play_the_teachers_best_move_in_both_orientations(self):
     app = Workbench([])
     start = app.two_dark_request("live", {"players": [{"model": "strong", "human": False}] * 2})
@@ -353,6 +366,26 @@ class WebTests(unittest.TestCase):
         state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
       else:
         state = self.app.update(session.id, "advance", {"ply": ply})
+
+  def test_start_uses_the_preview_layout_with_new_turn_order_and_players(self):
+    options = {"mode": "live", "seat": 0, "players": [{"human": True}] * SEATS}
+    preview = self.app.create(options)
+    changed = {
+      **options,
+      "first": 2,
+      "direction": 1,
+      "players": [{"model": "model-1", "human": False}] * SEATS,
+      "opening_id": preview["id"],
+    }
+    active = self.app.create(changed)
+    self.assertEqual((active["turn"], active["direction"]), (2, 1))
+    self.assertEqual(active["players"], changed["players"])
+    for seat in range(SEATS):
+      self.assertEqual(
+        preview["perspectives"][seat]["kinds"], active["perspectives"][seat]["kinds"]
+      )
+    with self.assertRaises(RequestError):
+      self.app.create({**changed, "opening_id": "missing"})
 
   def test_human_analysis_can_revisit_final_move_without_changing_the_board(self):
     players = [{"human": True}] * SEATS

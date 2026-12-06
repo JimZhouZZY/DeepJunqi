@@ -81,7 +81,6 @@
                     请核对本席与线上阵型。依次点选两枚棋子交换位置。军旗在大本营，地雷在后两排，炸弹避开前排。
                   </p>
                   <div class="formation-actions">
-                    <button id="sample-formation" type="button">重抽本席</button>
                     <button id="import-formation" type="button">导入 JQL</button>
                     <input id="formation-file" type="file" accept=".jql" hidden />
                   </div>
@@ -134,15 +133,13 @@
                   <label
                     >己方布阵（红方相对坐标，25 或 30 格）<textarea
                       id="two-layout"
-                      placeholder="留空使用随机布阵"
+                      placeholder="输入己方布阵编码"
                     ></textarea>
                   </label>
-                  <div class="game-actions">
-                    <button id="randomButton" type="button">使用随机布阵</button>
-                  </div>
                 </div>
               </div>
             </div>
+            <button id="refresh-layout" type="button" disabled>刷新布局</button>
             <button class="primary start" id="start" type="submit" form="setup-form" disabled>
               开始对局
             </button>
@@ -267,7 +264,11 @@
               <div id="scenario-expected" class="scenario-highlights" hidden></div>
             </details>
           </section>
-          <section class="panel section analysis" aria-labelledby="analysis-title">
+          <section
+            id="analysis-panel"
+            class="panel section analysis"
+            aria-labelledby="analysis-title"
+          >
             <div class="section-head">
               <h2 id="analysis-title">模型分析</h2>
               <span id="analysis-seat" class="muted"></span>
@@ -290,6 +291,14 @@
               <div id="recorded-move" class="recorded-move" hidden></div>
             </div>
           </section>
+          <button
+            id="toggle-analysis"
+            type="button"
+            aria-controls="analysis-panel"
+            aria-expanded="true"
+          >
+            关闭分析
+          </button>
           <section id="piece-info" class="panel section" aria-labelledby="piece-title" hidden>
             <div class="section-head">
               <h2 id="piece-title">棋子信息</h2>

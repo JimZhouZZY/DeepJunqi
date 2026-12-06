@@ -1565,9 +1565,9 @@ class Workbench:
     with self.lock:
       if operation == "live":
         players = _read_players(data, 2, self.two_policies.keys() | {"strong", "random"})
-        game = TwoDarkLiveSession(
-          int(np.random.default_rng().integers(2**31)), players, self.two_policies
-        )
+        opening = self._opening(data, self.two_games)
+        seed = opening.seed if opening else int(np.random.default_rng().integers(2**31))
+        game = TwoDarkLiveSession(seed, players, self.two_policies)
         game_id = token_hex(16)
         if len(self.two_games) == _MAX_SESSIONS:
           self.two_games.pop(next(iter(self.two_games)))
@@ -1664,6 +1664,16 @@ class Workbench:
       self.policies[model], recorded_action=recorded, expected_actions=expected
     )
 
+  @staticmethod
+  def _opening(data, sessions):
+    """开局配置可以改变，只有显式刷新才重新抽阵。"""
+    if "opening_id" not in data:
+      return None
+    key = data["opening_id"]
+    if not isinstance(key, str) or key not in sessions:
+      raise RequestError("找不到预览的布局。")
+    return sessions[key]
+
   def create(self, data):
     mode, seat = data.get("mode"), data.get("seat")
     if mode not in ("live", "human", "watch", "external"):
@@ -1710,9 +1720,11 @@ class Workbench:
       except (TypeError, ValueError, OverflowError) as error:
         raise RequestError("本席阵型无效，请检查棋子数量和布阵位置。") from error
     else:
-      game = judge.game_from_layouts(
-        self.opening_layouts(rng), first=first, direction=direction, allow_pass=True
-      )
+      opening = self._opening(data, self.sessions)
+      if opening and opening.reported_opening:
+        raise RequestError("手动棋谱仅包含本席布局。")
+      layouts = judge.record(opening.game)["layouts"] if opening else self.opening_layouts(rng)
+      game = judge.game_from_layouts(layouts, first=first, direction=direction, allow_pass=True)
     session = FourDarkSession(
       token_hex(16),
       game,

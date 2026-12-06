@@ -16,13 +16,73 @@ import {
 
 // 浏览器只在开始与结束之间提交走子；暂停看谱不会改变这项状态。
 let playing = false;
-function renderMatchButton(disabled) {
+let started = false;
+let analysisEnabled = true;
+
+function renderMatchButton(disabled, done = false) {
+  const active = playing && !done;
+  const locked = (started && !done) || disabled;
   const start = el("start");
-  start.textContent = playing ? "结束对局" : "开始对局";
+  start.textContent = active ? "暂停对局" : "开始对局";
+  start.classList.toggle("primary", !active);
   start.disabled = disabled;
   start.hidden = el("setup-mode").value === "scenario";
-  el("setup-mode").disabled = playing;
-  for (const select of el("players").querySelectorAll("select")) select.disabled = playing;
+  const refresh = el("refresh-layout");
+  refresh.hidden = start.hidden;
+  refresh.disabled = disabled || active;
+  for (const field of document.querySelectorAll(
+    "#setup-mode, #players select, #first-seat, #direction, #temperature, #seat, #mySide",
+  )) {
+    field.disabled = locked;
+  }
+}
+
+function preferredView(players) {
+  const seat = players?.findIndex((player) => player.human) ?? -1;
+  return seat >= 0 ? String(seat) : "actor";
+}
+
+function bindAnalysisToggle(update) {
+  const button = el("toggle-analysis");
+  button.onclick = () => {
+    analysisEnabled = !analysisEnabled;
+    el("analysis-panel").hidden = !analysisEnabled;
+    button.setAttribute("aria-expanded", String(analysisEnabled));
+    button.classList.toggle("primary", !analysisEnabled);
+    button.textContent = analysisEnabled ? "关闭分析" : "显示分析";
+    const overlay = el("move-overlay");
+    if (!analysisEnabled) overlay.checked = false;
+    overlay.closest("label").hidden = el("move-count-option").hidden = !analysisEnabled;
+    update();
+  };
+}
+
+const names = [
+  "工兵",
+  "排长",
+  "连长",
+  "营长",
+  "团长",
+  "旅长",
+  "师长",
+  "军长",
+  "司令",
+  "地雷",
+  "炸弹",
+  "军旗",
+];
+const glyphs = ["工", "排", "连", "营", "团", "旅", "师", "军", "司", "雷", "炸", "旗"];
+let chosenView;
+el("perspective").addEventListener("change", () => {
+  chosenView = el("perspective").value;
+});
+
+function setDefaultView(value) {
+  const select = el("perspective");
+  const chosen = [...select.options].find(
+    (option) => option.value === chosenView && !option.disabled,
+  );
+  select.value = chosen ? chosen.value : value;
 }
 
 if (document.documentElement.dataset.ruleset === "two-dark") await startTwoDark();
@@ -30,21 +90,6 @@ else await startFourDark();
 
 async function startFourDark() {
   const seats = ["橙", "蓝", "绿", "紫"];
-  const names = [
-    "工兵",
-    "排长",
-    "连长",
-    "营长",
-    "团长",
-    "旅长",
-    "师长",
-    "军长",
-    "司令",
-    "地雷",
-    "炸弹",
-    "军旗",
-  ];
-  const glyphs = ["工", "排", "连", "营", "团", "旅", "师", "军", "司", "雷", "炸", "旗"];
   const terrain = ["兵站", "行营", "大本营", "中央铁路"];
   const outcomes = ["移子", "进攻方存活", "防守方存活", "双亡"];
   const teams = ["橙绿", "紫蓝"];
@@ -81,7 +126,8 @@ async function startFourDark() {
   let formationSource = -1;
   let formationRequest = null;
   let startingGame = false;
-  let previewSettings;
+  let liveOpeningId;
+  let openingRequest = 0;
   let reportAnchor = -1;
   let reportFlagCells = [];
   const analyses = new Map();
@@ -545,8 +591,7 @@ async function startFourDark() {
     for (const option of select.options) {
       option.disabled = option.hidden = !frame.perspectives && option.value !== String(frame.seat);
     }
-    if (select.selectedOptions[0]?.disabled)
-      select.value = frame.perspectives ? "actor" : String(frame.seat);
+    setDefaultView(frame.perspectives ? preferredView(frame.players) : String(frame.seat));
     el("perspective-label").hidden = false;
   }
 
@@ -630,7 +675,7 @@ async function startFourDark() {
     const moves = overlayMoves();
     const analysis = analyses.get(viewedPly);
     const analysisMoves = analysis?.moves ?? [];
-    const previewed = preview ?? pinned;
+    const previewed = analysisEnabled ? (preview ?? pinned) : null;
     const candidate = isPassAction(previewed) ? null : previewed;
     const [origin, destination] = candidate === null ? [] : unpack(candidate);
     const shown = moves.slice();
@@ -662,7 +707,7 @@ async function startFourDark() {
         ...candidatePath(routes[index], frame.cells, edges, index),
         color: actorColor,
         opacity: 0.28 + 0.38 * strength,
-        weight: 0.65 + 0.35 * strength,
+        weight: 0.95 + 0.5 * strength,
       };
     });
     frame.cells.forEach(([type, owner], index) => {
@@ -876,7 +921,10 @@ async function startFourDark() {
 
   function policyButton(move, frame) {
     const adoptable = canMove() && current.legal.includes(move.action);
-    const button = candidateButton(moveLabel(move.action, frame), move.probability);
+    const piece = isPassAction(move.action)
+      ? ""
+      : (names[visibleKind(frame, unpack(move.action)[0])] ?? "暗子") + "：";
+    const button = candidateButton(piece + moveLabel(move.action, frame), move.probability);
     button.dataset.action = move.action;
     if (adoptable) {
       button.title =
@@ -909,6 +957,7 @@ async function startFourDark() {
   }
 
   function renderAnalysis() {
+    if (!analysisEnabled) return;
     const frame = frames[viewedPly];
     const result = analyses.get(viewedPly);
     const status = el("analysis-status");
@@ -989,6 +1038,7 @@ async function startFourDark() {
 
   // 分析请求可能与落子并行，丢弃已经过时的异步响应。
   async function analyze() {
+    if (!analysisEnabled) return;
     // 终局沿用最后一手之前的模型估计，胜负由裁判提供。
     const frame = frames[frames[viewedPly]?.done ? viewedPly - 1 : viewedPly];
     if (
@@ -1376,7 +1426,11 @@ async function startFourDark() {
   function renderStartButton() {
     const waitingForFormation =
       el("setup-mode").value === "external" && (formationRequest !== null || formation === null);
-    renderMatchButton(!players || busy || startingGame || (!playing && waitingForFormation));
+    const locked = started && !current?.done;
+    renderMatchButton(!players || busy || startingGame, current?.done);
+    if (!locked && waitingForFormation) el("start").disabled = true;
+    el("refresh-layout").disabled ||= formationRequest !== null;
+    el("manual-setup").hidden = locked || el("setup-mode").value !== "external";
   }
 
   function renderFormation() {
@@ -1385,7 +1439,6 @@ async function startFourDark() {
     const loading = formationRequest !== null;
     grid.hidden = formation === null;
     orientation.hidden = grid.hidden;
-    el("sample-formation").disabled = loading;
     el("import-formation").disabled = loading;
     el("paste-formation").disabled = loading;
     renderStartButton();
@@ -1436,6 +1489,7 @@ async function startFourDark() {
             formation[formationSource],
           ];
           formationSource = -1;
+          previewFormation();
           setupError();
         }
         renderFormation();
@@ -1479,6 +1533,17 @@ async function startFourDark() {
     }
   }
 
+  function previewFormation() {
+    if (
+      !startingGame &&
+      formation &&
+      el("setup-mode").value === "external" &&
+      (!started || current?.done)
+    ) {
+      createGame(openingOptions()).catch(console.warn);
+    }
+  }
+
   function ensureFormation() {
     if (formation !== null || formationRequest !== null) return;
     try {
@@ -1493,6 +1558,7 @@ async function startFourDark() {
       return;
     }
     el("formation-status").textContent = "已恢复上次开局使用的阵型。";
+    previewFormation();
     renderFormation();
   }
 
@@ -1517,6 +1583,7 @@ async function startFourDark() {
       const result = await request("/api/layouts", body);
       if (formationRequest !== token) return;
       formation = validateFormation(result.layout, seat);
+      previewFormation();
       el("formation-status").textContent = file ? "已导入本席阵型。" : "已抽取本席阵型。";
     } catch (exception) {
       if (formationRequest !== token) return;
@@ -1539,6 +1606,7 @@ async function startFourDark() {
       const value = JSON.parse(el("formation-json").value);
       const seat = Number(el("seat").value);
       formation = validateFormation(value, seat);
+      previewFormation();
       formationSource = -1;
       setupError();
       el("formation-status").textContent = "已应用阵型。";
@@ -1580,9 +1648,13 @@ async function startFourDark() {
     return options;
   }
 
-  async function createGame(options, start = false) {
+  async function createGame(options, start = false, refresh = false) {
+    if (options.mode === "live" && liveOpeningId && !refresh) options.opening_id = liveOpeningId;
+    const ticket = ++openingRequest;
     const state = await request("/api/games", options);
-    playing = start;
+    if (ticket !== openingRequest) return;
+    playing = started = start;
+    if (options.mode === "live") liveOpeningId = state.id;
     review = null;
     current = state;
     frames = [state];
@@ -1596,7 +1668,10 @@ async function startFourDark() {
   }
 
   async function loadScenario(id, model) {
+    const ticket = ++openingRequest;
     const { metadata, frames: recordedFrames } = await request("/api/scenarios/" + id);
+    if (ticket !== openingRequest) return;
+    playing = started = false;
     review = { metadata, model };
     frames = recordedFrames;
     current = frames.at(-1);
@@ -1617,7 +1692,13 @@ async function startFourDark() {
       el("formation-status").textContent = "";
       renderFormation();
     }
+    ++openingRequest;
     renderSetupMode();
+    if (el("setup-mode").value === "live" && current?.mode !== "live") {
+      createGame(openingOptions()).catch(console.warn);
+    } else if (el("setup-mode").value === "external" && formation) {
+      previewFormation();
+    }
   });
   el("seat").addEventListener("change", () => {
     formation = formationRequest = null;
@@ -1636,7 +1717,6 @@ async function startFourDark() {
     }
     renderStartButton();
   });
-  el("sample-formation").addEventListener("click", () => loadFormation());
   el("import-formation").addEventListener("click", () => el("formation-file").click());
   el("formation-file").addEventListener("change", (event) => {
     const file = event.target.files[0];
@@ -1664,17 +1744,34 @@ async function startFourDark() {
       button.disabled = false;
     }
   });
+  el("refresh-layout").onclick = async () => {
+    if (el("refresh-layout").disabled) return;
+    startingGame = true;
+    renderStartButton();
+    try {
+      if (el("setup-mode").value === "external") await loadFormation();
+      await createGame(openingOptions(), false, true);
+    } catch (exception) {
+      console.warn(exception);
+    } finally {
+      startingGame = false;
+      renderStartButton();
+    }
+  };
   el("setup-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     renderStartButton();
     const start = el("start");
     if (start.disabled) return;
-    if (playing) {
-      playing = false;
+    if (started && !current.done) {
+      playing = !playing;
+      if (playing) viewedPly = current.ply;
       clearTimeout(timer);
       closeMoveReport();
       resetSelection();
       render();
+      analyze();
+      schedule();
       return;
     }
     startingGame = true;
@@ -1683,14 +1780,7 @@ async function startFourDark() {
     setupError();
     try {
       const options = openingOptions();
-      if (previewSettings === JSON.stringify(options) && current && !review) {
-        playing = true;
-        render();
-        schedule();
-      } else {
-        await createGame(options, true);
-      }
-      previewSettings = null;
+      await createGame(options, true);
       if (options.mode === "external") keepFormation(options.layout);
     } catch (exception) {
       console.warn(exception);
@@ -1717,6 +1807,13 @@ async function startFourDark() {
   });
   window.addEventListener("resize", () => {
     positionMoveReport();
+  });
+  bindAnalysisToggle(() => {
+    preview = pinned = null;
+    if (current) {
+      render();
+      analyze();
+    }
   });
   bindCandidateOverlay(
     true,
@@ -1756,6 +1853,10 @@ async function startFourDark() {
       buildFormation();
     }
     players = playerSettings(seats, config.models);
+    el("players").onchange = () => {
+      setDefaultView(preferredView(players.values()));
+      render();
+    };
     observer = config.models.filter((m) => !["strong", "random"].includes(m.id)).at(-1)?.id;
     function addOption(model) {
       for (const id of ["external-model", "scenario-model"])
@@ -1803,7 +1904,6 @@ async function startFourDark() {
     } else {
       const options = openingOptions();
       await createGame(options);
-      previewSettings = JSON.stringify(options);
     }
   } catch (exception) {
     console.warn(exception);
@@ -1826,7 +1926,15 @@ async function startTwoDark() {
   const api = (op, data = {}) => manual(gameId ? gameId + "/" + op : op, data);
   const humanTurn = () => !live.players || live.players[live.current_player === 1 ? 0 : 1].human;
   function canPlay() {
-    return playing && state && state === live && !state.done && !busy && !seeking && humanTurn();
+    return (
+      (mode === "setup" ? !started : playing) &&
+      state &&
+      state === live &&
+      !state.done &&
+      !busy &&
+      !seeking &&
+      humanTurn()
+    );
   }
   function viewer() {
     const choice = el("perspective").value;
@@ -1897,7 +2005,7 @@ async function startTwoDark() {
       selectedFrom = preview = null;
     } finally {
       busy = false;
-      renderMatchButton(false);
+      renderMatchButton(false, live?.done);
     }
   }
 
@@ -1914,6 +2022,18 @@ async function startTwoDark() {
     ctx.setTransform(canvas.width / 5, 0, 0, canvas.height / 12, 0, 0);
     ctx.clearRect(0, 0, 5, 12);
     return ctx;
+  }
+
+  function visibleFace(position, cell) {
+    return position.players
+      ? el("perspective").value === "public" ||
+        cell.owner === (viewer() === 1 ? 0 : 1) ||
+        cell.revealed
+        ? cell.face
+        : ""
+      : cell.hidden
+        ? ""
+        : cell.label;
   }
 
   function drawBoard() {
@@ -1958,15 +2078,7 @@ async function startTwoDark() {
       button.style.top = (y / 12) * 100 + "%";
       button.dataset.position = i;
       button.dataset.owner = cell.owner ?? -1;
-      const face = state.players
-        ? el("perspective").value === "public" ||
-          cell.owner === (viewer() === 1 ? 0 : 1) ||
-          cell.revealed
-          ? cell.face
-          : ""
-        : cell.hidden
-          ? ""
-          : cell.label;
+      const face = visibleFace(state, cell);
       button.dataset.concealed = cell.owner !== null && !face;
       button.dataset.moved = cell.moved;
       button.dataset.selected = i === selectedFrom;
@@ -2005,14 +2117,15 @@ async function startTwoDark() {
         tipY = v - 0.31 * dy;
       ctx.globalAlpha = opacity;
       ctx.strokeStyle = ctx.fillStyle = seatColors[actor === 1 ? 0 : 1];
-      ctx.lineWidth = 0.055;
+      ctx.lineWidth = opacity === 1 ? 0.055 : 0.085;
       ctx.beginPath();
       ctx.moveTo(x + 0.28 * dx, y + 0.28 * dy);
       ctx.lineTo(tipX, tipY);
       ctx.stroke();
       ctx.beginPath();
       ctx.moveTo(tipX, tipY);
-      for (const delta of [-0.42, 0.42]) {
+      const headAngle = opacity === 1 ? 0.42 : 0.58;
+      for (const delta of [-headAngle, headAngle]) {
         ctx.lineTo(tipX - 0.24 * Math.cos(angle + delta), tipY - 0.24 * Math.sin(angle + delta));
       }
       ctx.fill();
@@ -2031,6 +2144,7 @@ async function startTwoDark() {
   }
 
   async function analyze(position) {
+    if (!analysisEnabled) return;
     analysisPosition = position;
     suggestions = [];
     preview = null;
@@ -2047,7 +2161,12 @@ async function startTwoDark() {
       // 终局没有下一手，只展示最后一手落子前的估计。
       try {
         const result = await api("suggest", { ply: position.ply - 1, count: 1, model });
-        if (analysisPosition === position && model === config.two_model && result.value) {
+        if (
+          analysisEnabled &&
+          analysisPosition === position &&
+          model === config.two_model &&
+          result.value
+        ) {
           const { win, draw, loss } = result.value;
           showValue("终局前 · " + sideName(actor) + "估计", [win, draw, loss]);
         }
@@ -2069,7 +2188,7 @@ async function startTwoDark() {
       const result =
         evaluations.get(position) ||
         (await api("suggest", { ply: position.ply, count: 10, model }));
-      if (analysisPosition !== position || model !== config.two_model) return;
+      if (!analysisEnabled || analysisPosition !== position || model !== config.two_model) return;
       if (!result.available) throw new Error(result.reason);
       evaluations.set(position, result);
       const value = result.value;
@@ -2082,7 +2201,12 @@ async function startTwoDark() {
       el("analysis-status").hidden = true;
       showCandidates(
         suggestions.map((move) => {
-          const button = candidateButton(moveText(move.from, move.to), move.probability);
+          const face = visibleFace(position, position.cells[move.from]);
+          const piece = names[glyphs.indexOf(face)] ?? "暗子";
+          const button = candidateButton(
+            piece + "：" + moveText(move.from, move.to),
+            move.probability,
+          );
           const highlight = (item) => {
             preview = item;
             drawArrows();
@@ -2101,13 +2225,13 @@ async function startTwoDark() {
 
   function render() {
     if (!state) return;
-    renderMatchButton(busy);
+    renderMatchButton(busy, live.done);
     error();
     const editing = mode === "setup",
       current = state === live;
     const observation = editing ? null : state;
     if (observation !== analysisPosition) analyze(observation);
-    el("edit-layout").hidden = !playing || !current || !state.setup_editable;
+    el("edit-layout").hidden = started || !current || !state.setup_editable;
     el("edit-layout").textContent = editing ? "完成布阵" : "编辑布阵";
     el("undo").hidden = !playing || Boolean(state.players) || !current || !state.ply;
     el("export-record").hidden = Boolean(state.players);
@@ -2128,12 +2252,14 @@ async function startTwoDark() {
     );
     el("team-a").textContent = names?.[0] ?? (state.my_side === 1 ? "我方" : "对手");
     el("team-b").textContent = names?.[1] ?? (state.my_side === -1 ? "我方" : "对手");
-    el("randomButton").disabled = el("two-layout").disabled = playing;
+    el("two-layout").disabled = started && !live.done;
     el("mySide").value = live.my_side;
     const layout = el("two-layout");
     if (layout.dataset.initial !== live.my_setup || playing) {
       layout.value = layout.dataset.initial = live.my_setup;
     }
+    if (!gameId && layout.value.trim() && layout.value.trim() !== live.my_setup)
+      el("start").disabled = true;
     showHistory(live, live.ply, state.ply, (ply) => {
       if (!ply) return ["开局"];
       const event = live.history[ply - 1];
@@ -2280,12 +2406,13 @@ async function startTwoDark() {
     }
   }
   el("undo").onclick = () => change("undo");
+  el("two-layout").oninput = () => {
+    const draft = el("two-layout").value.trim();
+    el("start").disabled = Boolean(draft && draft !== live?.my_setup);
+  };
   el("mySide").onchange = async () => {
     await change("set-side", { my_side: +el("mySide").value });
     configureView();
-  };
-  el("randomButton").onclick = () => {
-    el("two-layout").value = "";
   };
   el("export-record").onclick = async () => {
     try {
@@ -2303,6 +2430,12 @@ async function startTwoDark() {
     }
   };
   el("move-overlay").disabled = false;
+  bindAnalysisToggle(() => {
+    analysisPosition = undefined;
+    preview = null;
+    suggestions = [];
+    render();
+  });
   bindCandidateOverlay(true, drawArrows, drawArrows);
   function configureView() {
     const select = el("perspective");
@@ -2313,13 +2446,10 @@ async function startTwoDark() {
         ? !seat && !["actor", "public"].includes(option.value)
         : seat !== state.my_side;
     }
-    if (select.selectedOptions[0]?.disabled)
-      select.value = state.players ? "actor" : state.my_side === 1 ? "0" : "1";
+    setDefaultView(state.players ? preferredView(state.players) : state.my_side === 1 ? "0" : "1");
     el("perspective-label").hidden = false;
   }
-  let manualEnded = false;
-  let previewGame;
-  async function enterGame(start = false) {
+  async function enterGame(start = false, refresh = false) {
     if (busy) return;
     busy = true;
     renderMatchButton(true);
@@ -2331,36 +2461,27 @@ async function startTwoDark() {
       let next;
       if (external) {
         const layout = el("two-layout").value.trim();
-        if (start && live && (manualEnded || live.done || layout !== live.my_setup)) {
-          const side = live.my_side;
+        if (refresh || (start && live?.done)) {
+          const side = live?.my_side ?? 1;
           const setup = {
             my_side: side,
-            seed: layout ? live.seed : Math.floor(Math.random() * 1e9),
+            seed: refresh ? Math.floor(Math.random() * 1e9) : live.seed,
           };
-          if (layout) setup[side === 1 ? "red_setup" : "black_setup"] = layout;
+          if (!refresh || (layout && layout !== live?.my_setup)) {
+            setup[side === 1 ? "red_setup" : "black_setup"] = refresh ? layout : live.my_setup;
+          }
           next = await manual("new", setup);
         } else {
           next = await manual("position");
         }
-        if (start) manualEnded = false;
+      } else if (start || refresh || !lastLiveId) {
+        const options = { players: players.values() };
+        if (!refresh && lastLiveId) options.opening_id = lastLiveId;
+        next = await manual("live", options);
       } else {
-        const seats = players.values();
-        if (
-          start &&
-          gameId === previewGame &&
-          live &&
-          JSON.stringify(seats) === JSON.stringify(live.players)
-        ) {
-          next = live;
-        } else if (start || !lastLiveId) {
-          next = await manual("live", { players: seats });
-          previewGame = start ? null : next.id;
-        } else {
-          next = await manual(lastLiveId + "/position");
-        }
-        if (start) previewGame = null;
+        next = await manual(lastLiveId + "/position");
       }
-      playing = start;
+      playing = started = start;
       gameId = external ? "" : next.id || lastLiveId;
       if (gameId) lastLiveId = gameId;
       live = state = next;
@@ -2376,13 +2497,18 @@ async function startTwoDark() {
       console.warn(exception);
     } finally {
       busy = false;
-      renderMatchButton(false);
+      renderMatchButton(false, live?.done);
       if (live) schedule();
     }
   }
   try {
     config = await request("/api/config");
     players = playerSettings(["红", "黑"], config.two_models);
+    el("players").onchange = () => {
+      setDefaultView(preferredView(players.values()));
+      analysisPosition = undefined;
+      render();
+    };
     el("team-a-name").textContent = "红方";
     el("team-b-name").textContent = "黑方";
     const models = el("two-model");
@@ -2391,16 +2517,23 @@ async function startTwoDark() {
     el("start").type = "button";
     el("start").onclick = () => {
       if (busy) return;
-      if (!playing) return enterGame(true);
-      playing = false;
-      if (!gameId) manualEnded = true;
+      if (!started || live.done) return enterGame(true);
+      playing = !playing;
       clearTimeout(timer);
+      if (playing) {
+        ++navigation;
+        seeking = false;
+        state = live;
+      }
       selectedFrom = preview = pending = null;
       mode = "play";
       render();
+      schedule();
     };
+    el("refresh-layout").onclick = () => enterGame(false, true);
     el("setup-mode").onchange = () => enterGame(false);
     el("perspective").onchange = () => {
+      analysisPosition = undefined;
       selectedFrom = preview = null;
       render();
     };
