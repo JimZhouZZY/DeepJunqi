@@ -30,6 +30,9 @@
   display: none !important;
 }
 body {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
   margin: 0;
   background: var(--paper);
   color: var(--ink);
@@ -56,11 +59,13 @@ button {
   outline-offset: 3px;
 }
 .shell {
-  max-width: 1480px;
+  width: 100%;
+  max-width: max(1480px, calc(100dvh + 710px));
   margin-inline: auto;
   padding-inline: clamp(14px, 4vw, 48px);
 }
 .masthead {
+  flex: none;
   background: #fbfaf5;
   border-bottom: 1px solid var(--line);
 }
@@ -116,12 +121,20 @@ button:hover:not(:disabled) {
 .primary:hover:not(:disabled) {
   background: var(--green-dark);
 }
+main.shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
 .workspace {
   display: grid;
-  grid-template-columns: clamp(180px, 17vw, 238px) minmax(0, 1fr) minmax(238px, 0.43fr);
-  align-items: start;
+  flex: 1;
+  min-height: 0;
+  grid-template-columns: clamp(180px, 17vw, 238px) minmax(0, 1fr) clamp(238px, 21vw, 325px);
+  grid-template-rows: minmax(0, 1fr);
   gap: 16px;
-  padding-block: 18px 24px;
+  padding-block: 10px;
 }
 .panel {
   background: var(--surface);
@@ -132,7 +145,18 @@ button:hover:not(:disabled) {
   overflow: hidden;
 }
 .board-panel {
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+  min-height: 0;
   min-width: 0;
+}
+/* 棋盘按扣除操作栏后的空间等比缩放。 */
+.board-space {
+  flex: 1;
+  min-height: 0;
+  max-height: calc(100cqw / var(--board-ratio, 1));
+  container-type: size;
 }
 .perspective {
   display: flex;
@@ -166,10 +190,9 @@ button:hover:not(:disabled) {
 }
 .board {
   position: relative;
-  aspect-ratio: 1;
-  width: 100%;
-  max-width: min(100%, max(570px, calc(100dvh - 146px)));
-  margin: auto;
+  aspect-ratio: var(--board-ratio, 1);
+  width: min(100cqw, calc(100cqh * var(--board-ratio, 1)));
+  margin-inline: auto;
   container-type: inline-size;
   background: #f4ead6;
   border: 1px solid #dac9a9;
@@ -307,16 +330,15 @@ button:hover:not(:disabled) {
   outline-offset: 2px;
   z-index: 4;
 }
-.board-controls {
-  padding: 8px 14px 11px;
-}
 .controls {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 10px;
-  min-height: 36px;
-  margin-top: 4px;
+}
+.board-controls button,
+#board-hint {
+  margin-top: 6px;
 }
 .board-overlay {
   display: flex;
@@ -373,7 +395,13 @@ button:hover:not(:disabled) {
 }
 .sidebar {
   display: grid;
+  align-content: start;
   gap: 12px;
+}
+.workspace > aside {
+  align-self: start;
+  max-height: 100%;
+  overflow: auto;
 }
 .section {
   padding: 13px 15px;
@@ -755,12 +783,9 @@ dialog::backdrop {
   justify-self: end;
 }
 [data-ruleset="two-dark"] {
+  --board-ratio: calc(5 / 7.8);
   --seat-0: #a14630;
   --seat-1: #394853;
-}
-[data-ruleset="two-dark"] .board {
-  max-width: min(100%, max(330px, 56dvh));
-  aspect-ratio: 5 / 7.8;
 }
 [data-ruleset="two-dark"] .cell {
   width: 14%;
@@ -791,6 +816,7 @@ dialog::backdrop {
 .settings .board-overlay,
 #players {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   min-width: 0;
 }
@@ -946,6 +972,15 @@ dialog::backdrop {
 }
 @media (max-width: 760px) {
   .workspace {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .board-panel {
+    grid-area: 1 / 1 / 2 / -1;
+  }
+  .board-space {
+    flex: none;
+    aspect-ratio: var(--board-ratio, 1);
+    max-height: 60dvh;
   }
 }
