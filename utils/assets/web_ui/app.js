@@ -1642,9 +1642,12 @@ async function startFourDark() {
   }
 
   async function createGame(options, start = false, refresh = false) {
-    if (options.mode === "live" && liveOpeningId && !refresh) options.opening_id = liveOpeningId;
+    const reuse = options.mode === "live" && liveOpeningId && !refresh;
     const ticket = ++openingRequest;
-    const state = await request("/api/games", options);
+    const state = await request(
+      reuse ? "/api/games/" + liveOpeningId + "/restart" : "/api/games",
+      options,
+    );
     if (ticket !== openingRequest) return;
     playing = started = start;
     if (options.mode === "live") liveOpeningId = state.id;
@@ -1746,7 +1749,7 @@ async function startFourDark() {
       if (refresh && el("setup-mode").value === "external") await loadFormation();
       await createGame(openingOptions(), false, refresh);
     } catch (exception) {
-      console.warn(exception);
+      error(exception.message);
     } finally {
       startingGame = false;
       renderStartButton();
@@ -1778,7 +1781,7 @@ async function startFourDark() {
       await createGame(options, true);
       if (options.mode === "external") keepFormation(options.layout);
     } catch (exception) {
-      console.warn(exception);
+      error(exception.message);
     } finally {
       startingGame = false;
       renderStartButton();
@@ -2457,9 +2460,10 @@ async function startTwoDark() {
           next = await manual("position");
         }
       } else if (start || opening !== "keep" || !lastLiveId) {
-        const options = { players: players.values() };
-        if (opening !== "refresh" && lastLiveId) options.opening_id = lastLiveId;
-        next = await manual("live", options);
+        const reuse = opening !== "refresh" && lastLiveId;
+        next = await manual(reuse ? lastLiveId + "/restart" : "live", {
+          players: players.values(),
+        });
       } else {
         next = await manual(lastLiveId + "/position");
       }
@@ -2476,7 +2480,7 @@ async function startTwoDark() {
       render();
     } catch (exception) {
       if (live) el("setup-mode").value = gameId ? "live" : "external";
-      console.warn(exception);
+      error(exception.message);
     } finally {
       busy = false;
       renderMatchButton(false, live?.done);

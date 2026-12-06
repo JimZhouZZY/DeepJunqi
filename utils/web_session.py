@@ -1351,13 +1351,13 @@ class TwoDarkSession:
 class TwoDarkLiveSession(TwoDarkSession):
   """本地完整对局由原生裁判结算；回看时从原布阵重放到指定步。"""
 
-  def __init__(self, seed, players, policies):
+  def __init__(self, seed, players, policies, *, setups=None):
     self.lock = threading.RLock()
     self.seed = seed
     self.players = players
     self.teacher = None
     self.policies = policies
-    self.red_setup, self.black_setup = default_setups(seed)
+    self.red_setup, self.black_setup = default_setups(seed) if setups is None else setups
     self.environment = two_dark.Environment()
     self.environment.seed(seed)
     self.environment.reset(self.red_setup, self.black_setup)
@@ -1416,12 +1416,18 @@ class TwoDarkLiveSession(TwoDarkSession):
       }
     )
 
+  def reopen(self, players):
+    """重开与回看共用本局实际布阵，生成器只用于抽取新阵。"""
+    return TwoDarkLiveSession(
+      self.seed, players, self.policies, setups=(self.red_setup.copy(), self.black_setup.copy())
+    )
+
   def at_ply(self, ply):
     if type(ply) is not int or not 0 <= ply <= len(self.history):
       raise ValueError("历史步数超出当前棋谱。")
     if ply == len(self.history):
       return self
-    position = TwoDarkLiveSession(self.seed, self.players, self.policies)
+    position = self.reopen(self.players)
     for event in self.history[:ply]:
       position.play(event["from"] * two_dark.CELLS + event["to"])
     return position
@@ -1588,11 +1594,17 @@ class Workbench:
 
   def two_dark_request(self, operation, data):
     with self.lock:
+      if operation.endswith("/restart"):
+        data = {**data, "opening_id": operation.removesuffix("/restart")}
+        operation = "live"
       if operation == "live":
         players = _read_players(data, 2, self.two_policies.keys() | {"strong", "random"})
         opening = self._opening(data, self.two_games)
-        seed = opening.seed if opening else int(np.random.default_rng().integers(2**31))
-        game = TwoDarkLiveSession(seed, players, self.two_policies)
+        if opening is None:
+          seed = int(np.random.default_rng().integers(2**31))
+          game = TwoDarkLiveSession(seed, players, self.two_policies)
+        else:
+          game = opening.reopen(players)
         game_id = token_hex(16)
         if len(self.two_games) == _MAX_SESSIONS:
           self.two_games.pop(next(iter(self.two_games)))
@@ -1775,6 +1787,8 @@ class Workbench:
     return session
 
   def update(self, game_id, operation, data):
+    if operation == "restart":
+      return self.create({**data, "mode": "live", "opening_id": game_id})
     session = self.get(game_id)
     game = session.game
     ply = data.get("ply")

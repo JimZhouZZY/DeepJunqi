@@ -9,6 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from unittest.mock import patch
 
 import numpy as np
 
@@ -221,6 +222,15 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
     with self.assertRaises(RequestError):
       app.two_dark_request("live", {"players": seats, "opening_id": "missing"})
 
+    with patch("utils.web_session.default_setups", side_effect=AssertionError("意外重新抽阵")):
+      for _ in range(3):
+        game = app.two_games[active["id"]]
+        game.play(game._legal_actions()[0])
+        self.assertEqual(game.at_ply(0).board, before.board)
+        active = app.two_dark_request(active["id"] + "/restart", {"players": seats})
+        self.assertEqual(active["ply"], 0)
+        self.assertEqual(app.two_games[active["id"]].board, before.board)
+
   def test_strong_seats_play_the_teachers_best_move_in_both_orientations(self):
     app = Workbench([])
     start = app.two_dark_request("live", {"players": [{"model": "strong", "human": False}] * 2})
@@ -419,6 +429,16 @@ class WebTests(unittest.TestCase):
       )
     with self.assertRaises(RequestError):
       self.app.create({**changed, "opening_id": "missing"})
+
+    layouts = judge.record(self.app.get(preview["id"]).game)["layouts"]
+    with patch.object(self.app, "opening_layouts", side_effect=AssertionError("意外重新抽阵")):
+      for first in range(SEATS):
+        self.app.update(active["id"], "advance", {"ply": 0})
+        active = self.app.update(active["id"], "restart", {**changed, "first": first})
+        self.assertEqual((active["ply"], active["turn"]), (0, first))
+        np.testing.assert_array_equal(
+          judge.record(self.app.get(active["id"]).game)["layouts"], layouts
+        )
 
   def test_human_analysis_can_revisit_final_move_without_changing_the_board(self):
     players = [{"human": True}] * SEATS

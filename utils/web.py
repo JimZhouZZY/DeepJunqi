@@ -23,7 +23,7 @@ _STATIC = {
 _UI = Path(__file__).with_name("assets") / "web_ui"
 _GAME_ROUTE = re.compile(
   r"/api/games/([0-9a-f]{32})"
-  r"(?:/(move|move-options|pass|resign|amend|advance|analysis|quiet-urgency|undo))?"
+  r"(?:/(move|move-options|pass|resign|amend|advance|analysis|quiet-urgency|undo|restart))?"
 )
 _SCENARIO_ROUTE = re.compile(rf"/api/scenarios/({SCENARIO_ID})(/analysis)?")
 _MAX_BODY = 4096
