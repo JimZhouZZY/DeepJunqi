@@ -38,6 +38,14 @@ function renderMatchButton(disabled, done = false) {
   }
 }
 
+function bindOpeningButton(changeOpening) {
+  const button = el("refresh-layout");
+  button.onclick = (event) => {
+    // 重开后同一按钮会变为刷新，双击的第二下仍属于本次重开。
+    if (!button.disabled && event.detail < 2) return changeOpening(!started);
+  };
+}
+
 function preferredView(players) {
   const seat = players?.findIndex((player) => player.human) ?? -1;
   return seat >= 0 ? String(seat) : "actor";
@@ -1729,9 +1737,7 @@ async function startFourDark() {
       button.disabled = false;
     }
   });
-  el("refresh-layout").onclick = async () => {
-    if (el("refresh-layout").disabled) return;
-    const refresh = !started;
+  bindOpeningButton(async (refresh) => {
     startingGame = true;
     clearTimeout(timer);
     closeMoveReport();
@@ -1746,7 +1752,7 @@ async function startFourDark() {
       renderStartButton();
       schedule();
     }
-  };
+  });
   el("setup-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     renderStartButton();
@@ -2520,7 +2526,7 @@ async function startTwoDark() {
       render();
       schedule();
     };
-    el("refresh-layout").onclick = () => enterGame(false, started ? "restart" : "refresh");
+    bindOpeningButton((refresh) => enterGame(false, refresh ? "refresh" : "restart"));
     el("setup-mode").onchange = () => enterGame(false);
     el("perspective").onchange = () => {
       analysisPosition = undefined;

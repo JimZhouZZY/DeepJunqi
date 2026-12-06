@@ -126,14 +126,20 @@ main.shell {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  container-type: size;
 }
 .workspace {
+  /* 中列跟随棋盘宽度，操作栏显隐时仍为它留出一行。 */
+  --board-width: calc(min(80dvh, 100cqh - 62px) * var(--board-ratio, 1));
+  --settings-width: clamp(180px, 17vw, 238px);
+  --analysis-width: clamp(238px, 21vw, 325px);
   display: grid;
   flex: 1;
   min-height: 0;
-  grid-template-columns: clamp(180px, 17vw, 238px) minmax(0, 1fr) clamp(238px, 21vw, 325px);
+  grid-template-columns: var(--settings-width) minmax(0, var(--board-width)) var(--analysis-width);
   grid-template-rows: minmax(0, 1fr);
-  gap: 16px;
+  justify-content: center;
+  gap: 12px;
   padding-block: 10px;
 }
 .panel {
@@ -145,18 +151,7 @@ main.shell {
   overflow: hidden;
 }
 .board-panel {
-  display: flex;
-  flex-direction: column;
-  container-type: inline-size;
-  min-height: 0;
   min-width: 0;
-}
-/* 棋盘按扣除操作栏后的空间等比缩放。 */
-.board-space {
-  flex: 1;
-  min-height: 0;
-  max-height: calc(100cqw / var(--board-ratio, 1));
-  container-type: size;
 }
 .perspective {
   display: flex;
@@ -191,7 +186,7 @@ main.shell {
 .board {
   position: relative;
   aspect-ratio: var(--board-ratio, 1);
-  width: min(100cqw, calc(100cqh * var(--board-ratio, 1)));
+  width: 100%;
   margin-inline: auto;
   container-type: inline-size;
   background: #f4ead6;
@@ -968,7 +963,8 @@ dialog::backdrop {
 }
 @media (max-width: 1000px) {
   .workspace {
-    grid-template-columns: 180px minmax(0, 1fr) 215px;
+    --settings-width: 180px;
+    --analysis-width: 215px;
     gap: 10px;
   }
   .section {
@@ -982,10 +978,10 @@ dialog::backdrop {
   }
   .board-panel {
     grid-area: 1 / 1 / 2 / -1;
+    justify-self: center;
+    width: min(100%, calc(min(80dvh, 100cqh - 150px) * var(--board-ratio, 1)));
   }
-  .board-space {
-    flex: none;
-    aspect-ratio: var(--board-ratio, 1);
-    max-height: 60dvh;
+  .board-controls {
+    min-height: 39px;
   }
 }
