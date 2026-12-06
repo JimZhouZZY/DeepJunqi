@@ -1015,7 +1015,7 @@ async function startFourDark() {
       return;
     }
 
-    showValue(data.value ? "行棋方队伍胜率" : "局面评分", data.value, data.expected_value);
+    showValue(data.value, data.expected_value);
     showCandidates(data.moves.map((move) => policyRow(move, frame)));
     const recorded = el("recorded-move");
     recorded.hidden = !data.recorded_move;
@@ -2151,7 +2151,7 @@ async function startTwoDark() {
     preview = null;
     if (position?.done) return;
 
-    showValue("", null);
+    showValue(null);
     el("policy").hidden = true;
     el("analysis-status").hidden = false;
     const model = config.two_model;
@@ -2172,10 +2172,7 @@ async function startTwoDark() {
       if (!result.available) throw new Error(result.reason);
       evaluations.set(position, result);
       const value = result.value;
-      showValue(
-        sideName(position.my_side) + "胜率",
-        value ? [value.win, value.draw, value.loss] : null,
-      );
+      showValue(value ? [value.win, value.draw, value.loss] : null);
       suggestions = result.suggestions;
       el("policy").hidden = false;
       el("analysis-status").hidden = true;

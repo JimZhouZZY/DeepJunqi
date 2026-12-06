@@ -91,9 +91,9 @@ export function bindModelPicker(models, onLoad) {
   };
 }
 
-export function showValue(title, values, score = null) {
+export function showValue(values, score = null) {
   el("value-box").hidden = !values && score == null;
-  el("value-title").textContent = title;
+  el("value-title").textContent = values ? "本方胜率" : "局面评分";
   el("value-score").textContent = values
     ? percent(values[0])
     : score == null
