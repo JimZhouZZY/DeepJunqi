@@ -271,8 +271,8 @@ main.shell {
 }
 .cell[data-target="true"][data-owner="-1"]::after {
   content: "";
-  width: 33%;
   height: 35%;
+  aspect-ratio: 1;
   border-radius: 50%;
   background: #38735a;
   box-shadow: 0 0 0 0.5cqw #e5f3dfbc;
