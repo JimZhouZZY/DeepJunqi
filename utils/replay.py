@@ -7,6 +7,7 @@ from pathlib import Path
 from junqi import RULESET, SEATS, board, judge
 
 _TEMPLATE = Path(__file__).with_name("assets") / "replay_viewer.html"
+_HISTORY_MODULE = _TEMPLATE.parent / "web_ui" / "history.js"
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")
 
 
@@ -149,7 +150,9 @@ def render_html(replay):
   payload = json.dumps(replay, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
   # 避免棋谱文字中的 HTML 字符结束内嵌数据块。
   payload = payload.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
-  return _TEMPLATE.read_text(encoding="utf-8").replace("__REPLAY_DATA__", payload, 1)
+  template = _TEMPLATE.read_text(encoding="utf-8")
+  template = template.replace("__HISTORY_MODULE__", _HISTORY_MODULE.read_text(encoding="utf-8"), 1)
+  return template.replace("__REPLAY_DATA__", payload, 1)
 
 
 def main():

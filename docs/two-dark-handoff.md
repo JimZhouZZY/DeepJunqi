@@ -19,7 +19,7 @@ python -m pytest -q tests/test_two_dark.py tests/test_two_dark_setup.py \
 bash utils/build_cuda.sh --ruleset two-dark-v1
 python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT" \
   -m junqi.joint_train --output-dir runs/two-dark --envs 96 --updates 100
-python -m utils.two_dark_page.build_layout_library --output runs/eval-layouts.npz --count 8192
+python -m utils.evaluation.build_layout_library --output runs/eval-layouts.npz --count 8192
 ```
 
 在原运行目录续训时，使用 `--resume runs/two-dark/latest.pt`，并沿用网络尺寸。此文件默认每 10 次更新保存一次，里程碑及计划结束时也会保存。它保存优化器、布阵回放和 PyTorch 随机状态。每 50 次更新生成独立评测快照，保存行棋与布阵权重。
@@ -29,13 +29,12 @@ python -m utils.two_dark_page.build_layout_library --output runs/eval-layouts.np
 使用独立评测进程时，将它的可见设备限制在获分配的 GPU 范围内。`REFERENCE_PT` 是同一个长期保留的可信基准文件，`REFERENCE_UPDATE` 为其真实更新编号。固定布局评测将候选与基准交换席位，以 `(胜局数 + 0.5 × 和局数) / 总局数` 计算得分。随机对手独立报告。只加载可信来源的 checkpoint。
 
 ```sh
-python -m utils.two_dark_page.eval_watch --run-dir runs/two-dark \
+python -m utils.evaluation.eval_watch --run-dir runs/two-dark \
   --reference-checkpoint "$REFERENCE_PT" --reference-update "$REFERENCE_UPDATE" \
   --layout-library runs/eval-layouts.npz
-python -m utils.two_dark_page.update_dashboard --local-run-dir runs/two-dark
 ```
 
-双击 `artifacts/two-dark-training-dashboard.html` 查看结果。将 `--local-run-dir` 指向训练目录或已通过其他方式取得的本地遥测目录。加 `--watch` 按间隔刷新。
+评测汇总保存在 `runs/two-dark/evaluation-schedule/summary.jsonl`。
 
 ## 审计结果
 

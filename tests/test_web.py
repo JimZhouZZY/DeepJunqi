@@ -5,6 +5,7 @@ import unittest
 from base64 import b64encode
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -25,7 +26,14 @@ from junqi import (
   transform_action,
 )
 from junqi.agent import make_policy
-from utils.web import Handler, RequestError, Scenario, Workbench, load_scenarios
+from utils.web import Handler
+from utils.web_session import (
+  RequestError,
+  Scenario,
+  TwoDarkSession,
+  Workbench,
+  load_scenarios,
+)
 
 
 class RankedPolicy:
@@ -182,6 +190,85 @@ class ScenarioTests(unittest.TestCase):
     self.assertEqual(result["recorded_move"]["action"], PASS_ACTION)
 
 
+class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_model_import_preserves_board_and_keeps_rulesets_separate(self):
+    import torch
+
+    from junqi.networks import AtaraxosTwoMoveNet, PolicyValueNet
+
+    app = Workbench([])
+    four_config = {"width": 16, "history_length": 4}
+    two_config = {"width": 16, "depth": 2, "heads": 4}
+    four = BytesIO()
+    two = BytesIO()
+    torch.save(
+      {"model_config": four_config, "model": PolicyValueNet(**four_config).state_dict()}, four
+    )
+    torch.save(
+      {
+        "config": {**two_config, "history_limit": 4},
+        "model": AtaraxosTwoMoveNet(**two_config, history_length=4).state_dict(),
+      },
+      two,
+    )
+    with TemporaryDirectory() as folder:
+      app.manual_game = TwoDarkSession(session_dir=Path(folder))
+      self.assertFalse(app.two_dark_request("suggest", {})["available"])
+      opening = app.two_dark_request("position", {})
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      live = app.two_dark_request("commit", {"from": source, "to": target, "result": 0})
+
+      four.seek(0)
+      first = app.add_model("four-dark-v1", "开局.pt", four)
+      self.assertEqual(app.config["two_models"], [])
+      two.seek(0)
+      second = app.add_model("two-dark-v1", "开局.pt", two)
+      self.assertTrue(app.two_dark_request("suggest", {"ply": 0})["available"])
+      self.assertEqual(app.two_dark_request("position", {})["history"], live["history"])
+      self.assertEqual(app.config["models"], [first])
+
+      for ruleset, wrong in (("two-dark-v1", four), ("four-dark-v1", two)):
+        wrong.seek(0)
+        with self.assertRaises(RequestError):
+          app.add_model(ruleset, "选错.pt", wrong)
+      self.assertEqual(app.config["two_model"], second["id"])
+      self.assertEqual(app.config["two_models"], [second])
+      self.assertEqual(app.config["models"], [first])
+
+      two.seek(0)
+      third = app.add_model("two-dark-v1", "开局.pt", two)
+      self.assertNotEqual(third["label"], second["label"])
+      app.two_dark_request("select-model", {"model": second["id"]})
+      self.assertIs(app.manual_game.policy, app.two_policies[second["id"]])
+
+  def test_revisit_then_undo_uses_the_original_private_position(self):
+
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      live = game.commit(source, target, 0)
+      self.assertEqual(live["ply"], 1)
+      self.assertEqual(live["legal_actions"], [])
+      self.assertTrue(all(c["type"] is None for c in live["cells"] if c["owner"] == 1))
+
+      historical = game.request("position", {"ply": 0})
+      self.assertEqual(historical, opening)
+      self.assertIsNot(game.at_ply(0).environment, game.environment)
+      self.assertEqual(game.state(), live)
+      with self.assertRaises(ValueError):
+        game.request("position", {"ply": 2})
+      self.assertEqual(game.undo(), opening)
+
+
 class WebTests(unittest.TestCase):
   def test_strong_policy_supports_analysis_and_play_without_network_values(self):
     app = Workbench([("strong", "强启发式", make_policy("strong")), ("random", "随机策略", None)])
@@ -336,6 +423,16 @@ class WebTests(unittest.TestCase):
     self.assertEqual(self.policy.view["history"].shape, (5, 10))
     next_state = self.app.update(session.id, "advance", {"ply": 0})
     self.assertEqual(next_state["history"][0][1:3], list(divmod(expected, len(state["cells"]))))
+
+  def test_sampling_temperature_only_changes_play_distribution(self):
+    session, _ = self.create("watch", temperature=0.5)
+    result = self.app.update(session.id, "analysis", {"ply": 0})
+    decision = session.decision
+    logits = np.arange(len(decision.actions)) / len(decision.actions)
+    raw = np.exp(logits)
+    sampled = np.exp(logits / session.temperature)
+    self.assertAlmostEqual(result["moves"][0]["probability"], raw[-1] / raw.sum())
+    np.testing.assert_allclose(decision.sampling_probabilities, sampled / sampled.sum())
 
   def test_watch_perspectives_match_each_seat_at_each_ply(self):
     session, state = self.create("watch")
