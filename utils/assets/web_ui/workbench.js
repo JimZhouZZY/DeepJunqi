@@ -122,10 +122,10 @@ export function candidateRow(label, probability, preview) {
 }
 
 // 勾选状态和显示条数由控件自身保存；每种玩法只负责重绘或请求所需分析。
-export function bindCandidateOverlay(initiallyVisible, onToggle, onCount) {
+export function bindCandidateOverlay(onToggle, onCount) {
   const toggle = el("move-overlay");
   const count = el("move-count");
-  toggle.checked = initiallyVisible;
+  toggle.checked = true;
   toggle.onchange = () => {
     onToggle(toggle.checked);
   };
@@ -156,7 +156,7 @@ export function playerSettings(names, models) {
     select.setAttribute("aria-label", name + "方执棋");
     for (const model of options) select.add(new Option(model.label, model.id));
     select.value = i === 0 ? "human" : (models[0]?.id ?? "strong");
-    row.append(span(name, "player-color"), select);
+    row.append(span(name), select);
     el("players").append(row);
     return select;
   });

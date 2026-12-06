@@ -325,15 +325,6 @@ main.shell {
   outline-offset: 2px;
   z-index: 4;
 }
-.controls {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-}
-.board-controls button {
-  margin-top: 6px;
-}
 .board-overlay {
   display: flex;
   align-items: center;
@@ -372,12 +363,13 @@ main.shell {
 .move-count-option output {
   color: var(--green-dark);
 }
-.game-actions {
+.board-controls {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
 }
-.game-actions button {
+.board-controls button {
+  margin-top: 6px;
   min-height: 33px;
 }
 .text-button {
@@ -615,7 +607,7 @@ dialog {
 dialog::backdrop {
   background: #19251d78;
 }
-.setup-form {
+#combat-form {
   display: grid;
   gap: 10px;
   padding: 19px;
@@ -630,14 +622,8 @@ dialog::backdrop {
   min-width: 0;
   flex: 1;
 }
-.setup-form .section-head {
-  margin-bottom: 1px;
-}
-.setup-form > label {
-  display: grid;
-  grid-template-columns: 95px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
+#combat-form input[type="checkbox"] {
+  margin-right: 5px;
 }
 .manual-setup {
   padding-block: 8px;
@@ -778,10 +764,6 @@ dialog::backdrop {
   min-width: 0;
   text-overflow: ellipsis;
 }
-.start {
-  margin-top: 8px;
-  justify-self: end;
-}
 [data-ruleset="two-dark"] {
   --board-ratio: calc(5 / 7.8);
   --seat-0: #a14630;
@@ -840,13 +822,6 @@ dialog::backdrop {
 .settings .board-overlay {
   border-top: 1px solid var(--line);
   padding-top: 10px;
-}
-.settings .game-actions {
-  flex-wrap: wrap;
-}
-.settings .start {
-  justify-self: stretch;
-  margin-top: 0;
 }
 .player-setting {
   display: grid;

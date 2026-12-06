@@ -124,7 +124,7 @@
             <div class="two-only settings-fields">
               <div id="two-record-settings" hidden>
                 <div class="settings-fields">
-                  <label class="muted perspective" id="my-side-label"
+                  <label class="muted perspective"
                     >我方席位<select id="mySide">
                       <option value="1">红方</option>
                       <option value="-1">黑方</option>
@@ -140,7 +140,7 @@
               </div>
             </div>
             <button id="refresh-layout" type="button" disabled>刷新布局</button>
-            <button class="primary start" id="start" type="submit" form="setup-form" disabled>
+            <button class="primary" id="start" type="submit" form="setup-form" disabled>
               开始对局
             </button>
             <div class="board-overlay">
@@ -207,21 +207,17 @@
             </section>
           </div>
           <div class="board-controls">
-            <div class="controls">
-              <div class="game-actions">
-                <button class="two-only" id="edit-layout" type="button">编辑布阵</button>
-                <button class="two-only" id="export-record" type="button">导出记录</button>
-                <button id="pass" type="button" hidden disabled>跳过</button>
-                <button id="resign" type="button" hidden disabled>投降</button>
-                <button id="undo" type="button" hidden disabled>悔棋</button>
-                <button id="supplement-flag" type="button" hidden>补录亮旗</button>
-                <button id="supplement-result" type="button" hidden>补录退场或终局</button>
-              </div>
-            </div>
+            <button class="two-only" id="edit-layout" type="button">编辑布阵</button>
+            <button class="two-only" id="export-record" type="button">导出记录</button>
+            <button id="pass" type="button" hidden disabled>跳过</button>
+            <button id="resign" type="button" hidden disabled>投降</button>
+            <button id="undo" type="button" hidden disabled>悔棋</button>
+            <button id="supplement-flag" type="button" hidden>补录亮旗</button>
+            <button id="supplement-result" type="button" hidden>补录退场或终局</button>
           </div>
         </section>
         <aside class="sidebar" aria-label="分析和走子记录">
-          <section id="matchup" class="panel section matchup" aria-labelledby="match-title">
+          <section id="matchup" class="panel section" aria-labelledby="match-title">
             <div class="section-head">
               <h2 id="match-title">对阵</h2>
               <span id="match-status" role="status"></span>
@@ -306,7 +302,7 @@
             </div>
             <p id="piece-text" class="muted"></p>
           </section>
-          <section class="panel section log" aria-labelledby="log-title">
+          <section class="panel section" aria-labelledby="log-title">
             <div class="section-head">
               <h2 id="log-title">走子历史</h2>
               <span id="position" class="muted numbers"></span>
@@ -317,12 +313,14 @@
       </div>
     </main>
     <dialog id="combat-dialog" aria-labelledby="modalTitle">
-      <div class="setup-form">
+      <form id="combat-form">
         <h2 id="modalTitle">记录战果</h2>
         <p class="muted" id="modalMove"></p>
         <div class="result-grid">
-          <button data-result="1">攻击方胜</button><button data-result="2">防守方胜</button
-          ><button data-result="3">同归于尽</button><button data-result="0">返回修改</button>
+          <button type="button" data-result="1">攻击方胜</button
+          ><button type="button" data-result="2">防守方胜</button
+          ><button type="button" data-result="3">同归于尽</button
+          ><button type="button" data-result="0">返回修改</button>
         </div>
         <div class="side-grid">
           <div>
@@ -344,29 +342,12 @@
             </select>
           </div>
           <div style="display: flex; align-items: end">
-            <label
-              ><input
-                type="checkbox"
-                id="engineerRevealed"
-                style="width: auto; margin-right: 5px"
-              />工兵已公开</label
-            >
+            <label><input type="checkbox" id="engineerRevealed" />工兵已公开</label>
           </div>
         </div>
         <div class="marshal-grid">
-          <label
-            ><input
-              type="checkbox"
-              id="attackerMarshal"
-              style="width: auto; margin-right: 5px"
-            />攻击方是司令，阵亡后亮旗</label
-          ><label
-            ><input
-              type="checkbox"
-              id="defenderMarshal"
-              style="width: auto; margin-right: 5px"
-            />防守方是司令，阵亡后亮旗</label
-          >
+          <label><input type="checkbox" id="attackerMarshal" />攻击方是司令，阵亡后亮旗</label
+          ><label><input type="checkbox" id="defenderMarshal" />防守方是司令，阵亡后亮旗</label>
         </div>
         <div class="flag-grid" style="margin-top: 10px">
           <div>
@@ -387,13 +368,7 @@
           </div>
         </div>
         <div class="side-grid" style="margin-top: 10px">
-          <label
-            ><input
-              type="checkbox"
-              id="terminal"
-              style="width: auto; margin-right: 5px"
-            />这一步后对局结束</label
-          >
+          <label><input type="checkbox" id="terminal" />这一步后对局结束</label>
           <div>
             <label for="terminalWinner">终局结果</label
             ><select id="terminalWinner">
@@ -403,10 +378,10 @@
             </select>
           </div>
         </div>
-        <div class="toolbar" style="justify-content: flex-end; margin-top: 12px">
-          <button id="cancelModal" class="ghost">取消</button>
+        <div style="margin-top: 12px">
+          <button type="button" id="cancelModal">取消</button>
         </div>
-      </div>
+      </form>
     </dialog>
   </body>
 </html>

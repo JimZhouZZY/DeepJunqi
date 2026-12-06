@@ -21,6 +21,19 @@ let started = false;
 let analysisEnabled = true;
 let turnTimer;
 
+function createBoardCells(count, onSelect) {
+  const buttons = Array.from({ length: count }, (_, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "cell";
+    button.dataset.position = index;
+    button.onclick = () => onSelect(index);
+    return button;
+  });
+  el("cells").replaceChildren(...buttons);
+  return buttons;
+}
+
 function showMatchStatus(done, seats, names, colors) {
   const status = el("match-status");
   status.style.color = colors[seats[0]] ?? "var(--muted)";
@@ -143,6 +156,7 @@ async function startFourDark() {
   base.width = base.height = canvas.width;
 
   let config;
+  let topology;
   let points = [];
   let boardRotation;
   let buttons = [];
@@ -298,25 +312,13 @@ async function startFourDark() {
       map.fillText(seats[seat] + "方", x, y);
     });
 
-    if (!buttons.length) {
-      buttons = points.map((_, index) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "cell";
-        button.dataset.position = index;
-        button.addEventListener("click", () => selectCell(index));
-        return button;
-      });
-      el("cells").replaceChildren(...buttons);
-    }
+    if (!buttons.length) buttons = createBoardCells(points.length, selectCell);
     points.forEach(([x, y], index) => {
       const button = buttons[index];
       button.style.left = (100 * x) / extent + "%";
       button.style.top = (100 * y) / extent + "%";
     });
   }
-
-  const moveRouteTopology = new WeakMap();
 
   function railBend(points, src, dst) {
     const sector = (cell) => Math.floor(cell / 30);
@@ -331,7 +333,6 @@ async function startFourDark() {
   }
 
   function routeTopology(board) {
-    if (moveRouteTopology.has(board)) return moveRouteTopology.get(board);
     const size = board.coordinates.length;
     const adjacency = (edges) => {
       const neighbors = Array.from({ length: size }, () => []);
@@ -369,14 +370,12 @@ async function startFourDark() {
         ey = cy - by;
       return dx * ey === dy * ex && dx * ex + dy * ey > 0;
     };
-    const topology = { rails, roads, continues };
-    moveRouteTopology.set(board, topology);
-    return topology;
+    return { rails, roads, continues };
   }
 
   // 对合法动作重建一条可展示的铁路路径，不据此判定走法是否合法。
-  function moveRoute(board, cells, src, dst) {
-    const { rails, roads, continues } = routeTopology(board);
+  function moveRoute(cells, src, dst) {
+    const { rails, roads, continues } = topology;
     const direct = [src, dst];
     if (roads[src].includes(dst) || rails[src].includes(dst)) return direct;
     const occupied = (cell) => cells[cell][1] >= 0;
@@ -429,7 +428,7 @@ async function startFourDark() {
 
   function moveWaypoints(frame, action) {
     const [src, dst] = unpack(action);
-    return moveRoute(config.board, frame.cells, src, dst) ?? [src, dst];
+    return moveRoute(frame.cells, src, dst) ?? [src, dst];
   }
 
   function edgeKey(a, b) {
@@ -699,21 +698,23 @@ async function startFourDark() {
 
   function renderBoard() {
     const frame = frames[viewedPly];
-    const sourceMoves = canMove() ? current.legal.filter((id) => !isPassAction(id)) : [];
-    const sources = new Set(sourceMoves.map((id) => unpack(id)[0]));
-    const destinations = new Set(
-      sourceMoves
-        .map(unpack)
-        .filter(([src]) => src === selected)
-        .map(([, dst]) => dst),
-    );
-    const moves = overlayMoves();
+    const sources = new Set();
+    const destinations = new Set();
+    if (canMove()) {
+      for (const action of current.legal) {
+        if (isPassAction(action)) continue;
+        const [src, dst] = unpack(action);
+        sources.add(src);
+        if (src === selected) destinations.add(dst);
+      }
+    }
+    const shown = overlayMoves();
+    const overlayCount = shown.length;
     const analysis = analyses.get(viewedPly);
     const analysisMoves = analysis?.moves ?? [];
     const previewed = analysisEnabled ? (preview ?? pinned) : null;
     const candidate = isPassAction(previewed) ? null : previewed;
     const [origin, destination] = candidate === null ? [] : unpack(candidate);
-    const shown = moves.slice();
     const expected =
       review &&
       viewedPly === review.metadata.target_ply &&
@@ -776,8 +777,8 @@ async function startFourDark() {
     el("move-count-value").value =
       el("move-count").valueAsNumber +
       " 条" +
-      (moves.length > 0 && moves.length < el("move-count").valueAsNumber
-        ? "（本局面 " + moves.length + " 条）"
+      (overlayCount > 0 && overlayCount < el("move-count").valueAsNumber
+        ? "（本局面 " + overlayCount + " 条）"
         : "");
     drawArrows(drawn);
   }
@@ -1828,17 +1829,13 @@ async function startFourDark() {
       analyze();
     }
   });
-  bindCandidateOverlay(
-    true,
-    (visible) => {
-      if (!visible) preview = pinned = null;
-      if (visible && analyses.get(viewedPly)?.error) analyses.delete(viewedPly);
-      renderAnalysis();
-      renderBoard();
-      analyze();
-    },
-    renderBoard,
-  );
+  bindCandidateOverlay((visible) => {
+    if (!visible) preview = pinned = null;
+    if (visible && analyses.get(viewedPly)?.error) analyses.delete(viewedPly);
+    renderAnalysis();
+    renderBoard();
+    analyze();
+  }, renderBoard);
   el("close-piece").addEventListener("click", () => {
     inspected = -1;
     renderPiece();
@@ -1855,6 +1852,7 @@ async function startFourDark() {
 
   try {
     config = await request("/api/config");
+    topology = routeTopology(config.board);
     if (
       config.external_play === true &&
       Array.isArray(config.deployment_cells) &&
@@ -1937,7 +1935,7 @@ async function startTwoDark() {
     config;
   const manual = (op, data = {}) => request("/api/two-dark/" + op, data);
   const api = (op, data = {}) => manual(gameId ? gameId + "/" + op : op, data);
-  const currentPlayer = () => live?.players?.[live.current_player === 1 ? 0 : 1];
+  const currentPlayer = () => live?.players?.[sideIndex(live.current_player)];
   function canPlay() {
     return (
       (mode === "setup" ? !started : playing) &&
@@ -1952,7 +1950,7 @@ async function startTwoDark() {
   function viewer() {
     const choice = el("perspective").value;
     if (!state.players) return state.my_side;
-    return choice === "1" ? -1 : choice === "0" ? 1 : choice === "actor" ? state.current_player : 1;
+    return choice === "actor" ? state.current_player : choice === "1" ? -1 : 1;
   }
   function schedule() {
     const ready = live && live === state && !live.done && !busy && !seeking;
@@ -2031,9 +2029,7 @@ async function startTwoDark() {
 
   function visibleFace(position, cell) {
     return position.players
-      ? el("perspective").value === "public" ||
-        cell.owner === (viewer() === 1 ? 0 : 1) ||
-        cell.revealed
+      ? el("perspective").value === "public" || cell.owner === sideIndex(viewer()) || cell.revealed
         ? cell.face
         : ""
       : cell.hidden
@@ -2041,7 +2037,13 @@ async function startTwoDark() {
         : cell.label;
   }
 
-  function drawBoard() {
+  let boardSide;
+  let buttons;
+  function orientBoard() {
+    const side = viewer();
+    if (side === boardSide) return;
+    boardSide = side;
+    // 两种朝向共享棋格按钮，只有翻转棋盘时才重画铁路与地形。
     const ctx = layer("map");
     function line(a, b, color, width) {
       ctx.beginPath();
@@ -2064,7 +2066,8 @@ async function startTwoDark() {
       }
       if (terrain === 2) for (const offset of [-6, -4, 4, 6]) line(i, i + offset, "#bcae90", 0.025);
     }
-    const buttons = cells.map((cell) => {
+    buttons ??= createBoardCells(cells.length, cellClick);
+    for (const cell of cells) {
       const i = cell.position,
         [x, y] = point(i);
       ctx.fillStyle = cell.terrain === 2 ? "#c7d0b1" : cell.terrain === 3 ? "#d4bd8f" : "#f9efdc";
@@ -2076,12 +2079,17 @@ async function startTwoDark() {
       ctx.fill();
       ctx.stroke();
 
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "cell";
+      const button = buttons[i];
       button.style.left = x * 20 + "%";
       button.style.top = (y / 12) * 100 + "%";
-      button.dataset.position = i;
+    }
+  }
+
+  function drawBoard() {
+    orientBoard();
+    for (const cell of state.cells) {
+      const i = cell.position;
+      const button = buttons[i];
       button.dataset.owner = cell.owner ?? -1;
       const face = visibleFace(state, cell);
       button.dataset.concealed = cell.owner !== null && !face;
@@ -2103,10 +2111,7 @@ async function startTwoDark() {
         cell.owner_name +
         (face || (cell.owner === null ? "" : "暗子"));
       button.setAttribute("aria-label", button.title);
-      button.onclick = () => cellClick(i);
-      return button;
-    });
-    el("cells").replaceChildren(...buttons);
+    }
     drawArrows();
   }
 
@@ -2121,7 +2126,7 @@ async function startTwoDark() {
       const tipX = u - 0.31 * dx,
         tipY = v - 0.31 * dy;
       ctx.globalAlpha = opacity;
-      ctx.strokeStyle = ctx.fillStyle = seatColors[actor === 1 ? 0 : 1];
+      ctx.strokeStyle = ctx.fillStyle = seatColors[sideIndex(actor)];
       ctx.lineWidth = opacity === 1 ? 0.055 : 0.085;
       ctx.beginPath();
       ctx.moveTo(x + 0.28 * dx, y + 0.28 * dy);
@@ -2180,7 +2185,7 @@ async function startTwoDark() {
     }
     const message = !position
       ? "完成布阵后查看。"
-      : position.players?.[position.current_player === 1 ? 0 : 1]?.human && !model
+      : position.players?.[sideIndex(position.current_player)]?.human && !model
         ? "添加模型后可查看分析。"
         : position.current_player !== position.my_side
           ? "轮到己方时可查看候选走法。"
@@ -2272,7 +2277,7 @@ async function startTwoDark() {
     if (!canPlay()) return;
     if (mode === "setup") {
       const cell = state.cells[position];
-      const myOwner = state.my_side === 1 ? 0 : 1;
+      const myOwner = sideIndex(state.my_side);
       if (cell.owner !== myOwner || cell.type === null) {
         return;
       }
@@ -2293,7 +2298,7 @@ async function startTwoDark() {
     }
     if (selectedFrom === null) {
       const cell = state.cells[position];
-      const currentOwner = state.current_player === 1 ? 0 : 1;
+      const currentOwner = sideIndex(state.current_player);
       const manualOpponent = state.current_player !== state.my_side && cell.owner === currentOwner;
       if (!cell.legal_source && !manualOpponent) {
         return;
@@ -2364,14 +2369,7 @@ async function startTwoDark() {
       selectedFrom = null;
       pending = null;
       el("combat-dialog").close();
-      el("revealType").value = "";
-      el("engineerRevealed").checked = false;
-      el("attackerMarshal").checked = false;
-      el("defenderMarshal").checked = false;
-      el("redFlagPosition").value = "";
-      el("blackFlagPosition").value = "";
-      el("terminal").checked = false;
-      el("terminalWinner").value = "attacker";
+      el("combat-form").reset();
       render();
     } catch (exception) {
       error(exception.message);
@@ -2434,7 +2432,7 @@ async function startTwoDark() {
     suggestions = [];
     render();
   });
-  bindCandidateOverlay(true, drawArrows, drawArrows);
+  bindCandidateOverlay(drawArrows, drawArrows);
   function configureView() {
     const select = el("perspective");
     for (const option of select.options) {
@@ -2548,9 +2546,9 @@ async function startTwoDark() {
       (src) =>
         canPlay() &&
         (mode === "setup"
-          ? state.cells[src].owner === (state.my_side === 1 ? 0 : 1)
+          ? state.cells[src].owner === sideIndex(state.my_side)
           : state.cells[src].legal_source ||
-            (!gameId && state.cells[src].owner === (state.current_player === 1 ? 0 : 1))),
+            (!gameId && state.cells[src].owner === sideIndex(state.current_player))),
       (src) => {
         selectedFrom = src;
         drawBoard();
