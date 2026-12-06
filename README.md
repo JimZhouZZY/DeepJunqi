@@ -15,7 +15,7 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 ![四暗战力图](docs/elo-by-generation.png)
 
-（270 个 obs64 模型和 12 个 obs256 模型两两换边对局，每个模型各打 4,496 盘）[完整战力表](docs/four-dark-elo.md)
+270 个 obs64 模型和 18 个 obs256 模型两两换边对局，共 661,248 盘，每个模型各打 4,592 盘。第 7,412 代（`checkpoint_7032`）以 2,224.7 Elo 排名第一。[完整战力表](docs/four-dark-elo.md)
 
 ## 项目架构
 
