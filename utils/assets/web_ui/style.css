@@ -98,11 +98,6 @@ button:disabled {
 [data-ruleset="four-dark"] .two-only {
   display: none;
 }
-.page-actions {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-}
 button,
 select {
   min-height: 36px;
@@ -125,31 +120,9 @@ button:hover:not(:disabled) {
 .primary:hover:not(:disabled) {
   background: var(--green-dark);
 }
-.segmented {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  background: #ebe9e1;
-}
-.segmented button {
-  min-height: 31px;
-  padding-inline: 12px;
-  border-color: transparent;
-  background: transparent;
-  color: #525c55;
-}
-.segmented button[aria-pressed="true"] {
-  background: var(--surface);
-  color: var(--green-dark);
-  border-color: #dedacf;
-  box-shadow: 0 1px 2px #352a1b0d;
-  font-weight: 720;
-}
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(290px, 0.51fr);
+  grid-template-columns: clamp(180px, 17vw, 238px) minmax(0, 1fr) minmax(238px, 0.43fr);
   align-items: start;
   gap: 16px;
   padding-block: 18px 24px;
@@ -626,10 +599,6 @@ dialog::backdrop {
   gap: 10px;
   padding: 19px;
 }
-#setup > .section-head {
-  padding: 19px 19px 0;
-  margin: 0;
-}
 .matchup-model {
   display: flex;
   align-items: center;
@@ -820,20 +789,89 @@ dialog::backdrop {
   grid-template-columns: 1fr 1fr;
   gap: 8px;
 }
-@media (max-width: 850px) {
+/* 左栏改变对局配置，两侧栏宽度不随棋谱或模型名称增长。 */
+.settings summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+.settings-fields,
+.settings .board-overlay,
+#players {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.settings summary + .settings-fields {
+  margin-top: 12px;
+}
+.settings-fields > label,
+.settings .perspective,
+.player-setting {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.settings select,
+.settings textarea {
+  min-width: 0;
+  width: 100%;
+}
+.settings-fields > label > select,
+.settings .perspective select {
+  flex: 1;
+}
+.settings .board-overlay {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.settings .game-actions {
+  flex-wrap: wrap;
+}
+.settings .start {
+  justify-self: stretch;
+  margin-top: 0;
+}
+.player-setting {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.player-setting label {
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.settings-fields > label {
+  white-space: nowrap;
+}
+#two-record-settings label {
+  white-space: normal;
+}
+#move-count {
+  min-width: 32px;
+  flex: 1;
+}
+.cell[data-owner]:not([data-owner="-1"]) {
+  touch-action: none;
+}
+.cell.drag-piece {
+  position: fixed;
+  pointer-events: none;
+  z-index: 10;
+  opacity: 0.9;
+  transform: translate(-50%, -50%);
+}
+@media (max-width: 1000px) {
   .workspace {
+    grid-template-columns: 180px minmax(0, 1fr) 215px;
     gap: 10px;
-    grid-template-columns: minmax(0, 1fr) minmax(242px, 0.65fr);
   }
   .section {
-    padding: 11px;
+    padding: 10px;
   }
 }
-@media (max-width: 650px) {
+@media (max-width: 760px) {
   .workspace {
     grid-template-columns: minmax(0, 1fr);
-  }
-  .segmented {
-    flex-wrap: wrap;
   }
 }

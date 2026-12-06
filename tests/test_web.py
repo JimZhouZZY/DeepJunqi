@@ -191,6 +191,35 @@ class ScenarioTests(unittest.TestCase):
 
 
 class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_live_game_replays_native_battles_and_rejects_out_of_turn_moves(self):
+    app = Workbench([])
+    players = [{"human": True, "model": "random"}, {"human": False, "model": "random"}]
+    start = app.two_dark_request("live", {"players": players})
+    game = app.two_games[start["id"]]
+    referee = judge.two_dark.Environment()
+    referee.reset(game.red_setup, game.black_setup)
+    opening = game.state()
+    for ply in range(16):
+      frame = game.state()
+      if frame["done"]:
+        break
+      own = frame["current_player"] == judge.two_dark.RED
+      action = frame["legal_actions"][0]
+      with self.assertRaises(RequestError):
+        wrong = "advance" if own else "move"
+        app.two_dark_request(start["id"] + "/" + wrong, {"action": action, "ply": ply})
+      op = "move" if own else "advance"
+      after = app.two_dark_request(start["id"] + "/" + op, {"action": action, "ply": ply})
+      event = after["history"][-1]
+      self.assertEqual(referee.step(event["from"], event["to"]), event["result"])
+      self.assertEqual(game.board, referee.perfect_state())
+      self.assertEqual(game.quiet_plies, referee.no_capture_ply)
+      self.assertEqual(after["done"], referee.game_over)
+
+    self.assertEqual(game.at_ply(0).state(), opening)
+    self.assertEqual(game.at_ply(1).history, game.history[:1])
+    self.assertIsNone(app.manual_game)
+
   def test_model_import_preserves_board_and_keeps_rulesets_separate(self):
     import torch
 
@@ -270,6 +299,28 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
 
 
 class WebTests(unittest.TestCase):
+  def test_live_seats_use_configured_models_and_views_at_each_ply(self):
+    players = [
+      {"human": seat in (0, 2), "model": "random" if seat == 2 else "model-1"}
+      for seat in range(SEATS)
+    ]
+    state = self.app.create({"mode": "live", "players": players, "seat": 0})
+    session = self.app.get(state["id"])
+    for ply in range(4):
+      turn = state["turn"]
+      self.assertEqual(state["players"], players)
+      for seat, perspective in enumerate(state["perspectives"]):
+        view = judge.observe_for(session.game, seat, history_limit=0)
+        self.assertEqual(perspective["kinds"], view["cells"][:, 2].tolist())
+      self.assertEqual(bool(state["legal"]), players[turn]["human"])
+      result = self.app.update(session.id, "analysis", {"ply": ply})
+      self.assertEqual(result["seat"], turn)
+      self.assertEqual(result["value"] is None, turn == 2)
+      if players[turn]["human"]:
+        state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
+      else:
+        state = self.app.update(session.id, "advance", {"ply": ply})
+
   def test_strong_policy_supports_analysis_and_play_without_network_values(self):
     app = Workbench([("strong", "强启发式", make_policy("strong")), ("random", "随机策略", None)])
     state = app.create({"mode": "watch", "seat": 0, "north_south": "strong", "east_west": "strong"})

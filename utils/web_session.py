@@ -57,6 +57,21 @@ class RequestError(Exception):
     self.status = status
 
 
+def _read_players(data, seat_count, model_ids):
+  players = data.get("players")
+  if not isinstance(players, list) or len(players) != seat_count:
+    raise RequestError("请配置全部席位。")
+  for player in players:
+    if (
+      not isinstance(player, dict)
+      or type(player.get("human")) is not bool
+      or not isinstance(player.get("model"), str)
+      or player["model"] not in model_ids
+    ):
+      raise RequestError("请为每席选择模型和执棋方式。")
+  return players
+
+
 def _read_quiet_urgency_alpha(data):
   alpha = data.get("quiet_urgency_alpha")
   if type(alpha) not in (int, float) or not 1 <= alpha <= 5:
@@ -272,7 +287,7 @@ class FourDarkSession:
   game: Game
   mode: str
   seat: int
-  teams: tuple[str, str]
+  teams: tuple[str, ...]
   temperature: float
   rng: np.random.Generator
   quiet_urgency_alpha: float = 1.0
@@ -283,6 +298,7 @@ class FourDarkSession:
   last_flag_options: list = field(default_factory=list)
   last_no_move_seats: list = field(default_factory=list)
   max_plies: int = 0
+  human_seats: tuple[int, ...] = ()
 
   @property
   def length_cutoff(self):
@@ -293,11 +309,14 @@ class FourDarkSession:
     return self.length_cutoff or self.game.done
 
   def human_turn(self):
-    return self.mode == "human" and self.game.turn == self.seat and not self.done
+    manual = self.game.turn in self.human_seats or (
+      self.mode == "human" and self.game.turn == self.seat
+    )
+    return manual and not self.done
 
-  # 人机和手动录入只发送本席私有信息；观战视角与策略输入分别构造。
+  # 本地实战可切换观察席位；外部棋谱只有录入席的真实信息。
   def state(self):
-    multi_view = self.mode == "watch"
+    multi_view = self.mode in ("live", "watch")
     external = self.mode == "external"
     view = judge.observe_for(
       self.game, 0 if multi_view else self.seat, history_limit=min(1, self.game.ply)
@@ -334,6 +353,10 @@ class FourDarkSession:
     }
     if self.max_plies:
       state["max_plies"] = self.max_plies
+    if self.mode == "live":
+      state["players"] = [
+        {"model": model, "human": seat in self.human_seats} for seat, model in enumerate(self.teams)
+      ]
     if self.length_cutoff:
       # 训练中的截断优先于该手本来会触发的胜负或和棋。
       state.update(done=True, winner=-1, terminal_reason="LENGTH_LIMIT")
@@ -1292,6 +1315,123 @@ class TwoDarkSession:
     raise ValueError("未知的双暗操作")
 
 
+class TwoDarkLiveSession(TwoDarkSession):
+  """本地完整对局由原生裁判结算；回看时从原布阵重放到指定步。"""
+
+  def __init__(self, seed, players, policies):
+    self.lock = threading.RLock()
+    self.seed = seed
+    self.players = players
+    self.policies = policies
+    self.red_setup, self.black_setup = default_setups(seed)
+    self.environment = two_dark.Environment()
+    self.environment.seed(seed)
+    self.environment.reset(self.red_setup, self.black_setup)
+    self.first_side = two_dark.RED
+    self.history = []
+    self.moved = [False] * two_dark.CELLS
+    self._read_position()
+
+  def _read_position(self):
+    env = self.environment
+    self.done = env.game_over
+    self.current_player = self.my_side = env.current_player or self.first_side
+    self.winner = env.winner or None
+    self.policy = self.policies.get(self.players[side_index(self.current_player)]["model"])
+    self.quiet_plies = env.no_capture_ply
+    self.board = env.perfect_state()
+    self.revealed_flags = [
+      next((i for i, value in enumerate(self.board) if value == 3 * side), None)
+      if env.is_field_marshal_dead(side)
+      else None
+      for side in (two_dark.RED, two_dark.BLACK)
+    ]
+    red, black = env.piece_support(two_dark.RED), env.piece_support(two_dark.BLACK)
+    self.known_engineer = [(black[i] if v > 0 else red[i]) == 1 for i, v in enumerate(self.board)]
+
+  def _legal_actions(self):
+    return [] if self.done else self.environment.legal_actions(self.current_player)
+
+  def _model_observation(self, viewer):
+    view = super()._model_observation(viewer)
+    support = self.environment.piece_support(viewer)
+    view["piece_support"][0].numpy()[:] = support if viewer == two_dark.RED else support[::-1]
+    return view
+
+  def play(self, action):
+    if type(action) is not int or action not in self._legal_actions():
+      raise ValueError("当前局面不能这样走。")
+    src, dst = divmod(action, two_dark.CELLS)
+    actor, flags = self.current_player, self.revealed_flags
+    result = self.environment.step(src, dst)
+    self.moved[src] = False
+    self._read_position()
+    self.moved[dst] = bool(self.board[dst]) and (result in (0, 1) or self.moved[dst])
+    self.history.append(
+      {
+        "from": src,
+        "to": dst,
+        "actor": actor,
+        "result": result,
+        "result_name": RESULT_NAMES.get(result, "夺旗"),
+        "revealed_flags": [b if a != b else None for a, b in zip(flags, self.revealed_flags)],
+        "winner": self.winner,
+      }
+    )
+
+  def at_ply(self, ply):
+    if type(ply) is not int or not 0 <= ply <= len(self.history):
+      raise ValueError("历史步数超出当前棋谱。")
+    if ply == len(self.history):
+      return self
+    position = TwoDarkLiveSession(self.seed, self.players, self.policies)
+    for event in self.history[:ply]:
+      position.play(event["from"] * two_dark.CELLS + event["to"])
+    return position
+
+  def state(self):
+    state = super().state()
+    state.update(players=self.players, setup_editable=False, model_error=None)
+    for i, cell in enumerate(state["cells"]):
+      cell["face"] = PIECE_NAMES.get(abs(self.board[i]), "")
+      cell["revealed"] = self.known_engineer[i] or i in self.revealed_flags
+    return state
+
+  def suggest(self, count=10):
+    if self.policy or self.done:
+      return super().suggest(count)
+    legal = self._legal_actions()
+    return {
+      "available": bool(legal),
+      "value": None,
+      "suggestions": [
+        {"from": a // two_dark.CELLS, "to": a % two_dark.CELLS, "probability": 1 / len(legal)}
+        for a in legal[:count]
+      ],
+    }
+
+  def live_request(self, operation, data):
+    ply = data.get("ply", len(self.history))
+    if operation in ("position", "suggest"):
+      frame = self.at_ply(ply)
+      return frame.state() if operation == "position" else frame.suggest(data.get("count", 10))
+    if ply != len(self.history) or self.done:
+      raise ValueError("棋局已更新。")
+    human = self.players[side_index(self.current_player)]["human"]
+    if operation == "move" and human:
+      self.play(data["action"])
+    elif operation == "advance" and not human:
+      if self.policy is None:
+        action = int(np.random.default_rng().choice(self._legal_actions()))
+      else:
+        move = self.suggest(1)["suggestions"][0]
+        action = move["from"] * two_dark.CELLS + move["to"]
+      self.play(action)
+    else:
+      raise ValueError("当前席位不能执行此操作。")
+    return self.state()
+
+
 class Workbench:
   def __init__(
     self, models, setup=None, layout_label="随机合法布阵", scenarios=(), *, device="cpu", threads=4
@@ -1300,6 +1440,7 @@ class Workbench:
     self.threads = threads
     self.two_policies = {}
     self.manual_game = None
+    self.two_games = {}
     self.policies = {model_id: policy for model_id, _, policy in models}
     self.setup = setup
     self.sessions = {}
@@ -1378,6 +1519,25 @@ class Workbench:
 
   def two_dark_request(self, operation, data):
     with self.lock:
+      if operation == "live":
+        players = _read_players(data, 2, self.two_policies.keys() | {"random"})
+        game = TwoDarkLiveSession(
+          int(np.random.default_rng().integers(2**31)), players, self.two_policies
+        )
+        game_id = token_hex(16)
+        if len(self.two_games) == _MAX_SESSIONS:
+          self.two_games.pop(next(iter(self.two_games)))
+        self.two_games[game_id] = game
+        return {**game.state(), "id": game_id}
+      if "/" in operation:
+        game_id, action = operation.split("/", 1)
+        game = self.two_games.get(game_id)
+        if game is None:
+          raise RequestError("找不到这盘棋。", HTTPStatus.NOT_FOUND)
+        try:
+          return game.live_request(action, data)
+        except (KeyError, TypeError, ValueError) as error:
+          raise RequestError(str(error)) from error
       if operation == "select-model":
         self.select_two_model(data.get("model"))
         operation = "position"
@@ -1462,7 +1622,7 @@ class Workbench:
 
   def create(self, data):
     mode, seat = data.get("mode"), data.get("seat")
-    if mode not in ("human", "watch", "external"):
+    if mode not in ("live", "human", "watch", "external"):
       raise RequestError("请选择对局模式。")
     if mode == "external" and not _EXTERNAL_PLAY:
       raise RequestError("请更新裁判以使用手动录入。", HTTPStatus.SERVICE_UNAVAILABLE)
@@ -1475,7 +1635,12 @@ class Workbench:
     if type(first) is not int or not 0 <= first < SEATS:
       raise RequestError("请选择有效的先手颜色。")
     teams = (data.get("north_south"), data.get("east_west"))
-    if any(not isinstance(name, str) or name not in self.policies for name in teams):
+    human_seats = ()
+    if mode == "live":
+      players = _read_players(data, SEATS, self.policies)
+      teams = tuple(p.get("model") for p in players)
+      human_seats = tuple(i for i, p in enumerate(players) if p["human"])
+    elif any(not isinstance(name, str) or name not in self.policies for name in teams):
       raise RequestError("请从模型列表中选择双方策略。")
     temperature = data.get("temperature", 1.0)
     if type(temperature) not in (int, float) or not 0 <= temperature <= float_info.max:
@@ -1514,6 +1679,7 @@ class Workbench:
       rng,
       quiet_urgency_alpha=alpha,
       reported_opening=reported_opening,
+      human_seats=human_seats,
       max_plies=0 if mode == "external" else FOUR_DARK_LENGTH_LIMIT,
     )
     if len(self.sessions) == _MAX_SESSIONS:
@@ -1634,7 +1800,7 @@ class Workbench:
     if operation == "analysis" and external and game.turn != session.seat:
       raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
 
-    policy = self.policies[session.teams[game.turn % 2]]
+    policy = self.policies[session.teams[game.turn % len(session.teams)]]
     if operation == "advance":
       decision = session.predict(policy)
       index = (

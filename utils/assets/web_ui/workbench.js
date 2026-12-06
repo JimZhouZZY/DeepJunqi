@@ -90,21 +90,119 @@ export function bindCandidateOverlay(initiallyVisible, onToggle, onCount) {
   const toggle = el("move-overlay");
   const count = el("move-count");
   toggle.checked = initiallyVisible;
-  el("move-count-option").hidden = !initiallyVisible;
   toggle.onchange = () => {
-    el("move-count-option").hidden = !toggle.checked;
     onToggle(toggle.checked);
   };
   count.oninput = () => {
     el("move-count-value").value = count.value + " 条";
+    showCandidates();
     onCount();
   };
 }
 
-export function showCandidates(buttons) {
-  el("policy-moves").replaceChildren(...buttons.slice(0, 4));
-  el("extra-moves").replaceChildren(...buttons.slice(4));
-  el("more-moves").hidden = buttons.length <= 4;
+let candidateRows = [];
+export function showCandidates(buttons = candidateRows) {
+  candidateRows = buttons;
+  el("policy-moves").replaceChildren(...buttons.slice(0, el("move-count").valueAsNumber));
+}
+
+export function playerSettings(names, models) {
+  const fields = names.map((name, i) => {
+    const row = document.createElement("div");
+    row.className = "player-setting";
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", name + "方模型");
+    for (const model of models) select.add(new Option(model.label, model.id));
+    const human = document.createElement("input");
+    human.type = "checkbox";
+    human.checked = i === 0;
+    human.setAttribute("aria-label", name + "方由人执棋");
+    const label = document.createElement("label");
+    label.append(human, "真人");
+    row.append(span(name, "player-color"), select, label);
+    el("players").append(row);
+    return { select, human };
+  });
+  return {
+    values: () =>
+      fields.map(({ select, human }) => ({ model: select.value, human: human.checked })),
+    add(model) {
+      for (const { select } of fields) select.add(new Option(model.label, model.id));
+    },
+  };
+}
+
+// 拖过阈值才接管指针；普通点选、键盘点击仍走原来的处理路径。
+export function bindPieceDrag(canStart, select, drop) {
+  const board = el("board");
+  let drag,
+    ghost,
+    swallowClick = false;
+  function finish() {
+    ghost?.remove();
+    ghost = null;
+    if (drag && board.hasPointerCapture(drag.id)) board.releasePointerCapture(drag.id);
+    drag = null;
+  }
+  board.addEventListener("pointerdown", (event) => {
+    const cell = event.target.closest(".cell");
+    if (!event.isPrimary || event.button !== 0 || !cell || !canStart(+cell.dataset.position))
+      return;
+    drag = {
+      id: event.pointerId,
+      src: +cell.dataset.position,
+      x: event.clientX,
+      y: event.clientY,
+      cell,
+    };
+  });
+  board.addEventListener("pointermove", (event) => {
+    if (!drag || drag.id !== event.pointerId) return;
+    if (!ghost) {
+      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+      const box = drag.cell.getBoundingClientRect();
+      ghost = drag.cell.cloneNode(true);
+      ghost.classList.add("drag-piece");
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.style.width = box.width + "px";
+      ghost.style.height = box.height + "px";
+      ghost.style.fontSize = getComputedStyle(drag.cell).fontSize;
+      document.body.append(ghost);
+      board.setPointerCapture(drag.id);
+      select(drag.src);
+    }
+    ghost.style.left = event.clientX + "px";
+    ghost.style.top = event.clientY + "px";
+    event.preventDefault();
+  });
+  board.addEventListener("pointerup", (event) => {
+    if (!drag || drag.id !== event.pointerId) return;
+    const { src } = drag;
+    const dest = document.elementFromPoint(event.clientX, event.clientY)?.closest(".cell");
+    const moved = Boolean(ghost);
+    finish();
+    if (!moved) return;
+    swallowClick = true;
+    setTimeout(() => {
+      swallowClick = false;
+    }, 0);
+    if (dest && board.contains(dest) && src !== +dest.dataset.position)
+      drop(src, +dest.dataset.position);
+  });
+  board.addEventListener("pointercancel", finish);
+  board.addEventListener("pointerleave", () => {
+    if (!ghost) finish();
+  });
+  board.addEventListener(
+    "click",
+    (event) => {
+      if (swallowClick) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    },
+    true,
+  );
 }
 
 // 列表从新到旧。仅当棋谱内容变化时重建行，回看时保留键盘焦点和滚动位置。

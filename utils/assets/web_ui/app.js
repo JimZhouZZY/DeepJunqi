@@ -7,12 +7,14 @@ import {
   moveHistory,
   showValue,
   bindCandidateOverlay,
+  bindPieceDrag,
+  playerSettings,
   bindModelPicker,
   candidateButton,
   showCandidates,
 } from "./workbench.js";
 
-el("close-setup").onclick = () => el("setup").close();
+el("settings-panel").open = !matchMedia("(max-width: 760px)").matches;
 if (document.documentElement.dataset.ruleset === "two-dark") await startTwoDark();
 else await startFourDark();
 
@@ -37,7 +39,6 @@ async function startFourDark() {
   const outcomes = ["移子", "进攻方存活", "防守方存活", "双亡"];
   const teams = ["橙绿", "紫蓝"];
   const defaultSeat = 0;
-  const defaultDirection = -1;
   const theme = getComputedStyle(document.documentElement);
   const seatColors = seats.map((_, seat) => theme.getPropertyValue("--seat-" + seat).trim());
   const canvas = el("map");
@@ -63,7 +64,7 @@ async function startFourDark() {
   let pinned = null;
   let busy = false;
   const showHistory = moveHistory(seek);
-  let hints = false;
+  let players;
   let timer = null;
   const storedFormationKey = "junqi.four-dark.manual-layout.v1";
   let formation = null;
@@ -117,7 +118,7 @@ async function startFourDark() {
   // 棋盘连通关系来自裁判导出的拓扑；绘图坐标只用于展示。
   function orientBoard() {
     const choice = el("perspective").value;
-    const fallback = current.mode === "watch" ? defaultSeat : current.seat;
+    const fallback = choice === "actor" ? frames[viewedPly].turn : defaultSeat;
     const rotation = rotationForSeat(/^\d$/.test(choice) ? Number(choice) : fallback);
     if (rotation === boardRotation) return;
     boardRotation = rotation;
@@ -208,6 +209,7 @@ async function startFourDark() {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "cell";
+        button.dataset.position = index;
         button.addEventListener("click", () => selectCell(index));
         return button;
       });
@@ -414,8 +416,10 @@ async function startFourDark() {
   function stationInset(cell, cells, direction) {
     if (cells[cell][1] >= 0) {
       return (
-        Math.min(pieceHalfWidth / Math.abs(direction.ux), pieceHalfHeight / Math.abs(direction.uy)) +
-        0.024
+        Math.min(
+          pieceHalfWidth / Math.abs(direction.ux),
+          pieceHalfHeight / Math.abs(direction.uy),
+        ) + 0.024
       );
     }
     return [0.13, 0.2, 0.21, 0.12][config.board.terrain[cell]];
@@ -518,38 +522,24 @@ async function startFourDark() {
     return (
       isLive() &&
       !current.done &&
-      (current.mode === "external" || (current.mode === "human" && current.turn === current.seat))
+      (current.mode === "external" || current.players?.[current.turn].human)
     );
-  }
-
-  function canAskForHints() {
-    return canMove() && hasPrivateView(current) && current.turn === current.seat;
-  }
-
-  function hasPrivateView(frame) {
-    return Boolean(frame.perspectives) || el("perspective").value === String(frame.seat);
   }
 
   function setupPerspective(frame) {
     const select = el("perspective");
-    const multiView = Boolean(frame.perspectives);
-    for (const value of ["actor", "referee"]) {
-      const option = select.querySelector('[value="' + value + '"]');
-      option.hidden = option.disabled = !multiView;
+    for (const option of select.options) {
+      option.disabled = option.hidden = !frame.perspectives && option.value !== String(frame.seat);
     }
-    seats.forEach((color, seat) => {
-      const label = multiView ? "" : seat === frame.seat ? " · 我方" : " · 公开";
-      select.querySelector('[value="' + seat + '"]').textContent = color + "色" + label;
-    });
-    select.value = multiView ? "actor" : String(frame.seat);
+    if (select.selectedOptions[0]?.disabled)
+      select.value = frame.perspectives ? "actor" : String(frame.seat);
     el("perspective-label").hidden = false;
   }
 
   function overlayMoves() {
     if (!el("move-overlay").checked) return [];
     const frame = frames[viewedPly];
-    if (frame.done || !hasPrivateView(frame) || (!frame.perspectives && frame.turn !== frame.seat))
-      return [];
+    if (frame.done || (!frame.perspectives && frame.turn !== frame.seat)) return [];
     const moves = analyses.get(viewedPly)?.moves ?? [];
     return moves
       .filter(({ action }) => !isPassAction(action))
@@ -565,18 +555,18 @@ async function startFourDark() {
   function visibleKind(frame, index) {
     const [, owner, own, publicKind] = frame.cells[index];
     const choice = el("perspective").value;
-    let kind = hasPrivateView(frame) ? own : -1;
-    if (frame.perspectives && choice !== "public") {
-      const viewer = choice === "actor" ? frame.turn : choice === "referee" ? owner : Number(choice);
+    let kind = own;
+    if (frame.perspectives) {
+      const viewer = choice === "actor" ? frame.turn : choice === "public" ? owner : Number(choice);
       kind = frame.perspectives?.[viewer]?.kinds[index] ?? -1;
     }
     return kind >= 0 ? kind : publicKind;
   }
 
   function visibleSupport(frame, index) {
-    if (!frame.perspectives) return hasPrivateView(frame) ? frame.support[index] : 0;
+    if (!frame.perspectives) return frame.support[index];
     const choice = el("perspective").value;
-    if (choice === "public" || choice === "referee") return 0;
+    if (choice === "public") return 0;
     const viewer = choice === "actor" ? frame.turn : Number(choice);
     return frame.perspectives?.[viewer]?.support[index] ?? 0;
   }
@@ -624,7 +614,7 @@ async function startFourDark() {
         .map(([, dst]) => dst),
     );
     const moves = overlayMoves();
-    const analysis = hasPrivateView(frame) ? analyses.get(viewedPly) : undefined;
+    const analysis = analyses.get(viewedPly);
     const analysisMoves = analysis?.moves ?? [];
     const previewed = preview ?? pinned;
     const candidate = isPassAction(previewed) ? null : previewed;
@@ -713,7 +703,8 @@ async function startFourDark() {
       label += "暗子";
       if (support) {
         label +=
-          "。按当前视角可推断的棋种：" + names.filter((_, rank) => support & (1 << rank)).join("、");
+          "。按当前视角可推断的棋种：" +
+          names.filter((_, rank) => support & (1 << rank)).join("、");
       }
     }
     el("piece-text").textContent = label;
@@ -722,7 +713,7 @@ async function startFourDark() {
   function renderControls() {
     const frame = frames[viewedPly];
     const live = isLive();
-    const watching = current.mode === "watch";
+    const watching = !current.players?.some((p) => p.human) && current.mode !== "external";
     const external = current.mode === "external";
     const playerTurn = canMove();
     const turn = frame.turn;
@@ -761,18 +752,8 @@ async function startFourDark() {
       : "补录终局";
     el("supplement-flag").disabled = el("supplement-result").disabled = busy;
     el("move-overlay").disabled = false;
-    el("board-hint").hidden = watching && !frame.done;
-    el("board-hint").textContent = !live
-      ? "正在回看"
-      : frame.done
-        ? endLabel
-        : playerTurn
-          ? selected < 0
-            ? external
-              ? "选择行棋方的棋子"
-              : "选择己方棋子"
-            : "选择高亮落点"
-          : "模型正在行棋…";
+    el("board-hint").hidden = live && !frame.done;
+    el("board-hint").textContent = frame.done ? endLabel : "回看";
   }
 
   function nonMoveLabel(frame, actor) {
@@ -795,7 +776,8 @@ async function startFourDark() {
         .join(" · ");
       if (!ply) return ["开局", note];
       const [actor, src, dst, outcome] = frame.history.at(-1);
-      const move = src < 0 ? nonMoveLabel(frame, actor) : coordinates(src) + " → " + coordinates(dst);
+      const move =
+        src < 0 ? nonMoveLabel(frame, actor) : coordinates(src) + " → " + coordinates(dst);
       return [
         seats[actor] + " · " + move,
         [src >= 0 ? outcomes[outcome] : "", note].filter(Boolean).join(" · "),
@@ -810,10 +792,6 @@ async function startFourDark() {
   function renderMatchup() {
     el("matchup").hidden = Boolean(review);
     el("scenario-panel").hidden = !review;
-    el("scenario-mode").setAttribute("aria-pressed", String(Boolean(review)));
-    el("watch-mode").setAttribute("aria-pressed", String(!review && current.mode === "watch"));
-    el("human-mode").setAttribute("aria-pressed", String(current.mode === "human"));
-    el("manual-mode").setAttribute("aria-pressed", String(current.mode === "external"));
     const external = current.mode === "external";
     el("match-title").textContent = external ? "本席分析模型" : "对阵";
     el("team-a-display").hidden = external && current.seat % 2 !== 0;
@@ -823,8 +801,15 @@ async function startFourDark() {
       ["team-a", current.north_south, [0, 2]],
       ["team-b", current.east_west, [1, 3]],
     ]) {
-      const ownTeam = current.mode === "human" && seatsOnTeam.includes(current.seat);
-      el(id).textContent = ownTeam ? "你 + " + modelLabel(team) : modelLabel(team);
+      el(id).textContent = current.players
+        ? seatsOnTeam
+            .map((s) =>
+              current.players[s].human
+                ? seats[s] + " · 真人"
+                : modelLabel(current.players[s].model),
+            )
+            .join(" / ")
+        : modelLabel(team);
     }
   }
 
@@ -908,12 +893,8 @@ async function startFourDark() {
     const frame = frames[viewedPly];
     const result = analyses.get(viewedPly);
     const live = isLive();
-    const canAsk = canAskForHints();
-    const want = !frame.done && (frame.mode === "watch" || (canAsk && hints));
-    el("request-analysis").hidden = !canAsk;
-    el("request-analysis").textContent = hints ? "隐藏分析" : "显示分析";
     const status = el("analysis-status");
-    const data = frame.mode === "watch" || (hints && hasPrivateView(frame)) ? result : undefined;
+    const data = result;
     const available = data && !data.error;
     status.hidden = Boolean(available);
     el("analysis-seat").textContent = available
@@ -944,15 +925,11 @@ async function startFourDark() {
         data?.error ||
         (frame.done
           ? "对局已结束。"
-          : !hasPrivateView(frame)
-            ? "当前只显示公开信息。切回" + seats[frame.seat] + "色查看我方建议。"
-            : !live && !review
-              ? "这一步没有保存分析。"
-              : want
-                ? "正在计算…"
-                : canAsk
-                  ? "可以查看我方的模型建议。"
-                  : "轮到你时可查看提示。");
+          : frame.mode === "external" && frame.turn !== frame.seat
+            ? "轮到己方时显示分析。"
+            : live || review
+              ? "正在计算…"
+              : "这一步没有保存分析。");
       return;
     }
 
@@ -987,7 +964,7 @@ async function startFourDark() {
       !frame ||
       frame.done ||
       (!review && !isLive()) ||
-      (frame.mode !== "watch" && (!canAskForHints() || (!hints && !el("move-overlay").checked)))
+      (frame.mode === "external" && frame.turn !== frame.seat)
     )
       return;
     const { id, ply } = frame;
@@ -1016,9 +993,9 @@ async function startFourDark() {
   // 真人回合结束后自动推进模型；观战由用户请求模型生成新走法。
   function schedule() {
     clearTimeout(timer);
-    if (el("setup").open || el("scenario-picker").open || review || !isLive() || current.done || busy)
-      return;
-    if (current.mode === "human" && !canMove()) timer = setTimeout(() => apply("advance"), 280);
+    if (review || !isLive() || current.done || busy) return;
+    if (current.players?.some((p) => p.human) && !canMove())
+      timer = setTimeout(() => apply("advance"), 280);
   }
 
   function resetSelection() {
@@ -1104,7 +1081,9 @@ async function startFourDark() {
           flagY - 27 < top + height
         );
       }).length;
-    const [left, top] = positions.reduce((best, pos) => (covered(pos) < covered(best) ? pos : best));
+    const [left, top] = positions.reduce((best, pos) =>
+      covered(pos) < covered(best) ? pos : best,
+    );
     panel.style.left = left + "px";
     panel.style.top = top + "px";
   }
@@ -1224,8 +1203,7 @@ async function startFourDark() {
       busy = false;
       renderControls();
     }
-    if (!options || current !== frame || !canMove() || el("setup").open || el("scenario-picker").open)
-      return;
+    if (!options || current !== frame || !canMove()) return;
     if (options.length === 1) {
       apply("move", { action, ...options[0] });
       return;
@@ -1319,15 +1297,7 @@ async function startFourDark() {
   async function apply(path, data = {}) {
     const undo = path === "undo";
     const amend = path === "amend";
-    if (
-      review ||
-      !isLive() ||
-      busy ||
-      (current.done && !undo && !amend) ||
-      el("setup").open ||
-      el("scenario-picker").open
-    )
-      return;
+    if (review || !isLive() || busy || (current.done && !undo && !amend)) return;
     const { id, ply } = current;
     error();
     reportError();
@@ -1481,7 +1451,8 @@ async function startFourDark() {
     if (formation !== null || formationRequest !== null) return;
     try {
       const saved = localStorage.getItem(storedFormationKey);
-      if (saved !== null) formation = validateFormation(JSON.parse(saved), Number(el("seat").value));
+      if (saved !== null)
+        formation = validateFormation(JSON.parse(saved), Number(el("seat").value));
     } catch {
       // 无法读取或验证旧阵型时，按通常流程抽取。
     }
@@ -1548,41 +1519,15 @@ async function startFourDark() {
   function renderSetupMode() {
     const mode = el("setup-mode").value;
     const external = mode === "external";
-    el("seat-label").hidden = mode !== "human" && !external;
+    el("players").hidden = mode !== "live";
+    el("setup-form").hidden = mode === "scenario";
+    el("scenario-form").hidden = mode !== "scenario";
+    el("seat-label").hidden = !external;
     el("manual-setup").hidden = !external;
+    el("external-model-label").hidden = !external;
     el("temperature-label").hidden = external;
-    const seatTeam = Number(el("seat").value) % 2;
-    el("north-south-label").hidden = external && seatTeam !== 0;
-    el("east-west-label").hidden = external && seatTeam !== 1;
-    el("north-south-caption").textContent = external ? "我方模型" : "橙绿队模型";
-    el("east-west-caption").textContent = external ? "我方模型" : "紫蓝队模型";
     if (external && el("formation-editor").open) ensureFormation();
     renderStartButton();
-  }
-
-  function openSetup(mode) {
-    if (!config) return;
-    closeMoveReport();
-    clearTimeout(timer);
-    el("setup-mode").value = mode;
-    el("direction").value = defaultDirection;
-    el("seat").value = current?.mode === mode ? current.seat : defaultSeat;
-    el("first-seat").value = defaultSeat;
-    formation = formationRequest = null;
-    formationSource = -1;
-    el("formation-editor").open = mode === "external";
-    el("formation-paste").open = false;
-    el("formation-json").value = "";
-    el("formation-status").textContent = "";
-    setupError();
-    renderFormation();
-    renderSetupMode();
-    el("setup").showModal();
-    renderControlsIfReady();
-  }
-
-  function renderControlsIfReady() {
-    if (current) renderControls();
   }
 
   async function createGame(options) {
@@ -1594,19 +1539,9 @@ async function startFourDark() {
     setupPerspective(state);
     resetSelection();
     analyses.clear();
-    hints = state.mode !== "watch";
-    el("more-moves").open = false;
     render();
     analyze();
     schedule();
-  }
-
-  function openScenarioPicker() {
-    if (!config?.scenarios?.length) return;
-    closeMoveReport();
-    clearTimeout(timer);
-    el("scenario-picker").showModal();
-    renderControlsIfReady();
   }
 
   async function loadScenario(id, model) {
@@ -1618,17 +1553,11 @@ async function startFourDark() {
     resetSelection();
     analyses.clear();
     setupPerspective(current);
-    el("more-moves").open = false;
     renderScenario(metadata);
     render();
     analyze();
   }
 
-  el("watch-mode").addEventListener("click", () => openSetup("watch"));
-  el("human-mode").addEventListener("click", () => openSetup("human"));
-  el("manual-mode").addEventListener("click", () => openSetup("external"));
-  el("scenario-mode").addEventListener("click", openScenarioPicker);
-  el("new-game").addEventListener("click", () => openSetup(current?.mode || "watch"));
   el("setup-mode").addEventListener("change", () => {
     if (el("setup-mode").value === "external") {
       el("formation-editor").open = true;
@@ -1650,12 +1579,8 @@ async function startFourDark() {
     el("formation-editor").open = true;
     renderSetupMode();
   });
-  el("setup").addEventListener("close", () => {
-    if (!el("setup").open) formationRequest = null;
-    schedule();
-  });
   el("formation-editor").addEventListener("toggle", () => {
-    if (el("setup").open && el("setup-mode").value === "external" && el("formation-editor").open) {
+    if (el("setup-mode").value === "external" && el("formation-editor").open) {
       ensureFormation();
     }
     renderStartButton();
@@ -1665,11 +1590,9 @@ async function startFourDark() {
   el("formation-file").addEventListener("change", (event) => {
     const file = event.target.files[0];
     event.target.value = "";
-    if (file && el("setup").open && el("setup-mode").value === "external") loadFormation(file);
+    if (file && el("setup-mode").value === "external") loadFormation(file);
   });
   el("paste-formation").addEventListener("click", pasteFormation);
-  el("close-scenario-picker").addEventListener("click", () => el("scenario-picker").close());
-  el("scenario-picker").addEventListener("close", schedule);
   el("scenario-answer").addEventListener("toggle", () => {
     if (review && !el("scenario-answer").open) {
       pinned = preview = null;
@@ -1687,7 +1610,6 @@ async function startFourDark() {
     } catch (exception) {
       error("无法打开棋谱。 " + exception.message);
     } finally {
-      el("scenario-picker").close();
       button.disabled = false;
     }
   });
@@ -1707,8 +1629,9 @@ async function startFourDark() {
         seat: Number(el("seat").value),
         first: Number(el("first-seat").value),
         direction: Number(el("direction").value),
-        north_south: el("north-south").value,
-        east_west: el("east-west").value,
+        players: players.values(),
+        north_south: el("external-model").value,
+        east_west: el("external-model").value,
         temperature: mode === "external" ? 1 : Number(el("temperature").value),
       };
       if (mode === "external") {
@@ -1716,7 +1639,6 @@ async function startFourDark() {
       }
       await createGame(options);
       if (mode === "external") keepFormation(options.layout);
-      el("setup").close();
     } catch (exception) {
       setupError("无法开始对局。 " + exception.message);
     } finally {
@@ -1747,7 +1669,6 @@ async function startFourDark() {
     false,
     (visible) => {
       if (!visible) preview = pinned = null;
-      if (visible && current.mode !== "watch") hints = true;
       if (visible && analyses.get(viewedPly)?.error) analyses.delete(viewedPly);
       renderAnalysis();
       renderBoard();
@@ -1755,17 +1676,6 @@ async function startFourDark() {
     },
     renderBoard,
   );
-  el("request-analysis").addEventListener("click", () => {
-    hints = !hints;
-    if (!hints) {
-      preview = pinned = null;
-    } else if (analyses.get(viewedPly)?.error) {
-      analyses.delete(viewedPly);
-    }
-    renderAnalysis();
-    renderBoard();
-    analyze();
-  });
   el("close-piece").addEventListener("click", () => {
     inspected = -1;
     renderPiece();
@@ -1790,41 +1700,48 @@ async function startFourDark() {
     ) {
       const manualOption = el("setup-mode").querySelector('[value="external"]');
       manualOption.hidden = manualOption.disabled = false;
-      el("manual-mode").hidden = false;
       buildFormation();
     }
+    players = playerSettings(seats, config.models);
     function addOption(model) {
-      for (const side of ["north-south", "east-west", "scenario-model"]) {
-        el(side).add(new Option(model.label, model.id));
-      }
+      for (const id of ["external-model", "scenario-model"])
+        el(id).add(new Option(model.label, model.id));
     }
     config.models.forEach(addOption);
-    const [first, second = first] = config.models;
-    el("east-west").value = second.id;
-    el("new-game").disabled = false;
     const scenarios = config.scenarios ?? [];
-    el("scenario-mode").hidden = scenarios.length === 0;
+    const option = el("setup-mode").querySelector('[value="scenario"]');
+    option.hidden = option.disabled = !scenarios.length;
+    el("setup-mode").querySelector('[value="external"]').disabled = !config.external_play;
     for (const { id, title } of scenarios) el("scenario-select").add(new Option(title, id));
     const requested = new URLSearchParams(location.search).get("scenario");
     if (scenarios.some(({ id }) => id === requested)) {
+      el("setup-mode").value = "scenario";
       el("scenario-select").value = requested;
-      await loadScenario(requested, first.id);
+      await loadScenario(requested, config.models[0].id);
     } else {
       await createGame({
-        mode: "watch",
-        seat: defaultSeat,
-        first: defaultSeat,
-        direction: defaultDirection,
-        north_south: first.id,
-        east_west: second.id,
-        temperature: 1,
+        mode: "live",
+        seat: 0,
+        first: 0,
+        direction: -1,
+        players: players.values(),
       });
     }
+    renderSetupMode();
+    bindPieceDrag(
+      (src) =>
+        canMove() && !busy && current.legal.some((a) => !isPassAction(a) && unpack(a)[0] === src),
+      (src) => {
+        selected = src;
+        renderBoard();
+      },
+      (src, dst) => chooseMove(src * points.length + dst),
+    );
     bindModelPicker((model) => {
       config.models.push(model);
+      players.add(model);
       addOption(model);
-      for (const id of ["north-south", "east-west", "scenario-model"]) el(id).value = model.id;
-      openSetup(review ? "watch" : (current?.mode ?? "watch"));
+      el("external-model").value = el("scenario-model").value = model.id;
     });
   } catch (exception) {
     el("analysis-status").textContent = "模型暂不可用。";
@@ -1834,7 +1751,24 @@ async function startFourDark() {
 
 async function startTwoDark() {
   const sideName = (side) => (side === 1 ? "红方" : "黑方");
-  const api = (op, data = {}) => request("/api/two-dark/" + op, data);
+  let gameId = "",
+    lastLiveId = "",
+    timer,
+    players,
+    config;
+  const manual = (op, data = {}) => request("/api/two-dark/" + op, data);
+  const api = (op, data = {}) => manual(gameId ? gameId + "/" + op : op, data);
+  const humanTurn = () => !live.players || live.players[live.current_player === 1 ? 0 : 1].human;
+  function viewer() {
+    const choice = el("perspective").value;
+    if (!state.players) return state.my_side;
+    return choice === "1" ? -1 : choice === "0" ? 1 : choice === "actor" ? state.current_player : 1;
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (live.players?.some((p) => p.human) && !humanTurn() && !live.done && live === state && !busy)
+      timer = setTimeout(() => change("advance", { ply: live.ply }), 300);
+  }
   const showHistory = moveHistory(seek);
   let evaluations = new WeakMap();
   let live,
@@ -1862,6 +1796,7 @@ async function startTwoDark() {
       state = frame;
       selectedFrom = preview = null;
       render();
+      schedule();
     } catch (exception) {
       if (ticket === navigation) error(exception.message);
     }
@@ -1883,10 +1818,7 @@ async function startTwoDark() {
   function point(index) {
     const col = index % 5,
       row = Math.floor(index / 5);
-    return [
-      0.5 + (state.my_side === 1 ? col : 4 - col),
-      0.5 + (state.my_side === 1 ? 11 - row : row),
-    ];
+    return [0.5 + (viewer() === 1 ? col : 4 - col), 0.5 + (viewer() === 1 ? 11 - row : row)];
   }
 
   // 棋盘按本席旋转，按钮、棋格和候选箭头使用同一套坐标。
@@ -1940,14 +1872,23 @@ async function startTwoDark() {
       button.style.top = (y / 12) * 100 + "%";
       button.dataset.position = i;
       button.dataset.owner = cell.owner ?? -1;
-      button.dataset.concealed = cell.hidden;
+      const face = state.players
+        ? el("perspective").value === "public" ||
+          cell.owner === (viewer() === 1 ? 0 : 1) ||
+          cell.revealed
+          ? cell.face
+          : ""
+        : cell.hidden
+          ? ""
+          : cell.label;
+      button.dataset.concealed = cell.owner !== null && !face;
       button.dataset.moved = cell.moved;
       button.dataset.selected = i === selectedFrom;
       button.dataset.target =
         mode === "play" &&
         selectedFrom !== null &&
         state.legal_actions.includes(selectedFrom * 60 + i);
-      button.textContent = cell.hidden ? "" : cell.label;
+      button.textContent = face;
       button.title =
         cell.row +
         1 +
@@ -1957,7 +1898,7 @@ async function startTwoDark() {
         cell.terrain_name +
         " " +
         cell.owner_name +
-        cell.label;
+        (face || (cell.owner === null ? "" : "暗子"));
       button.setAttribute("aria-label", button.title);
       button.onclick = () => cellClick(i);
       return button;
@@ -2016,8 +1957,11 @@ async function startTwoDark() {
       if (analysisPosition !== position) return;
       if (!result.available) throw new Error(result.reason);
       evaluations.set(position, result);
-      const { win, draw, loss } = result.value;
-      showValue(sideName(position.my_side) + "胜率", [win, draw, loss]);
+      const value = result.value;
+      showValue(
+        sideName(position.my_side) + "胜率",
+        value ? [value.win, value.draw, value.loss] : null,
+      );
       suggestions = result.suggestions;
       el("policy").hidden = false;
       el("analysis-status").hidden = true;
@@ -2048,24 +1992,27 @@ async function startTwoDark() {
     if (observation !== analysisPosition) analyze(observation);
     el("edit-layout").hidden = !current || !state.setup_editable;
     el("edit-layout").textContent = editing ? "完成布阵" : "编辑布阵";
-    el("undo").hidden = !current || !state.ply;
+    el("undo").hidden = Boolean(state.players) || !current || !state.ply;
+    el("export-record").hidden = Boolean(state.players);
+    el("advance").hidden =
+      !current || state.done || !state.players || state.players.some((p) => p.human);
     el("undo").disabled = busy;
-    el("board-hint").hidden = false;
-    el("board-hint").textContent = editing
-      ? "点选两枚己方棋子交换位置"
-      : !current
-        ? "回看"
-        : state.done
-          ? state.winner
-            ? sideName(state.winner) + "胜"
-            : "和棋"
-          : state.my_side === state.current_player
-            ? "轮到你"
-            : "记录对手走法";
-    el("team-a").textContent = state.my_side === 1 ? "我方" : "对手";
-    el("team-b").textContent = state.my_side === -1 ? "我方" : "对手";
+    el("board-hint").hidden = current && !state.done;
+    el("board-hint").textContent = !current
+      ? "回看"
+      : state.winner
+        ? sideName(state.winner) + "胜"
+        : "和棋";
+    const names = state.players?.map((p) =>
+      p.human ? "真人" : (config.two_models.find((m) => m.id === p.model)?.label ?? "随机策略"),
+    );
+    el("team-a").textContent = names?.[0] ?? (state.my_side === 1 ? "我方" : "对手");
+    el("team-b").textContent = names?.[1] ?? (state.my_side === -1 ? "我方" : "对手");
     el("mySide").value = live.my_side;
-    el("two-layout").value = live.my_setup;
+    const layout = el("two-layout");
+    if (layout.dataset.initial !== live.my_setup) {
+      layout.value = layout.dataset.initial = live.my_setup;
+    }
     showHistory(live, live.ply, state.ply, (ply) => {
       if (!ply) return ["开局"];
       const event = live.history[ply - 1];
@@ -2076,12 +2023,11 @@ async function startTwoDark() {
 
   async function cellClick(position) {
     error("");
-    if (state !== live || state.done || busy) return;
+    if (state !== live || state.done || busy || !humanTurn()) return;
     if (mode === "setup") {
       const cell = state.cells[position];
       const myOwner = state.my_side === 1 ? 0 : 1;
       if (cell.owner !== myOwner || cell.type === null) {
-        error("布阵模式只能选择己方棋子。");
         return;
       }
       if (selectedFrom === null || selectedFrom === position) {
@@ -2104,7 +2050,6 @@ async function startTwoDark() {
       const currentOwner = state.current_player === 1 ? 0 : 1;
       const manualOpponent = state.current_player !== state.my_side && cell.owner === currentOwner;
       if (!cell.legal_source && !manualOpponent) {
-        error("请选择当前行动方的一枚可移动棋子。");
         return;
       }
       selectedFrom = position;
@@ -2126,6 +2071,10 @@ async function startTwoDark() {
           ? "雷是固定棋子，不能行棋。布阵阶段只能在最后两排交换。"
           : "这个终点不是合法动作。",
       );
+      return;
+    }
+    if (gameId) {
+      await change("move", { action: selectedFrom * 60 + position, ply: state.ply });
       return;
     }
     pending = { from: selectedFrom, to: position };
@@ -2186,7 +2135,7 @@ async function startTwoDark() {
     selectedFrom = null;
     render();
   };
-  el("new-game").onclick = () => el("setup").showModal();
+  el("advance").onclick = () => change("advance", { ply: live.ply });
   el("combat-dialog").onclose = () => {
     pending = selectedFrom = null;
     render();
@@ -2200,15 +2149,17 @@ async function startTwoDark() {
     try {
       await mutate(op, options);
       mode = "play";
-      el("setup").close();
       render();
+      schedule();
     } catch (exception) {
       error(exception.message);
-      el("setup").close();
     }
   }
   el("undo").onclick = () => change("undo");
-  el("mySide").onchange = () => change("set-side", { my_side: +el("mySide").value });
+  el("mySide").onchange = async () => {
+    await change("set-side", { my_side: +el("mySide").value });
+    configureView();
+  };
   el("newButton").onclick = () =>
     change("new", {
       my_side: live.my_side,
@@ -2245,24 +2196,88 @@ async function startTwoDark() {
   const size = localStorage.getItem("deepjunqi-ui-scale") || "100";
   el("displayScale").value = size + "%";
   el("displayScale").onchange();
+  function configureView() {
+    const select = el("perspective");
+    for (const option of select.options) {
+      const seat = option.value === "0" ? 1 : option.value === "1" ? -1 : 0;
+      if (seat) option.textContent = sideName(seat);
+      option.disabled = option.hidden = state.players
+        ? !seat && !["actor", "public"].includes(option.value)
+        : seat !== state.my_side;
+    }
+    if (select.selectedOptions[0]?.disabled)
+      select.value = state.players ? "actor" : state.my_side === 1 ? "0" : "1";
+    el("perspective-label").hidden = false;
+  }
+  async function enterGame(newGame) {
+    if (busy) return;
+    busy = true;
+    clearTimeout(timer);
+    ++navigation;
+    try {
+      const external = el("setup-mode").value === "external";
+      const next = external
+        ? await manual("position")
+        : newGame || !lastLiveId
+          ? await manual("live", { players: players.values() })
+          : await manual(lastLiveId + "/position");
+      gameId = external ? "" : next.id || lastLiveId;
+      if (gameId) lastLiveId = gameId;
+      live = state = next;
+      mode = "play";
+      selectedFrom = preview = pending = null;
+      el("players").hidden = external;
+      el("my-side-label").hidden = !external;
+      el("two-record-settings").hidden = !external;
+      el("two-model-label").hidden = !external || !config.two_models.length;
+      el("two-start").hidden = external;
+      configureView();
+      render();
+    } catch (exception) {
+      el("setup-mode").value = gameId ? "live" : "external";
+      error(exception.message);
+    } finally {
+      busy = false;
+      if (live) schedule();
+    }
+  }
   try {
-    live = state = await api("position");
+    config = await request("/api/config");
+    players = playerSettings(
+      ["红", "黑"],
+      [...config.two_models, { id: "random", label: "随机策略" }],
+    );
     el("team-a-name").textContent = "红方";
     el("team-b-name").textContent = "黑方";
-    el("new-game").disabled = false;
-    render();
-    const config = await request("/api/config");
     const models = el("two-model");
-    function addOption(model) {
-      models.add(new Option(model.label, model.id));
-      el("two-model-label").hidden = false;
-    }
-    config.two_models.forEach(addOption);
+    for (const model of config.two_models) models.add(new Option(model.label, model.id));
     models.value = config.two_model ?? "";
+    el("two-start").onclick = () => enterGame(true);
+    el("setup-mode").onchange = () => enterGame(false);
+    el("perspective").onchange = () => {
+      selectedFrom = preview = null;
+      render();
+    };
+    await enterGame(true);
+    bindPieceDrag(
+      (src) =>
+        !busy &&
+        live === state &&
+        !state.done &&
+        humanTurn() &&
+        (mode === "setup"
+          ? state.cells[src].owner === (state.my_side === 1 ? 0 : 1)
+          : state.cells[src].legal_source ||
+            (!gameId && state.cells[src].owner === (state.current_player === 1 ? 0 : 1))),
+      (src) => {
+        selectedFrom = src;
+        drawBoard();
+      },
+      (_, dst) => cellClick(dst),
+    );
     function useModel(id) {
-      models.value = id;
-      config.two_model = id;
-      // 保持选中的历史步，按新权重重算当前局面。
+      models.value = config.two_model = id;
+      if (gameId) return;
       evaluations = new WeakMap();
       const latest = { ...live, model_error: null };
       state = state === live ? latest : { ...state, model_error: null };
@@ -2270,14 +2285,16 @@ async function startTwoDark() {
       render();
     }
     bindModelPicker((model) => {
-      addOption(model);
+      players.add(model);
+      config.two_models.push(model);
+      models.add(new Option(model.label, model.id));
+      el("two-model-label").hidden = Boolean(gameId);
       useModel(model.id);
     });
     models.onchange = async () => {
-      const id = models.value;
       try {
-        await api("select-model", { model: id });
-        useModel(id);
+        await manual("select-model", { model: models.value });
+        useModel(models.value);
       } catch (exception) {
         models.value = config.two_model;
         error(exception.message);
