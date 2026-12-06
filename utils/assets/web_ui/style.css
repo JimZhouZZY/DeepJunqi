@@ -523,6 +523,11 @@ h3 {
   display: grid;
   gap: 4px;
 }
+.policy-move,
+.analysis button,
+.history > [data-ply] {
+  user-select: none;
+}
 .policy-move {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

@@ -1306,6 +1306,14 @@ class TwoDarkSession:
       if operation == "position":
         return position.state()
       return position.suggest(data.get("count", 4))
+    if operation == "restart":
+      # 第一步落子前的快照包含双方手动编辑过的布阵。
+      with self.lock:
+        if self.snapshots:
+          self._restore(self.snapshots[0])
+          self.snapshots.clear()
+          self._save_session()
+        return self.state()
     if operation == "new":
       self.reset(
         seed=data.get("seed"),

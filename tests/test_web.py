@@ -191,6 +191,23 @@ class ScenarioTests(unittest.TestCase):
 
 
 class TwoDarkWorkbenchTests(unittest.TestCase):
+  def test_manual_restart_restores_the_opening_and_discards_previous_moves(self):
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      board = game.board.copy()
+      source, target = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      game.commit(source, target, 0)
+      self.assertEqual(game.request("restart", {}), opening)
+      self.assertEqual(game.board, board)
+      self.assertEqual(game.request("restart", {}), opening)
+      with self.assertRaises(ValueError):
+        game.undo()
+
   def test_live_reuses_both_setups_after_changing_seats(self):
     app = Workbench([])
     seats = [{"human": True}] * 2

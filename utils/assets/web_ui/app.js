@@ -28,8 +28,9 @@ function renderMatchButton(disabled, done = false) {
   start.disabled = disabled;
   start.hidden = el("setup-mode").value === "scenario";
   const refresh = el("refresh-layout");
+  refresh.textContent = started ? "重新对局" : "刷新布局";
   refresh.hidden = start.hidden;
-  refresh.disabled = disabled || active;
+  refresh.disabled = disabled;
   for (const field of document.querySelectorAll(
     "#setup-mode, #players select, #first-seat, #direction, #temperature, #seat, #mySide",
   )) {
@@ -1360,6 +1361,7 @@ async function startFourDark() {
   }
 
   async function apply(path, data = {}) {
+    if (startingGame) return;
     const undo = path === "undo";
     const amend = path === "amend";
     if (!playing || review || !isLive() || busy || (current.done && !undo && !amend)) return;
@@ -1729,16 +1731,20 @@ async function startFourDark() {
   });
   el("refresh-layout").onclick = async () => {
     if (el("refresh-layout").disabled) return;
+    const refresh = !started;
     startingGame = true;
+    clearTimeout(timer);
+    closeMoveReport();
     renderStartButton();
     try {
-      if (el("setup-mode").value === "external") await loadFormation();
-      await createGame(openingOptions(), false, true);
+      if (refresh && el("setup-mode").value === "external") await loadFormation();
+      await createGame(openingOptions(), false, refresh);
     } catch (exception) {
       console.warn(exception);
     } finally {
       startingGame = false;
       renderStartButton();
+      schedule();
     }
   };
   el("setup-form").addEventListener("submit", async (event) => {
@@ -2435,7 +2441,7 @@ async function startTwoDark() {
     setDefaultView(state.players ? preferredView(state.players) : state.my_side === 1 ? "0" : "1");
     el("perspective-label").hidden = false;
   }
-  async function enterGame(start = false, refresh = false) {
+  async function enterGame(start = false, opening = "keep") {
     if (busy) return;
     busy = true;
     renderMatchButton(true);
@@ -2447,22 +2453,20 @@ async function startTwoDark() {
       let next;
       if (external) {
         const layout = el("two-layout").value.trim();
-        if (refresh || (start && live?.done)) {
+        if (opening === "restart" || (start && live?.done)) {
+          next = await manual("restart");
+        } else if (opening === "refresh") {
           const side = live?.my_side ?? 1;
-          const setup = {
-            my_side: side,
-            seed: refresh ? Math.floor(Math.random() * 1e9) : live.seed,
-          };
-          if (!refresh || (layout && layout !== live?.my_setup)) {
-            setup[side === 1 ? "red_setup" : "black_setup"] = refresh ? layout : live.my_setup;
-          }
+          const setup = { my_side: side, seed: Math.floor(Math.random() * 1e9) };
+          if (layout && layout !== live?.my_setup)
+            setup[side === 1 ? "red_setup" : "black_setup"] = layout;
           next = await manual("new", setup);
         } else {
           next = await manual("position");
         }
-      } else if (start || refresh || !lastLiveId) {
+      } else if (start || opening !== "keep" || !lastLiveId) {
         const options = { players: players.values() };
-        if (!refresh && lastLiveId) options.opening_id = lastLiveId;
+        if (opening !== "refresh" && lastLiveId) options.opening_id = lastLiveId;
         next = await manual("live", options);
       } else {
         next = await manual(lastLiveId + "/position");
@@ -2516,7 +2520,7 @@ async function startTwoDark() {
       render();
       schedule();
     };
-    el("refresh-layout").onclick = () => enterGame(false, true);
+    el("refresh-layout").onclick = () => enterGame(false, started ? "restart" : "refresh");
     el("setup-mode").onchange = () => enterGame(false);
     el("perspective").onchange = () => {
       analysisPosition = undefined;
