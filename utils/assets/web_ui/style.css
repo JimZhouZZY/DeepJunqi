@@ -331,8 +331,7 @@ main.shell {
   align-items: center;
   gap: 10px;
 }
-.board-controls button,
-#board-hint {
+.board-controls button {
   margin-top: 6px;
 }
 .board-overlay {
@@ -408,7 +407,8 @@ main.shell {
   gap: 8px;
   margin-bottom: 10px;
 }
-h2 {
+h2,
+#match-status {
   font-size: 15px;
   font-weight: 750;
 }

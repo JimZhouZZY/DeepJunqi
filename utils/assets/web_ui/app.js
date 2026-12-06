@@ -21,6 +21,10 @@ let started = false;
 let analysisEnabled = true;
 let turnTimer;
 
+function showMatchStatus(done, turn, winner) {
+  el("match-status").textContent = done ? (winner ? winner + "胜利" : "和棋") : turn + "行棋";
+}
+
 // 每次落子完成后，由新局面的行棋席决定是否继续自动推进。
 function scheduleModelTurn(ready, player, advance) {
   clearTimeout(turnTimer);
@@ -791,12 +795,6 @@ async function startFourDark() {
     const external = current.mode === "external";
     const playerTurn = canMove();
     const turn = frame.turn;
-    const endLabel =
-      frame.terminal_reason === "LENGTH_LIMIT"
-        ? "和棋"
-        : frame.winner >= 0
-          ? teams[frame.winner] + "队胜"
-          : "和棋";
     document.documentElement.style.setProperty("--actor-color", seatColors[turn] ?? "#7c7569");
     const pass = el("pass");
     const remaining = frame.pass_remaining?.[turn] ?? 0;
@@ -828,8 +826,6 @@ async function startFourDark() {
       : "补录终局";
     el("supplement-flag").disabled = el("supplement-result").disabled = busy;
     el("move-overlay").disabled = false;
-    el("board-hint").hidden = !frame.done;
-    el("board-hint").textContent = frame.done ? endLabel : "";
   }
 
   function nonMoveLabel(frame, actor) {
@@ -874,7 +870,13 @@ async function startFourDark() {
   }
 
   function renderMatchup() {
-    el("matchup").hidden = Boolean(review);
+    const frame = frames[viewedPly];
+    showMatchStatus(
+      frame.done,
+      seats[frame.turn] + "方",
+      frame.winner >= 0 ? teams[frame.winner] + "队" : null,
+    );
+    el("match-teams").hidden = Boolean(review);
     el("scenario-panel").hidden = !review;
     const external = current.mode === "external";
     el("match-title").textContent = external ? "本席分析模型" : "对阵";
@@ -959,8 +961,7 @@ async function startFourDark() {
     const status = el("analysis-status");
     if (frame.done) {
       const last = analyses.get(viewedPly - 1);
-      status.hidden = false;
-      status.textContent = frame.winner >= 0 ? teams[frame.winner] + "队胜" : "和棋";
+      status.hidden = true;
       el("policy").hidden = true;
       el("analysis-seat").textContent = "";
       el("scenario-model-label").hidden = true;
@@ -2142,9 +2143,7 @@ async function startTwoDark() {
     el("analysis-status").hidden = false;
     const model = config.two_model;
     if (position?.done) {
-      el("analysis-status").textContent = position.winner
-        ? sideName(position.winner) + "胜"
-        : "和棋";
+      el("analysis-status").hidden = true;
       const actor = position.history.at(-1)?.actor;
       if (!actor || (!position.players && actor !== position.my_side)) return;
       // 终局没有下一手，只展示最后一手落子前的估计。
@@ -2221,12 +2220,11 @@ async function startTwoDark() {
     el("undo").hidden = !playing || Boolean(state.players) || !current || !state.ply;
     el("export-record").hidden = Boolean(state.players);
     el("undo").disabled = busy;
-    el("board-hint").hidden = !state.done;
-    el("board-hint").textContent = state.done
-      ? state.winner
-        ? sideName(state.winner) + "胜"
-        : "和棋"
-      : "";
+    showMatchStatus(
+      state.done,
+      sideName(state.current_player),
+      state.winner ? sideName(state.winner) : null,
+    );
     const players = state.players?.map((p) =>
       p.human
         ? "真人"

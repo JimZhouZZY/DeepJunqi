@@ -217,7 +217,6 @@
                 <button id="supplement-flag" type="button" hidden>补录亮旗</button>
                 <button id="supplement-result" type="button" hidden>补录退场或终局</button>
               </div>
-              <p id="board-hint" class="muted" hidden></p>
             </div>
           </div>
         </section>
@@ -225,8 +224,9 @@
           <section id="matchup" class="panel section matchup" aria-labelledby="match-title">
             <div class="section-head">
               <h2 id="match-title">对阵</h2>
+              <span id="match-status" role="status"></span>
             </div>
-            <div class="team-row">
+            <div class="team-row" id="match-teams">
               <div class="team" id="team-a-display">
                 <span
                   ><span class="seat-dots" aria-hidden="true"
