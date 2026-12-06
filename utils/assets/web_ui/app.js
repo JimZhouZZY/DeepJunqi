@@ -21,8 +21,20 @@ let started = false;
 let analysisEnabled = true;
 let turnTimer;
 
-function showMatchStatus(done, turn, winner) {
-  el("match-status").textContent = done ? (winner ? winner + "胜利" : "和棋") : turn + "行棋";
+function showMatchStatus(done, seats, names, colors) {
+  const status = el("match-status");
+  status.style.color = colors[seats[0]] ?? "var(--muted)";
+  if (!seats.length) {
+    status.textContent = "和棋";
+    return;
+  }
+  const labels = seats.map((seat) => {
+    const label = span(names[seat]);
+    label.style.color = colors[seat];
+    return label;
+  });
+  const side = seats.length === 2 ? "队" : "方";
+  status.replaceChildren(...labels, side + (done ? "胜利" : "行棋"));
 }
 
 // 每次落子完成后，由新局面的行棋席决定是否继续自动推进。
@@ -113,7 +125,11 @@ async function startFourDark() {
   const seats = ["橙", "蓝", "绿", "紫"];
   const terrain = ["兵站", "行营", "大本营", "中央铁路"];
   const outcomes = ["移子", "进攻方存活", "防守方存活", "双亡"];
-  const teams = ["橙绿", "紫蓝"];
+  const teamSeats = [
+    [0, 2],
+    [3, 1],
+  ];
+  const teams = teamSeats.map((members) => members.map((seat) => seats[seat]).join(""));
   const defaultSeat = 0;
   const theme = getComputedStyle(document.documentElement);
   const seatColors = seats.map((_, seat) => theme.getPropertyValue("--seat-" + seat).trim());
@@ -873,8 +889,9 @@ async function startFourDark() {
     const frame = frames[viewedPly];
     showMatchStatus(
       frame.done,
-      seats[frame.turn] + "方",
-      frame.winner >= 0 ? teams[frame.winner] + "队" : null,
+      frame.done ? (teamSeats[frame.winner] ?? []) : [frame.turn],
+      seats,
+      seatColors,
     );
     el("match-teams").hidden = Boolean(review);
     el("scenario-panel").hidden = !review;
@@ -884,16 +901,12 @@ async function startFourDark() {
     el("team-b-display").hidden = external && current.seat % 2 !== 1;
     if (review) return;
     for (const [id, team, seatsOnTeam] of [
-      ["team-a", current.north_south, [0, 2]],
-      ["team-b", current.east_west, [1, 3]],
+      ["team-a", current.north_south, teamSeats[0]],
+      ["team-b", current.east_west, teamSeats[1]],
     ]) {
       el(id).textContent = current.players
         ? seatsOnTeam
-            .map((s) =>
-              current.players[s].human
-                ? seats[s] + " · 真人"
-                : modelLabel(current.players[s].model),
-            )
+            .map((s) => (current.players[s].human ? "真人" : modelLabel(current.players[s].model)))
             .join(" / ")
         : modelLabel(team);
     }
@@ -1915,7 +1928,9 @@ async function startFourDark() {
 async function startTwoDark() {
   const theme = getComputedStyle(document.documentElement);
   const seatColors = [0, 1].map((seat) => theme.getPropertyValue("--seat-" + seat).trim());
-  const sideName = (side) => (side === 1 ? "红方" : "黑方");
+  const sideNames = ["红", "黑"];
+  const sideIndex = (side) => (side === 1 ? 0 : 1);
+  const sideName = (side) => sideNames[sideIndex(side)] + "方";
   let gameId = "",
     liveOpening,
     players,
@@ -2220,11 +2235,8 @@ async function startTwoDark() {
     el("undo").hidden = !playing || Boolean(state.players) || !current || !state.ply;
     el("export-record").hidden = Boolean(state.players);
     el("undo").disabled = busy;
-    showMatchStatus(
-      state.done,
-      sideName(state.current_player),
-      state.winner ? sideName(state.winner) : null,
-    );
+    const side = state.done ? state.winner : state.current_player;
+    showMatchStatus(state.done, side ? [sideIndex(side)] : [], sideNames, seatColors);
     const players = state.players?.map((p) =>
       p.human
         ? "真人"
