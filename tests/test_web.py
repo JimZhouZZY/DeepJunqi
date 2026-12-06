@@ -278,6 +278,21 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
       self.assertEqual(app.two_dark_request("position", {})["history"], live["history"])
       self.assertEqual(app.config["models"], [first])
 
+      game = app.two_dark_request("live", {"players": [{"human": True}] * 2})
+      route = game["id"] + "/"
+      prediction = app.two_dark_request(route + "suggest", {"model": second["id"], "ply": 0})
+      self.assertIsNotNone(prediction["value"])
+      self.assertIsNone(app.two_games[game["id"]].policy)
+      move = {"action": game["legal_actions"][0], "ply": 0}
+      app.two_dark_request(route + "move", move)
+      self.assertEqual(
+        app.two_dark_request(route + "suggest", {"model": second["id"], "ply": 0}), prediction
+      )
+      with self.assertRaises(RequestError):
+        app.two_dark_request(route + "move", move)
+      with self.assertRaises(RequestError):
+        app.two_dark_request("commit", {"from": source, "to": target, "result": 0, "ply": 0})
+
       for ruleset, wrong in (("two-dark-v1", four), ("four-dark-v1", two)):
         wrong.seek(0)
         with self.assertRaises(RequestError):
@@ -338,6 +353,23 @@ class WebTests(unittest.TestCase):
         state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
       else:
         state = self.app.update(session.id, "advance", {"ply": ply})
+
+  def test_human_analysis_can_revisit_final_move_without_changing_the_board(self):
+    players = [{"human": True}] * SEATS
+    opening = self.app.create({"mode": "live", "players": players, "seat": 0})
+    session = self.app.get(opening["id"])
+    session.max_plies = 1
+    query = {"ply": 0, "model": "model-1"}
+    before = self.app.update(session.id, "analysis", query)
+    move = {"ply": 0, "action": opening["legal"][0]}
+    final = self.app.update(session.id, "move", move)
+    self.assertTrue(final["done"])
+    self.assertIsNotNone(before["value"])
+    self.assertEqual(self.app.update(session.id, "analysis", query), before)
+    for ply in (0, 1):
+      with self.assertRaises(RequestError):
+        self.app.update(session.id, "move", {**move, "ply": ply})
+    self.assertEqual(session.state(), final)
 
   def test_strong_policy_supports_analysis_and_play_without_network_values(self):
     app = Workbench([("strong", "强启发式", make_policy("strong")), ("random", "随机策略", None)])

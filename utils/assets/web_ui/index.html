@@ -30,7 +30,8 @@
                 <option value="scenario" hidden disabled>局面复盘</option>
               </select></label
             >
-            <button id="load-model" type="button" disabled>添加模型</button>
+            <ul id="loaded-models" aria-label="已添加的模型" hidden></ul>
+            <button id="load-model" class="primary" type="button" disabled>添加模型</button>
             <input id="model-file" type="file" multiple accept=".pt,.pth,.ckpt" hidden />
             <div id="players"></div>
             <label class="four-only" id="external-model-label" hidden
@@ -125,6 +126,12 @@
             <div class="two-only settings-fields">
               <div id="two-record-settings" hidden>
                 <div class="settings-fields">
+                  <label class="muted perspective" id="my-side-label"
+                    >我方席位<select id="mySide">
+                      <option value="1">红方</option>
+                      <option value="-1">黑方</option>
+                    </select></label
+                  >
                   <label
                     >己方布阵（红方相对坐标，25 或 30 格）<textarea id="two-layout"></textarea>
                   </label>
@@ -137,21 +144,6 @@
               <button type="button" class="primary" id="two-start" disabled>开始对局</button>
             </div>
             <div class="board-overlay">
-              <label class="two-only muted perspective" id="my-side-label"
-                >我方席位<select id="mySide">
-                  <option value="1">红方</option>
-                  <option value="-1">黑方</option>
-                </select></label
-              >
-              <label class="two-only muted perspective"
-                >棋盘大小<select id="displayScale">
-                  <option>90%</option>
-                  <option selected>100%</option>
-                  <option>110%</option>
-                  <option>125%</option>
-                  <option>140%</option>
-                </select></label
-              >
               <label id="perspective-label" class="muted perspective" hidden
                 >视角
                 <select id="perspective" aria-label="棋盘视角">

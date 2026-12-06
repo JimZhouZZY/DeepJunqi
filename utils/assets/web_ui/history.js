@@ -21,10 +21,17 @@ export function bindHistory(list, select) {
   });
 
   let wheel = 0;
-  list.addEventListener(
+  document.addEventListener(
     "wheel",
     (event) => {
-      if (event.ctrlKey || !event.deltaY || list.childElementCount < 2) return;
+      if (
+        event.ctrlKey ||
+        !event.deltaY ||
+        list.childElementCount < 2 ||
+        document.querySelector("dialog[open]") ||
+        event.target.closest?.("select, input, textarea, [contenteditable=true], #loaded-models")
+      )
+        return;
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? list.clientHeight : 1;
       const delta = event.deltaY * unit;
       if (Math.sign(delta) !== Math.sign(wheel)) wheel = 0;
@@ -32,7 +39,10 @@ export function bindHistory(list, select) {
       event.preventDefault();
       if (Math.abs(wheel) >= 40) {
         const active = current();
-        choose(wheel > 0 ? active?.nextElementSibling : active?.previousElementSibling);
+        if (active) {
+          const ply = Number(active.dataset.ply) + Math.sign(wheel);
+          choose(list.querySelector(`[data-ply="${ply}"]`));
+        }
         wheel = 0;
       }
     },

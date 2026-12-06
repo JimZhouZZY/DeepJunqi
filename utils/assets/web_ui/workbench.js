@@ -32,10 +32,19 @@ export async function request(path, body) {
   return payload;
 }
 
-export function bindModelPicker(onLoad) {
+export function bindModelPicker(models, onLoad) {
   const button = el("load-model");
   const input = el("model-file");
   const ruleset = document.documentElement.dataset.ruleset + "-v1";
+  const list = el("loaded-models");
+  function listModel({ id, label }) {
+    if (id === "strong" || id === "random") return;
+    const item = document.createElement("li");
+    item.textContent = label;
+    list.append(item);
+    list.hidden = false;
+  }
+  models.forEach(listModel);
   button.disabled = false;
   button.onclick = () => input.click();
   input.onchange = async () => {
@@ -49,6 +58,7 @@ export function bindModelPicker(onLoad) {
         try {
           const query = new URLSearchParams({ name: file.name });
           const model = await request("/api/models/" + ruleset + "?" + query, file);
+          listModel(model);
           onLoad(model);
         } catch (exception) {
           // 单个文件不适用时，继续载入同批的其他模型。

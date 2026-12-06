@@ -1306,6 +1306,8 @@ class TwoDarkSession:
     if operation == "set-side":
       return self.set_side(data["my_side"])
     if operation == "commit":
+      if data.get("ply", len(self.history)) != len(self.history):
+        raise ValueError("棋局已更新。")
       return self.commit(
         data["from"],
         data["to"],
@@ -1447,7 +1449,16 @@ class TwoDarkLiveSession(TwoDarkSession):
     ply = data.get("ply", len(self.history))
     if operation in ("position", "suggest"):
       frame = self.at_ply(ply)
-      return frame.state() if operation == "position" else frame.suggest(data.get("count", 10))
+      if operation == "position":
+        return frame.state()
+      observer = data.get("model")
+      if observer is not None and frame.players[side_index(frame.current_player)]["human"]:
+        if not isinstance(observer, str) or observer not in self.policies:
+          raise ValueError("找不到分析模型。")
+        # 分析只读取当前行动席的观测，真人仍保留全部执棋权。
+        frame = copy.copy(frame)
+        frame.policy = self.policies[observer]
+      return frame.suggest(data.get("count", 10))
     if ply != len(self.history) or self.done:
       raise ValueError("棋局已更新。")
     human = self.players[side_index(self.current_player)]["human"]
@@ -1732,6 +1743,15 @@ class Workbench:
     ply = data.get("ply")
     if type(ply) is not int:
       raise RequestError("步数必须是整数。")
+    if operation == "analysis" and 0 <= ply < game.ply:
+      # 只在回看缺少分析时重放到所选步，保持实战裁判和出招缓存独立。
+      if session.reported_opening:
+        game = session._replay_reports(session.reports[:ply])
+      else:
+        record = judge.record(game)
+        record["actions"] = record["actions"][:ply]
+        game = judge.replay(**record)
+      session = replace(session, game=game, decision=None)
     if ply != game.ply:
       raise RequestError("局面已经更新，请刷新后重试。", HTTPStatus.CONFLICT)
     external = session.mode == "external"
@@ -1834,6 +1854,11 @@ class Workbench:
       raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
 
     if operation == "analysis" and session.mode == "live" and human_turn:
+      observer = data.get("model")
+      if observer is not None:
+        if not isinstance(observer, str) or observer not in self.policies:
+          raise RequestError("找不到分析模型。")
+        return replace(session, decision=None).analysis(self.policies[observer])
       return {"available": False, "seat": game.turn, "moves": [], "value": None}
     policy = self.policies[session.teams[game.turn % len(session.teams)]]
     if operation == "advance":

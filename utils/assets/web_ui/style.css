@@ -96,7 +96,7 @@ button:disabled {
 }
 [data-ruleset="two-dark"] .four-only,
 [data-ruleset="four-dark"] .two-only {
-  display: none;
+  display: none !important;
 }
 button,
 select {
@@ -762,7 +762,7 @@ dialog::backdrop {
   --seat-1: #394853;
 }
 [data-ruleset="two-dark"] .board {
-  max-width: min(100%, calc(var(--board-scale, 1) * max(330px, 56dvh)));
+  max-width: min(100%, max(330px, 56dvh));
   aspect-ratio: 5 / 7.8;
 }
 [data-ruleset="two-dark"] .cell {
@@ -841,11 +841,22 @@ dialog::backdrop {
   cursor: pointer;
   text-overflow: ellipsis;
 }
-.settings select:is(:hover, :focus-visible),
-#load-model:is(:hover, :focus-visible):enabled {
+.settings select:is(:hover, :focus-visible) {
   border-color: var(--teal);
   color: var(--green);
   box-shadow: 0 0 0 2px var(--green-pale);
+}
+#loaded-models {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 9rem;
+  overflow-y: auto;
+}
+#loaded-models li {
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
 }
 #load-model::before {
   content: "+";
