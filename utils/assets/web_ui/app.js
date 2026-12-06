@@ -3,6 +3,7 @@ import {
   span,
   policyPercent,
   request,
+  openLiveGame,
   error,
   moveHistory,
   showValue,
@@ -141,7 +142,7 @@ async function startFourDark() {
   let formationSource = -1;
   let formationRequest = null;
   let startingGame = false;
-  let liveOpeningId;
+  let liveOpening;
   let openingRequest = 0;
   let reportAnchor = -1;
   let reportFlagCells = [];
@@ -1642,15 +1643,15 @@ async function startFourDark() {
   }
 
   async function createGame(options, start = false, refresh = false) {
-    const reuse = options.mode === "live" && liveOpeningId && !refresh;
     const ticket = ++openingRequest;
-    const state = await request(
-      reuse ? "/api/games/" + liveOpeningId + "/restart" : "/api/games",
-      options,
-    );
+    const opening =
+      options.mode === "live"
+        ? await openLiveGame("/api/games", options, refresh ? null : liveOpening, current)
+        : null;
+    const state = opening ? opening.state : await request("/api/games", options);
     if (ticket !== openingRequest) return;
     playing = started = start;
-    if (options.mode === "live") liveOpeningId = state.id;
+    if (opening) liveOpening = opening;
     review = null;
     current = state;
     frames = [state];
@@ -1915,7 +1916,7 @@ async function startTwoDark() {
   const seatColors = [0, 1].map((seat) => theme.getPropertyValue("--seat-" + seat).trim());
   const sideName = (side) => (side === 1 ? "红方" : "黑方");
   let gameId = "",
-    lastLiveId = "",
+    liveOpening,
     players,
     config;
   const manual = (op, data = {}) => request("/api/two-dark/" + op, data);
@@ -2459,17 +2460,19 @@ async function startTwoDark() {
         } else {
           next = await manual("position");
         }
-      } else if (start || opening !== "keep" || !lastLiveId) {
-        const reuse = opening !== "refresh" && lastLiveId;
-        next = await manual(reuse ? lastLiveId + "/restart" : "live", {
-          players: players.values(),
-        });
+      } else if (start || opening !== "keep" || !liveOpening) {
+        liveOpening = await openLiveGame(
+          "/api/two-dark/live",
+          { players: players.values() },
+          opening === "refresh" ? null : liveOpening,
+          live,
+        );
+        next = liveOpening.state;
       } else {
-        next = await manual(lastLiveId + "/position");
+        next = await manual(liveOpening.state.id + "/position");
       }
       playing = started = start;
-      gameId = external ? "" : next.id || lastLiveId;
-      if (gameId) lastLiveId = gameId;
+      gameId = external ? "" : liveOpening.state.id;
       live = state = next;
       mode = "play";
       selectedFrom = preview = pending = null;

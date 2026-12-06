@@ -32,6 +32,25 @@ export async function request(path, body) {
   return payload;
 }
 
+export async function openLiveGame(path, options, previous, current) {
+  const settings = JSON.stringify(options);
+  // 预览本身就是裁判的第零步。同一盘尚未落子且配置相同时，直接在这盘棋上开始。
+  if (previous && previous.state === current && previous.settings === settings) return previous;
+
+  const state = await request(
+    path,
+    previous ? { ...options, opening_id: previous.state.id } : options,
+  );
+  const pieces = state.perspectives
+    ? state.perspectives.map((seat) => seat.kinds)
+    : state.cells.map((cell) => [cell.owner, cell.face]);
+  const setup = JSON.stringify(pieces);
+  // 早期服务会忽略 opening_id；保留当前棋局，避免把新抽出的阵误作原阵。
+  if (previous && setup !== previous.setup)
+    throw new Error("当前服务未沿用原布阵。请重启工作台服务后刷新页面。");
+  return { state, settings, setup };
+}
+
 export function bindModelPicker(models, onLoad) {
   const button = el("load-model");
   const input = el("model-file");
