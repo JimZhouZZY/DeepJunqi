@@ -89,14 +89,20 @@ function preferredView(players) {
 }
 
 function renderAnalysisControls(done) {
-  const visible = analysisEnabled && !done;
   const button = el("toggle-analysis");
-  button.hidden = done;
-  button.setAttribute("aria-expanded", String(visible));
+  button.setAttribute("aria-expanded", String(analysisEnabled));
   button.classList.toggle("primary", !analysisEnabled);
   button.textContent = analysisEnabled ? "关闭分析" : "显示分析";
-  el("analysis-panel").hidden = !visible;
-  el("move-overlay").closest("label").hidden = el("move-count-option").hidden = !visible;
+  el("analysis-panel").hidden = !analysisEnabled;
+  el("move-overlay").closest("label").hidden = el("move-count-option").hidden =
+    !analysisEnabled || done;
+  if (done) {
+    el("value-box").hidden = el("policy").hidden = el("scenario-model-label").hidden = true;
+    el("analysis-seat").textContent = "";
+    const status = el("analysis-status");
+    status.textContent = "已到达终局。";
+    status.hidden = false;
+  }
 }
 
 function bindAnalysisToggle(update) {
