@@ -88,17 +88,21 @@ function preferredView(players) {
   return seat >= 0 ? String(seat) : "actor";
 }
 
-function bindAnalysisToggle(update) {
+function renderAnalysisControls(done) {
+  const visible = analysisEnabled && !done;
   const button = el("toggle-analysis");
-  button.onclick = () => {
+  button.hidden = done;
+  button.setAttribute("aria-expanded", String(visible));
+  button.classList.toggle("primary", !analysisEnabled);
+  button.textContent = analysisEnabled ? "关闭分析" : "显示分析";
+  el("analysis-panel").hidden = !visible;
+  el("move-overlay").closest("label").hidden = el("move-count-option").hidden = !visible;
+}
+
+function bindAnalysisToggle(update) {
+  el("toggle-analysis").onclick = () => {
     analysisEnabled = !analysisEnabled;
-    el("analysis-panel").hidden = !analysisEnabled;
-    button.setAttribute("aria-expanded", String(analysisEnabled));
-    button.classList.toggle("primary", !analysisEnabled);
-    button.textContent = analysisEnabled ? "关闭分析" : "显示分析";
-    const overlay = el("move-overlay");
-    if (!analysisEnabled) overlay.checked = false;
-    overlay.closest("label").hidden = el("move-count-option").hidden = !analysisEnabled;
+    if (!analysisEnabled) el("move-overlay").checked = false;
     update();
   };
 }
@@ -969,29 +973,17 @@ async function startFourDark() {
   }
 
   function renderAnalysis() {
-    if (!analysisEnabled) return;
     const frame = frames[viewedPly];
-    const result = analyses.get(viewedPly);
+    renderAnalysisControls(frame.done);
+    if (!analysisEnabled || frame.done) return;
+
+    const data = analyses.get(viewedPly);
     const status = el("analysis-status");
-    if (frame.done) {
-      const last = analyses.get(viewedPly - 1);
-      status.hidden = true;
-      el("policy").hidden = true;
-      el("analysis-seat").textContent = "";
-      el("scenario-model-label").hidden = true;
-      showValue(
-        last ? "终局前 · " + seats[last.seat] + "方估计" : "",
-        last?.value,
-        last?.expected_value,
-      );
-      return;
-    }
-    const data = result;
     const available = data && !data.error && data.available !== false;
     status.hidden = Boolean(available);
     el("analysis-seat").textContent = available
       ? seats[data.seat] + "方估计"
-      : review && !frame.done
+      : review
         ? seats[frame.turn] + "方"
         : "";
     el("scenario-model-label").hidden = !review;
@@ -1050,8 +1042,7 @@ async function startFourDark() {
   // 分析请求可能与落子并行，丢弃已经过时的异步响应。
   async function analyze() {
     if (!analysisEnabled) return;
-    // 终局沿用最后一手之前的模型估计，胜负由裁判提供。
-    const frame = frames[frames[viewedPly]?.done ? viewedPly - 1 : viewedPly];
+    const frame = frames[viewedPly];
     if (
       !frame ||
       frame.done ||
@@ -1077,7 +1068,7 @@ async function startFourDark() {
     if (current?.id !== id || frames[ply] !== frame || (model && model !== observer)) return;
     // Advancing and analyzing can overlap. Ignore a stale request rejected by the server.
     if (!result.error || activeReview || current.ply === ply) analyses.set(ply, result);
-    if (viewedPly === ply || (frames[viewedPly].done && viewedPly === ply + 1)) {
+    if (viewedPly === ply) {
       renderAnalysis();
       if (el("move-overlay").checked) renderBoard();
     }
@@ -2158,31 +2149,12 @@ async function startTwoDark() {
     analysisPosition = position;
     suggestions = [];
     preview = null;
+    if (position?.done) return;
+
     showValue("", null);
     el("policy").hidden = true;
     el("analysis-status").hidden = false;
     const model = config.two_model;
-    if (position?.done) {
-      el("analysis-status").hidden = true;
-      const actor = position.history.at(-1)?.actor;
-      if (!actor || (!position.players && actor !== position.my_side)) return;
-      // 终局没有下一手，只展示最后一手落子前的估计。
-      try {
-        const result = await api("suggest", { ply: position.ply - 1, count: 1, model });
-        if (
-          analysisEnabled &&
-          analysisPosition === position &&
-          model === config.two_model &&
-          result.value
-        ) {
-          const { win, draw, loss } = result.value;
-          showValue("终局前 · " + sideName(actor) + "估计", [win, draw, loss]);
-        }
-      } catch (exception) {
-        console.warn(exception);
-      }
-      return;
-    }
     const message = !position
       ? "完成布阵后查看。"
       : position.players?.[sideIndex(position.current_player)]?.human && !model
@@ -2234,6 +2206,7 @@ async function startTwoDark() {
     const editing = mode === "setup",
       current = state === live;
     const observation = editing ? null : state;
+    renderAnalysisControls(state.done);
     if (observation !== analysisPosition) analyze(observation);
     el("edit-layout").hidden = started || !current || !state.setup_editable;
     el("edit-layout").textContent = editing ? "完成布阵" : "编辑布阵";
