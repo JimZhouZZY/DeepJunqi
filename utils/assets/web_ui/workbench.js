@@ -76,6 +76,8 @@ export function bindModelPicker(models, onLoad) {
       for (const file of files) {
         try {
           const query = new URLSearchParams({ name: file.name });
+          if (ruleset === "two-dark-v1" && el("two-coordinate-format").value)
+            query.set("coordinate_format", el("two-coordinate-format").value);
           const model = await request("/api/models/" + ruleset + "?" + query, file);
           listModel(model);
           onLoad(model);

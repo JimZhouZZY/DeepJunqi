@@ -139,7 +139,7 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m junqi.move_tr
 python -m junqi.setup_train --ruleset two-dark-v1 --move-checkpoint runs/two-dark/latest.pt --output runs/two-dark/setup.pt --layout-bank runs/two-dark/layouts.npz --updates 1
 ```
 
-双暗还支持两条训练路径。`junqi.move_train --ruleset two-dark-v1 imitate` 用启发式教师预训练行棋网络；`junqi.joint_train` 用同一批自博弈对局学习布阵和行棋。[教师模仿与热启动](docs/two-dark-warm-start.md) · [联合训练与续训](docs/two-dark-handoff.md)
+双暗还支持两条训练路径。`junqi.move_train --ruleset two-dark-v1 imitate` 用启发式教师预训练行棋网络；`junqi.joint_train` 用同一批自博弈对局学习布阵和行棋，并在新局开始时更新所用阵型。联合训练默认限制两格反复走子，连续 100 手无战斗判和，并按终局剩余子数惩罚和局。[教师模仿与热启动](docs/two-dark-warm-start.md) · [联合训练与续训](docs/two-dark-handoff.md)
 
 ### 对战评估
 

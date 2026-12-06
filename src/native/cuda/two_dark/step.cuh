@@ -326,6 +326,15 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   const bool reveal_engineer =
     attacker == engineer && (game.known_engineer[source] ||
                              !can_move_to(game, board, attacker_seat, source, target, false));
+  if (game.repetition_mode == 1) {
+    auto &trail = game.trails[attacker_seat];
+    if (result == quiet || result == attacker_wins)
+      trail.record(source, target);
+    else
+      trail = {};
+    if (defender_seat != no_cell && result != defender_wins)
+      game.trails[defender_seat].forget(target);
+  }
   clear_piece(game, source);
   if (result == quiet || result == attacker_wins) {
     game.owner[target] = attacker_seat;
@@ -352,8 +361,10 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
   advance_turn(game, board, (attacker_seat + 1) % seats, event);
-  if (!game.done && (game.ply >= max_ply || game.quiet_plies >= quiet_limit ||
-                     repetition_count(game, state_key(game)) >= 3)) {
+  if (!game.done && (game.ply >= game.ply_limit ||
+                     (game.no_combat_limit > 0 && game.quiet_plies >= game.no_combat_limit) ||
+                     (game.repetition_mode == 0 &&
+                      repetition_count(game, state_key(game)) >= 3))) {
     game.done = 1;
     game.turn = no_cell;
     game.winner = -1;

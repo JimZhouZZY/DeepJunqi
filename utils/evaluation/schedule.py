@@ -282,6 +282,8 @@ def summarize(args: argparse.Namespace) -> None:
     )
     if fixed_score is None:
       raise RuntimeError(f"invalid fixed-reference evaluation file {args.fixed_eval}")
+  if args.fixed_primary and fixed_score is None:
+    raise ValueError("--fixed-primary requires --fixed-eval")
   total_steps = checkpoint["env_steps_total"]
   summary = {
     "target_update": target,
@@ -296,7 +298,7 @@ def summarize(args: argparse.Namespace) -> None:
     "overshoot_env_steps": max(0, total_steps - args.target_env_steps),
     "random_score_all": random_score,
     "reference_score_all": reference_score,
-    "combined_eval_score": combined,
+    "combined_eval_score": fixed_score if args.fixed_primary else combined,
     "checkpoint_sha256": checkpoint["sha256"],
     "evaluation_file": Path(args.eval).name,
   }
@@ -439,6 +441,9 @@ def main() -> None:
   p.add_argument("--target-env-steps", type=int, required=True)
   p.add_argument("--fixed-eval")
   p.add_argument("--fixed-reference-update", type=int)
+  p.add_argument(
+    "--fixed-primary", action="store_true", help="rank snapshots using the fixed opponent only"
+  )
   p.add_argument("--random-eval")
   p.set_defaults(function=summarize)
 

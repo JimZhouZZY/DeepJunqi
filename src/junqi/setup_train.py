@@ -517,6 +517,9 @@ def setup_loss(
   entropy_coef: float = 1.0,
   clip_range: float = 0.2,
   entropy_norm: float = 10.0,
+  *,
+  draw_penalty: float = 0.0,
+  draw_material_beta: float = 0.0,
 ):
   """沿同一阵型的放置次序计算策略、胜负价值与熵预测的损失。"""
   if len(outcomes) != len(samples.layouts):
@@ -529,6 +532,9 @@ def setup_loss(
   current_log_probs = torch.log_softmax(policy_logits.masked_fill(~legal, -torch.inf), dim=-1)
   selected_new = current_log_probs.gather(-1, layouts.unsqueeze(-1)).squeeze(-1)
   ratio = torch.exp(selected_new - selected_old)
+  remaining_pieces = None
+  if outcomes.ndim == 2:
+    outcomes, remaining_pieces = outcomes.unbind(dim=1)
   outcome_class = (outcomes + 1).long().clamp(0, 2)
   old_prob = torch.softmax(samples.outcome_logits.to(outcomes.device), dim=-1)
   old_scalar = old_prob[..., 2] - old_prob[..., 0]
@@ -541,6 +547,14 @@ def setup_loss(
     target[:, :-1] = old_prob[:, 1:]
   target_scalar = target[..., 2] - target[..., 0]
   scalar_delta = target_scalar - old_scalar
+  if draw_penalty or draw_material_beta:
+    draw_cost = torch.full_like(outcomes, draw_penalty)
+    if draw_material_beta:
+      if remaining_pieces is None:
+        raise ValueError("material draw penalty requires terminal piece counts")
+      initial_pieces = 2 * len(two_dark.DEPLOYMENT_CELLS)
+      draw_cost += draw_material_beta * remaining_pieces / initial_pieces
+    scalar_delta[:, -1] -= draw_cost * (outcome_class == 1)
   returns = torch.zeros_like(old_prob)
   advantages = torch.zeros_like(scalar_delta)
   next_returns = torch.zeros_like(old_prob[:, 0])

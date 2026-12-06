@@ -56,6 +56,13 @@ from .checkpoint import (
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
 from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
+from .two_dark_coordinates import (
+  BOARD_XY,
+  COORDINATE_FORMAT_KEY,
+  LEGACY_ZERO,
+  checkpoint_coordinate_format,
+  migrate_zero_coordinate_checkpoint,
+)
 
 INITIAL_PIECES = SEATS * LAYOUT_SIZE
 QUIET_LIMIT = 70
@@ -1641,6 +1648,8 @@ def parse_args(argv=None):
 @dataclass(frozen=True)
 class SegmentConfig:
   envs: int = 128
+  draw_penalty: float = 0.0
+  draw_material_beta: float = 0.0
   max_plies: int = 1000
   train_every_per_player: int = 101
   history_limit: int = 32
@@ -1730,7 +1739,18 @@ def _uniform_log_prior(legal, dtype):
   return -count.log().expand_as(legal)
 
 
-def _td_lambda_gae(outcomes, outcome_probs, trajectories, game_done, td_lambda, gae_lambda):
+def _td_lambda_gae(
+  outcomes,
+  outcome_probs,
+  trajectories,
+  game_done,
+  td_lambda,
+  gae_lambda,
+  *,
+  remaining_pieces=None,
+  draw_penalty=0.0,
+  draw_material_beta=0.0,
+):
   """按同一席位的轨迹分组，沿时间回推三分类 TD(λ) 目标和标量 GAE。"""
   if not torch.is_tensor(trajectories):
     trajectories = torch.as_tensor(trajectories, device=outcomes.device, dtype=torch.long)
@@ -1781,6 +1801,14 @@ def _td_lambda_gae(outcomes, outcome_probs, trajectories, game_done, td_lambda, 
   scalar_values = values_grid[..., 2] - values_grid[..., 0]
   scalar_targets = targets_grid[..., 2] - targets_grid[..., 0]
   scalar_delta = scalar_targets - scalar_values
+  if draw_penalty or draw_material_beta:
+    draw_cost = torch.full_like(sorted_outcomes, draw_penalty)
+    if draw_material_beta:
+      if remaining_pieces is None:
+        raise ValueError("material draw penalty requires terminal piece counts")
+      initial_pieces = 2 * len(judge.two_dark.DEPLOYMENT_CELLS)
+      draw_cost += draw_material_beta * remaining_pieces[order] / initial_pieces
+    scalar_delta[positions, trajectory_ids] -= draw_cost * (sorted_done & (sorted_outcomes == 0))
   has_next_grid = valid_grid & (
     torch.arange(max_length, device=outcomes.device)[:, None] + 1 < lengths[None, :]
   )
@@ -1813,19 +1841,21 @@ def _td_lambda_gae(outcomes, outcome_probs, trajectories, game_done, td_lambda, 
 
 def _select_advantage_rows(advantages, quantile, minimum, device):
   magnitudes = advantages.abs()
-  local_size = torch.tensor([len(magnitudes)], device=device, dtype=torch.int64)
-  dist.all_reduce(local_size, op=dist.ReduceOp.MAX)
-  max_size = int(local_size.item())
-  if max_size == 0:
+  values = magnitudes
+  if dist.is_initialized():
+    local_size = torch.tensor([len(magnitudes)], device=device, dtype=torch.int64)
+    dist.all_reduce(local_size, op=dist.ReduceOp.MAX)
+    max_size = int(local_size.item())
+    if max_size:
+      padded = torch.full((max_size,), -1.0, device=device)
+      padded[: len(magnitudes)] = magnitudes
+      gathered = [torch.empty_like(padded) for _ in range(dist.get_world_size())]
+      dist.all_gather(gathered, padded)
+      values = torch.cat(gathered)
+      values = values[values >= 0]
+  if not len(magnitudes):
     return torch.empty(0, device=device, dtype=torch.long)
-  padded = torch.full((max_size,), -1.0, device=device)
-  padded[: len(magnitudes)] = magnitudes
-  gathered = [torch.empty_like(padded) for _ in range(dist.get_world_size())]
-  dist.all_gather(gathered, padded)
-  if len(magnitudes) == 0:
-    return torch.empty(0, device=device, dtype=torch.long)
-  values = torch.cat(gathered)
-  threshold = torch.quantile(values[values >= 0], quantile)
+  threshold = torch.quantile(values, quantile)
   selected = torch.nonzero(
     magnitudes >= torch.maximum(threshold, magnitudes.new_tensor(minimum))
   ).flatten()
@@ -1953,7 +1983,8 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
     terminal_relative_rows = final_observation["global"][:0, 11].clone()
   final_global = final_observation["global"].clone()
   finished_games = final_global[:, 4] != 0
-  terminal_games = finished_games & (final_global[:, 5] >= 0)
+  terminal_games = started_active & finished_games & (final_global[:, 5] >= 0)
+  final_remaining = (final_observation["cells"][..., 1] >= 0).sum(dim=1)
   # 同一局可以跨越多个片段，只在它从进行中转为终局的片段计数。
   opponent_games = (opponent_team >= 0) & started_active & finished_games
   opponent_relative = torch.remainder(
@@ -1984,6 +2015,7 @@ def collect_segment(model, opponent_model, batch, config, device, first, opponen
       "groups": rollout_groups,
       "final_done": finished_games,
       "final_winner": final_global[:, 5].clone(),
+      "final_remaining": final_remaining,
       "update": update,
     },
     total_steps,
@@ -2036,7 +2068,37 @@ def join_segments(segments, final_global, update):
     "outcomes": terminal_outcomes(row_winners, terminal, relative_first),
     "update": update,
   }
+  if all("final_remaining" in segment for segment in segments):
+    remaining = torch.stack([segment["final_remaining"] for segment in segments])
+    episode_remaining = remaining.new_zeros(done.numel())
+    episode_remaining.scatter_reduce_(
+      0, episode_indices.flatten(), (remaining * done).flatten(), reduce="amax"
+    )
+    rollout["td_remaining_pieces"] = episode_remaining[trajectories // 2]
   return rollout
+
+
+def segment_loss_terms(
+  logits, outcome, legal, action, old_logprob, advantage, target, behavior, config
+):
+  valid = legal >= 0
+  logged = logits.float().masked_fill(~valid, -1e9).log_softmax(-1)
+  log_ratio = logged.gather(1, action[:, None]).squeeze(1) - old_logprob
+  ratio = log_ratio.exp()
+  clipped = ratio.clamp(1.0 - config.clip, 1.0 + config.clip)
+  policy = -torch.minimum(ratio * advantage, clipped * advantage)
+  value = -(target * F.log_softmax(outcome.float(), dim=1)).sum(dim=1)
+  probabilities = logged.exp()
+  finite = logged.masked_fill(~valid, 0.0)
+  entropy = -(probabilities * finite).sum(-1)
+  behavior_kl = (probabilities * (finite - behavior)).sum(-1)
+  prior = (
+    _uniform_log_prior(legal, probabilities.dtype)
+    if config.uniform_magnet
+    else source_uniform_log_prior(legal, probabilities.dtype, cells=judge.two_dark.CELLS)
+  )
+  prior_kl = (probabilities * (finite - prior)).sum(-1)
+  return policy, value, entropy, behavior_kl, ratio - 1 - log_ratio, prior_kl, logged
 
 
 def optimize_segments(model, optimizer, rollout, config, device, train_rows=None):
@@ -2052,6 +2114,9 @@ def optimize_segments(model, optimizer, rollout, config, device, train_rows=None
     rollout["td_game_done"],
     config.td_lambda,
     config.gae_lambda,
+    remaining_pieces=rollout.get("td_remaining_pieces"),
+    draw_penalty=config.draw_penalty,
+    draw_material_beta=config.draw_material_beta,
   )
   if train_rows is None:
     train_rows = np.arange(len(actions), dtype=np.int64)
@@ -2068,7 +2133,8 @@ def optimize_segments(model, optimizer, rollout, config, device, train_rows=None
   selected_advantages = advantages[target_train_rows][selected_local]
   local_samples = len(train_rows)
   selected_count = torch.tensor(len(rows_for_training), device=device, dtype=torch.int64)
-  dist.all_reduce(selected_count, op=dist.ReduceOp.MIN)
+  if dist.is_initialized():
+    dist.all_reduce(selected_count, op=dist.ReduceOp.MIN)
   common_samples = int(selected_count.item())
   if not common_samples:
     return {
@@ -2086,7 +2152,8 @@ def optimize_segments(model, optimizer, rollout, config, device, train_rows=None
   selected_groups = rollout["td_groups"][target_train_rows][selected_local]
   unique_groups = torch.unique(selected_groups, sorted=True)
   group_count = torch.tensor(len(unique_groups), device=device, dtype=torch.int64)
-  dist.all_reduce(group_count, op=dist.ReduceOp.MIN)
+  if dist.is_initialized():
+    dist.all_reduce(group_count, op=dist.ReduceOp.MIN)
   common_groups = int(group_count.item())
   if not common_groups:
     return {
@@ -2124,35 +2191,20 @@ def optimize_segments(model, optimizer, rollout, config, device, train_rows=None
           legal[rows],
           return_outcome_logits=True,
         )
-      logits = logits.float()
-      outcome = outcome.float()
-      valid = legal[rows] >= 0
-      safe_logits = logits.masked_fill(~valid, -1e9)
-      log_distribution = safe_logits.log_softmax(-1)
-      logprob = log_distribution.gather(1, actions[rows, None]).squeeze(1)
-      ratio = torch.exp(logprob - old_logprob[rows])
-      clipped = ratio.clamp(1.0 - config.clip, 1.0 + config.clip)
-      policy_terms = -torch.minimum(
-        ratio * advantages[target_rows], clipped * advantages[target_rows]
+      terms = segment_loss_terms(
+        logits,
+        outcome,
+        legal[rows],
+        actions[rows],
+        old_logprob[rows],
+        advantages[target_rows],
+        value_target[target_rows],
+        rollout["behavior"][rows],
+        config,
       )
-      value_terms = -(value_target[target_rows] * F.log_softmax(outcome, dim=1)).sum(dim=1)
-      probability = safe_logits.softmax(-1)
-      finite_log_distribution = log_distribution.masked_fill(~valid, 0.0)
-      entropy = -(probability * finite_log_distribution).sum(-1)
-      behavior_kl = (probability * (finite_log_distribution - rollout["behavior"][rows])).sum(-1)
-      approx_kl = (ratio - 1) - (logprob - old_logprob[rows])
-      prior = (
-        _uniform_log_prior(legal[rows], probability.dtype)
-        if config.uniform_magnet
-        else source_uniform_log_prior(legal[rows], probability.dtype, cells=judge.two_dark.CELLS)
+      policy_loss, value_loss, entropy, behavior_kl, approx_kl, prior_kl = (
+        term.mean() for term in terms[:-1]
       )
-      prior_kl = (probability * (finite_log_distribution - prior)).sum(-1)
-      policy_loss = policy_terms.mean()
-      value_loss = value_terms.mean()
-      entropy = entropy.mean()
-      behavior_kl = behavior_kl.mean()
-      approx_kl = approx_kl.mean()
-      prior_kl = prior_kl.mean()
       loss = (
         policy_loss
         + config.value_weight * value_loss
@@ -2331,6 +2383,10 @@ def _train_segments(args, rank, device, output):
   update = 1
   env_steps_total = 0
   if checkpoint is not None:
+    if checkpoint_coordinate_format(checkpoint, args.source_coordinate_format) == LEGACY_ZERO:
+      if not restoring or args.reset_optimizer:
+        checkpoint.pop("optimizer", None)
+      migrate_zero_coordinate_checkpoint(checkpoint, [name for name, _ in model.named_parameters()])
     model.load_state_dict(checkpoint["model"])
     ema_model.load_state_dict(checkpoint.get("ema_model", checkpoint["model"]))
     if restoring:
@@ -2439,6 +2495,7 @@ def _train_segments(args, rank, device, output):
       atomic_save(
         {
           "format": "two-dark-ataraxos-v2",
+          COORDINATE_FORMAT_KEY: BOARD_XY,
           "phase": "ppo",
           "config": asdict(config),
           "update": update,
@@ -2462,6 +2519,7 @@ def segment_main(argv):
   source = parser.add_mutually_exclusive_group()
   source.add_argument("--resume")
   source.add_argument("--warm-start")
+  parser.add_argument("--source-coordinate-format", choices=(BOARD_XY, LEGACY_ZERO))
   parser.add_argument("--resume-override-config", action="store_true")
   parser.add_argument("--reset-optimizer", action="store_true")
   parser.add_argument("--layout-library")
@@ -2499,7 +2557,10 @@ def segment_main(argv):
   parser.add_argument("--opponent-fraction", type=float, default=0.5)
   parser.add_argument("--seed", type=int, default=20261121)
   parser.add_argument("--initial-env-steps", type=int, default=0)
-  train_segments(parser.parse_args(argv))
+  args = parser.parse_args(argv)
+  if args.source_coordinate_format and not (args.resume or args.warm_start):
+    parser.error("--source-coordinate-format requires --resume or --warm-start")
+  train_segments(args)
 
 
 @dataclass(frozen=True)
@@ -2632,6 +2693,7 @@ def _save_teacher(model, optimizer, config, update, output):
   atomic_save(
     {
       "format": "two-dark-ataraxos-v1",
+      COORDINATE_FORMAT_KEY: BOARD_XY,
       "phase": "warmstart",
       "teacher": HiddenMacV7Teacher.name,
       "config": asdict(config),

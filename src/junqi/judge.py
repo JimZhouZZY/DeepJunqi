@@ -149,6 +149,7 @@ HISTORY_CAPACITY = MAX_HISTORY
 DEFAULT_LEGAL_WIDTH = 640
 _P = ctypes.c_void_p
 _I = ctypes.c_int
+TWO_DARK_REPETITION_MODES = {"threefold": 0, "two-square": 1, "off": 2}
 
 
 def load_rollout_library(path, prefix):
@@ -164,6 +165,8 @@ def load_rollout_library(path, prefix):
   }
   if prefix == "junqi_two_cuda_":
     symbols["reset_at"] = (_I, [_P, _P, _P, _P, _P, _I, _P])
+    if hasattr(lib, prefix + "configure_rules"):
+      symbols["configure_rules"] = (_I, [_P, _I, _I, _I, _I, _P])
   elif prefix == "junqi_cuda_":
     optional = {
       "initialize_with_pass": symbols["initialize"],
@@ -231,6 +234,9 @@ class CudaBatch:
     library=None,
     ruleset=RULESET,
     allow_pass=False,
+    repetition_rule="threefold",
+    no_combat_limit=200,
+    ply_limit=1000,
   ):
     import torch
 
@@ -241,6 +247,13 @@ class CudaBatch:
     if type(allow_pass) is not bool or (two and allow_pass):
       raise ValueError("allow_pass must be a boolean and requires four-dark CUDA")
     self.allow_pass = allow_pass
+    custom_rules = (repetition_rule, no_combat_limit, ply_limit) != ("threefold", 200, 1000)
+    if custom_rules and not two:
+      raise ValueError("custom repetition and ply limits require two-dark")
+    if repetition_rule not in TWO_DARK_REPETITION_MODES:
+      raise ValueError(f"invalid repetition rule: {repetition_rule}")
+    if no_combat_limit < 0 or not 1 <= ply_limit <= 1000:
+      raise ValueError("require nonnegative no-combat limit and ply limit between 1 and 1000")
 
     layouts, first = _batch_openings(layouts, first, dimensions)
     self.size = len(layouts)
@@ -263,6 +276,9 @@ class CudaBatch:
       library if library is not None else rollout_library_path(ruleset), prefix
     )
     # 早期共享库没有容量查询和吃子计数接口，历史环为 64 步。
+    configure_rules = getattr(self.lib, prefix + "configure_rules", None)
+    if custom_rules and configure_rules is None:
+      raise ValueError("custom two-dark rules require a CUDA judge rebuilt with rule configuration")
     query = getattr(self.lib, prefix + "history_capacity", None)
     if history_limit > (query() if query else 64):
       raise ValueError("history limit exceeds the loaded CUDA judge capacity")
@@ -317,6 +333,18 @@ class CudaBatch:
         ),
         "setup",
       )
+      if custom_rules:
+        _check_status(
+          configure_rules(
+            self.games.data_ptr(),
+            self.size,
+            TWO_DARK_REPETITION_MODES[repetition_rule],
+            no_combat_limit,
+            ply_limit,
+            self.stream.cuda_stream,
+          ),
+          "configure rules",
+        )
     if two:
       self.check()
 

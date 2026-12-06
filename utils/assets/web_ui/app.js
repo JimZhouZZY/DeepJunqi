@@ -2447,7 +2447,11 @@ async function startTwoDark() {
       } else if (start || opening !== "keep" || !liveOpening) {
         liveOpening = await openLiveGame(
           "/api/two-dark/live",
-          { players: players.values(), temperature: Number(el("temperature").value) },
+          {
+            players: players.values(),
+            temperature: Number(el("temperature").value),
+            repetition_rule: el("two-repetition").value,
+          },
           opening === "refresh" ? null : liveOpening,
           live,
         );
@@ -2463,6 +2467,7 @@ async function startTwoDark() {
       el("players").hidden = external;
       el("two-record-settings").hidden = !external;
       el("temperature-label").hidden = external;
+      el("two-repetition-label").hidden = external;
       el("two-model-label").hidden = !external || !config.two_models.length;
       configureView();
       render();

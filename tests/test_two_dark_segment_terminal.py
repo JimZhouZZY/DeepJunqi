@@ -18,6 +18,7 @@ class ScriptedBatch:
     self.winner = winner
     self.ply = 0
     self.state = torch.zeros((1, 12), dtype=torch.int32)
+    self.cells = torch.zeros((1, 60, 8), dtype=torch.int16)
     self.legal = torch.ones((1, 1), dtype=torch.int32)
     self.counts = torch.ones(1, dtype=torch.int32)
 
@@ -28,7 +29,9 @@ class ScriptedBatch:
     self.state[0, 4] = done
     self.state[0, 5] = (self.winner + first) % 2 if done and self.winner >= 0 else -1
     self.state[0, 11] = 0 if done else self.ply % 2
-    return {"global": self.state}, self.legal, self.counts
+    self.cells[:, :, 1] = -1
+    self.cells[:, : 50 - self.ply, 1] = 0
+    return {"global": self.state, "cells": self.cells}, self.legal, self.counts
 
   def step(self, actions):
     assert self.ply < self.length and actions.tolist() == [1]
@@ -84,6 +87,7 @@ def test_terminal_targets_match_when_game_ends_on_first_ply_of_next_segment(firs
   merged = move_train.join_segments(split, final, 2)
 
   assert merged["td_game_done"].tolist() == [False, True, True]
+  assert merged["td_remaining_pieces"].tolist() == [47, 47, 47]
   assert merged["outcomes"].tolist() == ([0.0, -1.0, 1.0] if winner >= 0 else [0.0] * 3)
   torch.testing.assert_close(_targets(merged), _targets(expected))
 

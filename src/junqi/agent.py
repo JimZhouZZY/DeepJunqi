@@ -574,7 +574,9 @@ def load_setup_policy(path, device="cpu"):
   return AtaraxosSetupPolicy.load(path, device=device)
 
 
-def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
+def load_move_weights(
+  checkpoint, device, *, ruleset=RULESET, use_ema=False, coordinate_format=None
+):
   """根据规则集读取原快照的网络配置，返回模型及实际选用的权重字段。"""
   from .judge import is_two_dark
 
@@ -605,11 +607,22 @@ def load_move_weights(checkpoint, device, *, ruleset=RULESET, use_ema=False):
       config = {**config, "use_pass_policy": True}
   model = make_move_network(ruleset=ruleset, **config).to(device)
   weights = move_checkpoint_weights(checkpoint) if has_pass_policy else checkpoint[key]
+  if two:
+    from .two_dark_coordinates import (
+      LEGACY_ZERO,
+      checkpoint_coordinate_format,
+      migrate_zero_coordinate_weights,
+    )
+
+    if checkpoint_coordinate_format(checkpoint, coordinate_format) == LEGACY_ZERO:
+      weights = migrate_zero_coordinate_weights(weights)
+  elif coordinate_format is not None:
+    raise ValueError("coordinate override requires a two-dark checkpoint")
   model.load_state_dict(weights)
   return model.eval(), key
 
 
-def load_move_model(path, device, *, ruleset=RULESET, use_ema=False):
+def load_move_model(path, device, *, ruleset=RULESET, use_ema=False, coordinate_format=None):
   import torch
 
   from .judge import is_two_dark
@@ -619,7 +632,9 @@ def load_move_model(path, device, *, ruleset=RULESET, use_ema=False):
     if is_two_dark(ruleset)
     else read_checkpoint(path, inference=True)
   )
-  model, key = load_move_weights(checkpoint, device, ruleset=ruleset, use_ema=use_ema)
+  model, key = load_move_weights(
+    checkpoint, device, ruleset=ruleset, use_ema=use_ema, coordinate_format=coordinate_format
+  )
   return model, checkpoint, key
 
 

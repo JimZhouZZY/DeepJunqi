@@ -26,6 +26,7 @@ __device__ void initialize_game(DeviceGame &game, const DeviceBoard &board,
   }
   for (int seat = 0; seat < seats; ++seat) {
     game.alive[seat] = 1;
+    game.trails[seat] = {};
     game.revealed_flags[seat] = no_cell;
     for (int viewer = 0; viewer < seats; ++viewer)
       for (int kind = 0; kind < step_detail::unknown; ++kind)
@@ -46,7 +47,7 @@ __device__ void initialize_game(DeviceGame &game, const DeviceBoard &board,
   DeviceEvent opening{};
   advance_turn(game, board, game.first, opening);
   game.repetition_size = 0;
-  if (!game.done)
+  if (!game.done && game.repetition_mode == 0)
     step_detail::repetition_count(game, step_detail::state_key(game));
 }
 
@@ -55,6 +56,9 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
+  games[index].repetition_mode = 0;
+  games[index].no_combat_limit = step_detail::quiet_limit;
+  games[index].ply_limit = step_detail::max_ply;
   initialize_game(games[index], *topology, layouts, index, first[index]);
 }
 
@@ -68,7 +72,25 @@ __global__ void reset_at(DeviceGame *games, const DeviceBoard *topology,
   initialize_game(games[game_index], *topology, layouts, index, first[index]);
 }
 
+__global__ void configure_rules(DeviceGame *games, int count, int repetition_mode,
+                                int no_combat_limit, int ply_limit) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= count)
+    return;
+  games[index].repetition_mode = repetition_mode;
+  games[index].no_combat_limit = no_combat_limit;
+  games[index].ply_limit = ply_limit;
+}
+
 } // namespace
+
+extern "C" int junqi_two_cuda_configure_rules(DeviceGame *games, int count, int repetition_mode,
+                                               int no_combat_limit, int ply_limit,
+                                               cudaStream_t stream) {
+  configure_rules<<<(count + 63) / 64, 64, 0, stream>>>(games, count, repetition_mode,
+                                                        no_combat_limit, ply_limit);
+  return cudaGetLastError();
+}
 
 extern "C" std::size_t junqi_two_cuda_state_size() {
   return sizeof(DeviceGame);

@@ -120,11 +120,33 @@ Environment::Environment(const Environment &other)
     : state_(other.state_.clone()), validator_(state_.get_board()),
       move_generator_(state_.get_board()), setup_generator_(state_.get_board(), 0),
       repetition_counts_(other.repetition_counts_), no_capture_ply_(other.no_capture_ply_),
-      repetition_limit_(other.repetition_limit_),
+      repetition_mode_(other.repetition_mode_), trails_{other.trails_[0], other.trails_[1]},
       no_capture_ply_limit_(other.no_capture_ply_limit_), max_ply_(other.max_ply_),
       terminal_reason_(other.terminal_reason_) {
   setup_generator_.copy_state_from(other.setup_generator_);
   combat_resolver_ = std::make_unique<CombatResolver>(state_);
+}
+
+void Environment::configure_rules(int repetition_mode, int no_combat_limit, int ply_limit) {
+  if (repetition_mode < 0 || repetition_mode > 2 || no_combat_limit < 0 ||
+      ply_limit < 1 || ply_limit > 1000)
+    throw std::invalid_argument("Invalid two-dark rules");
+  if (state_.get_turn_count() != 0)
+    throw std::logic_error("Configure rules before the first move");
+  repetition_mode_ = repetition_mode;
+  no_capture_ply_limit_ = no_combat_limit;
+  max_ply_ = ply_limit;
+  reset_draw_tracking();
+}
+
+bool Environment::blocks_repetition(int from, int to, PlayerId player) const {
+  return repetition_mode_ == 1 && player != NONE && trails_[player == RED ? 0 : 1].blocks(from, to);
+}
+
+bool Environment::has_legal_move(PlayerId player) const {
+  if (repetition_mode_ != 1)
+    return state_.has_movable_pieces(player);
+  return !get_movable_pieces(player).empty();
 }
 
 void Environment::reset(const std::vector<int> &red_setup, const std::vector<int> &black_setup) {
@@ -165,7 +187,7 @@ void Environment::refresh_terminal() {
     return;
   }
   const PlayerId current = state_.get_current_player();
-  if ((current == RED || current == BLACK) && !state_.has_movable_pieces(current)) {
+  if ((current == RED || current == BLACK) && !has_legal_move(current)) {
     state_.set_game_over(true);
     state_.set_winner(opposite_player(current));
     terminal_reason_ = "NO_LEGAL_MOVE";
@@ -189,7 +211,7 @@ CombatResult Environment::step(int from_pos, int to_pos) {
   }
 
   // 检查移动是否合法
-  if (!move_generator_.is_move_valid(state_, from_pos, to_pos)) {
+  if (!can_move(from_pos, to_pos)) {
     throw std::runtime_error("Invalid move");
   }
 
@@ -197,6 +219,7 @@ CombatResult Environment::step(int from_pos, int to_pos) {
   PlayerId current_player = state_.get_current_player();
 
   const Piece &to_piece = state_.get_piece(to_pos);
+  const auto defender = to_piece.owner;
   const bool captured_flag = !to_piece.is_empty() && to_piece.type == FLAG;
   const Piece &attacker = state_.get_piece(from_pos);
   bool reveal_engineer = false;
@@ -221,6 +244,17 @@ CombatResult Environment::step(int from_pos, int to_pos) {
     result = combat_resolver_->resolve_combat(from_pos, to_pos, reveal_engineer);
   }
 
+  if (repetition_mode_ == 1) {
+    auto &trail = trails_[current_player == RED ? 0 : 1];
+    const auto owner = state_.get_piece(to_pos).owner;
+    if (owner == current_player)
+      trail.record(from_pos, to_pos);
+    else
+      trail = {};
+    if (defender != NONE && owner != defender)
+      trails_[defender == RED ? 0 : 1].forget(to_pos);
+  }
+
   state_.increment_turn_count();
   state_.add_move_to_history(from_pos, to_pos, current_player, static_cast<int>(result));
 
@@ -229,7 +263,7 @@ CombatResult Environment::step(int from_pos, int to_pos) {
 
   if (!state_.is_game_over()) {
     state_.switch_turn();
-    if (!state_.has_movable_pieces(state_.get_current_player())) {
+    if (!has_legal_move(state_.get_current_player())) {
       state_.set_game_over(true);
       state_.set_winner(current_player);
     }
@@ -271,7 +305,12 @@ std::vector<bool> Environment::get_legal_action_mask(int player_id) {
     return std::vector<bool>(BOARD_SIZE * BOARD_SIZE, false);
   }
 
-  return move_generator_.get_legal_action_mask(state_, player);
+  if (repetition_mode_ != 1)
+    return move_generator_.get_legal_action_mask(state_, player);
+  std::vector<bool> mask(kActionSpaceSize, false);
+  for (int action : get_legal_actions(player))
+    mask[action] = true;
+  return mask;
 }
 
 void Environment::fill_legal_action_mask(std::uint8_t *out, int player_id) {
@@ -280,7 +319,13 @@ void Environment::fill_legal_action_mask(std::uint8_t *out, int player_id) {
     std::memset(out, 0, kActionSpaceSize * sizeof(std::uint8_t));
     return;
   }
-  move_generator_.fill_legal_action_mask(state_, player, out);
+  if (repetition_mode_ != 1) {
+    move_generator_.fill_legal_action_mask(state_, player, out);
+    return;
+  }
+  std::memset(out, 0, kActionSpaceSize);
+  for (int action : get_legal_actions(player))
+    out[action] = 1;
 }
 
 std::vector<int> Environment::get_legal_actions(int player_id) {
@@ -295,7 +340,7 @@ std::vector<int> Environment::get_legal_actions(int player_id) {
   std::vector<bool> seen(kActionSpaceSize, false);
   for (const auto &move : moves) {
     const int action = get_action_index(move.first, move.second);
-    if (!seen[action]) {
+    if (!seen[action] && !blocks_repetition(move.first, move.second, player)) {
       seen[action] = true;
       actions.push_back(action);
     }
@@ -343,6 +388,10 @@ LegalityResult Environment::check_move(int from_pos, int to_pos) const {
   }
   if (!move_generator_.is_move_valid(state_, from_pos, to_pos)) {
     return invalid("NO_BOARD_EDGE", "move.no_board_edge");
+  }
+
+  if (blocks_repetition(from_pos, to_pos, source.owner)) {
+    return invalid("TWO_SQUARE_REPETITION", "move.two_square_repetition");
   }
 
   LegalityResult result;
@@ -488,11 +537,17 @@ int Environment::get_piece_count(int player_id, int piece_type) const {
 
 // ==================== 移动验证 ====================
 bool Environment::can_move(int from_pos, int to_pos) const {
-  return move_generator_.is_move_valid(state_, from_pos, to_pos);
+  return move_generator_.is_move_valid(state_, from_pos, to_pos) &&
+         !blocks_repetition(from_pos, to_pos, state_.get_current_player());
 }
 
 std::vector<int> Environment::get_possible_moves(int from_pos) const {
-  return move_generator_.get_possible_moves(state_, from_pos);
+  auto moves = move_generator_.get_possible_moves(state_, from_pos);
+  if (repetition_mode_ == 1 && !moves.empty()) {
+    const auto player = state_.get_piece(from_pos).owner;
+    std::erase_if(moves, [&](int to) { return blocks_repetition(from_pos, to, player); });
+  }
+  return moves;
 }
 
 std::vector<int> Environment::get_movable_pieces(int player_id) const {
@@ -507,7 +562,7 @@ std::vector<int> Environment::get_movable_pieces(int player_id) const {
     }
 
     // 检查是否有可移动的位置
-    std::vector<int> possible_moves = move_generator_.get_possible_moves(state_, from);
+    std::vector<int> possible_moves = get_possible_moves(from);
     if (!possible_moves.empty()) {
       movable_pieces.push_back(from);
     }
@@ -692,6 +747,17 @@ std::uint64_t Environment::full_state_key() const {
   };
   mix(static_cast<std::uint64_t>(state_.get_turn_count()));
   mix(static_cast<std::uint64_t>(no_capture_ply_));
+  mix(static_cast<std::uint64_t>(repetition_mode_));
+  mix(static_cast<std::uint64_t>(no_capture_ply_limit_));
+  mix(static_cast<std::uint64_t>(max_ply_));
+  if (repetition_mode_ == 1) {
+    for (const auto &trail : trails_) {
+      mix(trail.latest);
+      mix(trail.previous);
+      mix(trail.middle);
+      mix(trail.oldest);
+    }
+  }
   mix(static_cast<std::uint64_t>(state_.is_game_over()));
   mix(static_cast<std::uint64_t>(state_.get_winner() + 2));
   mix(static_cast<std::uint64_t>(state_.is_field_marshal_dead(RED)));
@@ -720,6 +786,8 @@ int Environment::get_current_repetition_count() const {
 }
 
 std::uint8_t Environment::get_successor_repetition_context(int from_pos, int to_pos) const {
+  if (repetition_mode_ != 0)
+    return 0;
   const Piece &defender = state_.get_piece(to_pos);
   if (defender.type == FLAG)
     return 0;
@@ -743,7 +811,10 @@ void Environment::reset_draw_tracking() {
   no_capture_ply_ = 0;
   terminal_reason_ = "NONE";
   repetition_counts_.clear();
-  repetition_counts_[position_key()] = 1;
+  trails_[0] = {};
+  trails_[1] = {};
+  if (repetition_mode_ == 0)
+    repetition_counts_[position_key()] = 1;
 }
 
 void Environment::set_draw(const char *reason) {
@@ -767,9 +838,7 @@ void Environment::update_draw_tracking(bool capture) {
     return;
   }
 
-  int &count = repetition_counts_[position_key()];
-  ++count;
-  if (repetition_limit_ > 0 && count >= repetition_limit_) {
+  if (repetition_mode_ == 0 && ++repetition_counts_[position_key()] >= 3) {
     set_draw("REPETITION");
   }
 }

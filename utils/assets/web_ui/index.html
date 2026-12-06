@@ -32,6 +32,12 @@
             >
             <ul id="loaded-models" aria-label="已添加的模型" hidden></ul>
             <button id="load-model" class="primary" type="button" disabled>添加模型</button>
+            <label class="two-only">权重坐标格式
+              <select id="two-coordinate-format">
+                <option value="">读取权重标签</option>
+                <option value="legacy-zero-v1">旧版全零坐标</option>
+              </select>
+            </label>
             <input id="model-file" type="file" multiple accept=".pt,.pth,.ckpt" hidden />
             <div id="players"></div>
             <label class="four-only" id="external-model-label" hidden
@@ -122,6 +128,13 @@
               <button class="primary" id="open-scenario">打开棋谱</button>
             </form>
             <div class="two-only settings-fields">
+              <label id="two-repetition-label">重复走子规则
+                <select id="two-repetition">
+                  <option value="threefold">三次重复判和</option>
+                  <option value="two-square">限制两格反复</option>
+                  <option value="off">自由走子</option>
+                </select>
+              </label>
               <div id="two-record-settings" hidden>
                 <div class="settings-fields">
                   <label class="muted perspective"

@@ -7,6 +7,7 @@
 #include "setup_generator.hpp"
 #include "setup_validator.hpp"
 #include "state.hpp"
+#include "two_square.hpp"
 #include "types.hpp"
 #include <cstdint>
 #include <memory>
@@ -57,6 +58,7 @@ public:
 
   // 使用自动生成的随机布阵重置
   void reset_random();
+  void configure_rules(int repetition_mode, int no_combat_limit, int ply_limit);
 
   // ==================== 核心交互 ====================
   // 执行动作
@@ -177,6 +179,8 @@ private:
   // 检查战斗结果是否需要揭示军旗
   void check_reveal_flag(CombatResult result, PlayerId player);
 
+  bool blocks_repetition(int from, int to, PlayerId player) const;
+  bool has_legal_move(PlayerId player) const;
   void reset_draw_tracking();
   void refresh_terminal();
   void update_draw_tracking(bool capture);
@@ -201,7 +205,8 @@ private:
 
   std::unordered_map<std::uint64_t, int> repetition_counts_;
   int no_capture_ply_ = 0;
-  int repetition_limit_ = 3;
+  int repetition_mode_ = 0;
+  TwoSquareTrail trails_[2];
   int no_capture_ply_limit_ = 200;
   int max_ply_ = 1000;
   std::string terminal_reason_ = "NONE";

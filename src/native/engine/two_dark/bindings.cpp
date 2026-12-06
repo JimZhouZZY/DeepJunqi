@@ -105,6 +105,8 @@ PYBIND11_MODULE(junqi_two_dark, module) {
     .def("seed", &Environment::seed, py::arg("value"))
     .def("reset", &Environment::reset, py::arg("red_setup"), py::arg("black_setup"))
     .def("reset_random", &Environment::reset_random)
+    .def("configure_rules", &Environment::configure_rules, py::arg("repetition_mode"),
+         py::arg("no_combat_limit") = 200, py::arg("ply_limit") = 1000)
     .def(
       "step",
       [](Environment &self, int from, int to) { return static_cast<int>(self.step(from, to)); },
