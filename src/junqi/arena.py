@@ -10,7 +10,14 @@ from time import perf_counter
 import numpy as np
 
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
-from .agent import CheckpointPolicy, load_move_model, make_policy, select_actions, select_rows
+from .agent import (
+  CheckpointPolicy,
+  load_move_model,
+  make_policy,
+  sample_two_dark_setup_checkpoint,
+  select_actions,
+  select_rows,
+)
 from .checkpoint import latest_snapshots, write_json
 from .heuristics import HiddenMacV7Teacher
 
@@ -436,7 +443,20 @@ def play_main(argv=None):
   print(json.dumps({"winner": winner, "plies": len(record["actions"]), "record": str(args.output)}))
 
 
-def play_batch(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
+def play_batch(
+  left,
+  right,
+  layouts,
+  first,
+  history_limit,
+  device,
+  max_plies,
+  deterministic,
+  seed,
+  *,
+  repetition_rule="threefold",
+  no_combat_limit=200,
+):
   import torch
 
   from .judge import CudaBatch
@@ -450,14 +470,17 @@ def play_batch(left, right, layouts, first, history_limit, device, max_plies, de
     history_limit=history_limit,
     legal_width=512,
     device=device,
+    repetition_rule=repetition_rule,
+    no_combat_limit=no_combat_limit,
+    ply_limit=max_plies,
   )
   size = len(layouts)
+  first_tensor = torch.as_tensor(first, device=device, dtype=torch.int32)
   for _ in range(max_plies):
     observation, legal, counts = batch.read()
     active = observation["global"][:, 4] == 0
     if not bool(active.any()):
       break
-    first_tensor = torch.as_tensor(first, device=device, dtype=torch.int32)
     acting_seat = (first_tensor + observation["global"][:, 2]) % 2
     selected = torch.zeros(size, dtype=torch.long, device=device)
     selected += select_actions(
@@ -484,10 +507,40 @@ def _terminal_winners(state, max_plies):
   return state[:, 5].long()
 
 
-def play_pair(left, right, layouts, first, history_limit, device, max_plies, deterministic, seed):
-  state = play_batch(
-    left, right, layouts, first, history_limit, device, max_plies, deterministic, seed
-  )
+def play_pair(
+  left,
+  right,
+  layouts,
+  first,
+  history_limit,
+  device,
+  max_plies,
+  deterministic,
+  seed,
+  *,
+  batch_games=None,
+  **rules,
+):
+  import torch
+
+  size = len(layouts)
+  batch_games = batch_games or size
+  batches = [
+    play_batch(
+      left,
+      right,
+      layouts[start : start + batch_games],
+      first[start : start + batch_games],
+      history_limit,
+      device,
+      max_plies,
+      deterministic,
+      (seed + start if seed is not None else None),
+      **rules,
+    )
+    for start in range(0, size, batch_games)
+  ]
+  state = torch.cat(batches) if len(batches) > 1 else batches[0]
   size = len(layouts)
   winner = _terminal_winners(state, max_plies)
   decisive = winner >= 0
@@ -560,15 +613,36 @@ def evaluate_two_models(candidate, opponent, *, layouts, batch_size, seed, devic
   return dict(ruleset=judge.two_dark.RULESET, pairs=pairs, plies=total_plies, **_result(outcomes))
 
 
+def checkpoint_setups(checkpoint, count, device, seed, layout_library=None, *, use_ema=True):
+  """Sample an owned setup policy, or draw red-side templates from an explicit bank."""
+  if layout_library:
+    return prepare_layouts(layout_library, count, seed)[:, 0].copy()
+  if checkpoint is None:
+    return prepare_layouts(None, count, seed)[:, 0].copy()
+  return sample_two_dark_setup_checkpoint(checkpoint, count, device, seed, use_ema=use_ema)
+
+
 def evaluate_two(argv):
   import torch
+
+  from .checkpoint import BOARD_XY, LEGACY_ZERO, checkpoint_coordinate_format
 
   if argv[:1] == ["heuristic"]:
     return _teacher_main(argv[1:])
   parser = judge.ruleset_parser()
   parser.add_argument("--checkpoint", required=True)
   parser.add_argument("--reference-checkpoint")
+
   parser.add_argument("--layout-library")
+  parser.add_argument("--reference-layout-library")
+  parser.add_argument("--own-layouts", action="store_true")
+  parser.add_argument("--coordinate-format", choices=(BOARD_XY, LEGACY_ZERO))
+  parser.add_argument("--reference-coordinate-format", choices=(BOARD_XY, LEGACY_ZERO))
+  parser.add_argument(
+    "--repetition-rule", choices=judge.TWO_DARK_REPETITION_MODES, default="threefold"
+  )
+  parser.add_argument("--no-combat-limit", type=int, default=200)
+  parser.add_argument("--batch-games", type=int)
   parser.add_argument("--games", type=int, default=512)
   parser.add_argument("--seed", type=int, default=20261125)
   parser.add_argument("--max-plies", type=int, default=judge.two_dark.MAX_PLY)
@@ -585,23 +659,69 @@ def evaluate_two(argv):
   args = parser.parse_args(argv)
   if args.games < 1:
     parser.error("--games must be positive")
-  if args.max_plies < 1:
-    parser.error("--max-plies must be positive")
+  if not 1 <= args.max_plies <= judge.two_dark.MAX_PLY or args.no_combat_limit < 0:
+    parser.error("invalid two-dark ply limits")
+  if args.batch_games is not None and args.batch_games < 1:
+    parser.error("--batch-games must be positive")
+  if args.reference_layout_library and not args.own_layouts:
+    parser.error("--reference-layout-library requires --own-layouts")
+  if args.no_random and not args.reference_checkpoint:
+    parser.error("--no-random requires --reference-checkpoint")
 
   device = torch.device(args.device)
   if device.type != "cuda":
     raise ValueError("two-dark evaluation requires a CUDA device")
   torch.cuda.set_device(device)
-  model, checkpoint, _ = load_move_model(
-    args.checkpoint, device, ruleset=judge.two_dark.RULESET, use_ema=args.use_ema
+  model, checkpoint, model_key = load_move_model(
+    args.checkpoint,
+    device,
+    ruleset=judge.two_dark.RULESET,
+    use_ema=args.use_ema,
+    coordinate_format=args.coordinate_format,
   )
   reference = None
-  reference_checkpoint = None
+  reference_checkpoint = reference_key = None
   if args.reference_checkpoint:
-    reference, reference_checkpoint, _ = load_move_model(
-      args.reference_checkpoint, device, ruleset=judge.two_dark.RULESET, use_ema=args.use_ema
+    reference, reference_checkpoint, reference_key = load_move_model(
+      args.reference_checkpoint,
+      device,
+      ruleset=judge.two_dark.RULESET,
+      use_ema=args.use_ema,
+      coordinate_format=args.reference_coordinate_format,
     )
-  layouts = prepare_layouts(args.layout_library, args.games, args.seed)
+  if args.own_layouts:
+    own = checkpoint_setups(
+      checkpoint, args.games, device, args.seed, args.layout_library, use_ema=args.use_ema
+    )
+
+    def own_pair(opponent_layouts):
+      return (
+        judge.two_dark_setup_layouts(np.stack((own, opponent_layouts), axis=1)),
+        judge.two_dark_setup_layouts(np.stack((opponent_layouts, own), axis=1)),
+      )
+
+    random_layouts = (
+      own_pair(checkpoint_setups(None, args.games, device, args.seed + 1))
+      if not args.no_random
+      else None
+    )
+    reference_layouts = (
+      own_pair(
+        checkpoint_setups(
+          reference_checkpoint,
+          args.games,
+          device,
+          args.seed + 2,
+          args.reference_layout_library,
+          use_ema=args.use_ema,
+        )
+      )
+      if reference is not None
+      else None
+    )
+  else:
+    common = prepare_layouts(args.layout_library, args.games, args.seed)
+    random_layouts = reference_layouts = (common, common)
   first = (np.arange(args.games, dtype=np.uint8) + np.uint8(args.seed % 2)) % 2
   deterministic = not args.stochastic
 
@@ -611,14 +731,25 @@ def evaluate_two(argv):
     "reference_checkpoint": str(args.reference_checkpoint) if args.reference_checkpoint else None,
     "reference_update": int(reference_checkpoint["update"]) if reference_checkpoint else None,
     "games_per_case": args.games,
+    "layout_mode": "own" if args.own_layouts else "shared",
+    "repetition_rule": args.repetition_rule,
+    "no_combat_limit": args.no_combat_limit,
+    "max_plies": args.max_plies,
     "layout_library": str(args.layout_library) if args.layout_library else None,
     "seed": args.seed,
     "policy_mode": "stochastic" if args.stochastic else "greedy",
-    "checkpoint_model_key": "ema_model" if args.use_ema and "ema_model" in checkpoint else "model",
+    "checkpoint_model_key": model_key,
+    "reference_model_key": reference_key,
+    "coordinate_format": checkpoint_coordinate_format(checkpoint, args.coordinate_format),
+    "reference_coordinate_format": (
+      checkpoint_coordinate_format(reference_checkpoint, args.reference_coordinate_format)
+      if reference_checkpoint is not None
+      else None
+    ),
     "cases": [],
   }
 
-  def run_case(name, left, right, current_side, seed_offset):
+  def run_case(name, left, right, current_side, seed_offset, layouts):
     history_limit = max(policy.history_length for policy in (left, right) if policy is not None)
     result = play_pair(
       left,
@@ -630,6 +761,9 @@ def evaluate_two(argv):
       args.max_plies,
       deterministic,
       args.seed + seed_offset,
+      batch_games=args.batch_games,
+      repetition_rule=args.repetition_rule,
+      no_combat_limit=args.no_combat_limit,
     )
     current_wins = result["left_wins"] if current_side == 0 else result["right_wins"]
     current_rate_all = (
@@ -646,6 +780,7 @@ def evaluate_two(argv):
         "current_side": current_side,
         "current_wins": current_wins,
         "current_draws": current_draws,
+        "current_losses": result["games"] - current_wins - current_draws,
         "current_win_rate_all": current_rate_all,
         "current_win_rate_decisive": current_rate_decisive,
         "current_score_all": current_score_all,
@@ -654,11 +789,11 @@ def evaluate_two(argv):
     )
 
   if not args.no_random:
-    run_case("current_vs_random_seat0", model, None, 0, 1)
-    run_case("current_vs_random_seat1", None, model, 1, 2)
+    run_case("current_vs_random_seat0", model, None, 0, 1, random_layouts[0])
+    run_case("current_vs_random_seat1", None, model, 1, 2, random_layouts[1])
   if reference is not None:
-    run_case("current_vs_reference_seat0", model, reference, 0, 3)
-    run_case("current_vs_reference_seat1", reference, model, 1, 4)
+    run_case("current_vs_reference_seat0", model, reference, 0, 3, reference_layouts[0])
+    run_case("current_vs_reference_seat1", reference, model, 1, 4, reference_layouts[1])
 
   text = json.dumps(results, ensure_ascii=False, indent=2)
   print(text)

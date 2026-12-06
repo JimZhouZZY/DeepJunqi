@@ -603,14 +603,16 @@ class TwoDarkPolicy:
   config: dict
 
   @classmethod
-  def load(cls, source):
+  def load(cls, source, coordinate_format=None):
     """读取双暗旧快照的历史窗口和权重，供手动棋谱推理使用。"""
     import torch
 
     from junqi.agent import load_move_weights
 
     checkpoint = torch.load(source, map_location="cpu", weights_only=True)
-    model, _ = load_move_weights(checkpoint, "cpu", ruleset=two_dark.RULESET)
+    model, _ = load_move_weights(
+      checkpoint, "cpu", ruleset=two_dark.RULESET, coordinate_format=coordinate_format
+    )
     return cls(
       model.float().eval(),
       {
@@ -1351,16 +1353,21 @@ class TwoDarkSession:
 class TwoDarkLiveSession(TwoDarkSession):
   """本地完整对局由原生裁判结算；回看时从原布阵重放到指定步。"""
 
-  def __init__(self, seed, players, policies, *, temperature=0, setups=None):
+  def __init__(
+    self, seed, players, policies, *, temperature=0, setups=None, repetition_rule="threefold"
+  ):
     self.lock = threading.RLock()
     self.seed = seed
     self.players = players
     self.temperature = temperature
+    self.repetition_rule = repetition_rule
     self.teacher = None
     self.policies = policies
     self.red_setup, self.black_setup = default_setups(seed) if setups is None else setups
     self.environment = two_dark.Environment()
     self.environment.seed(seed)
+    if repetition_rule != "threefold":
+      self.environment.configure_rules(judge.TWO_DARK_REPETITION_MODES[repetition_rule])
     self.environment.reset(self.red_setup, self.black_setup)
     self.first_side = two_dark.RED
     self.history = []
@@ -1417,7 +1424,7 @@ class TwoDarkLiveSession(TwoDarkSession):
       }
     )
 
-  def reopen(self, players, temperature):
+  def reopen(self, players, temperature, repetition_rule=None):
     """重开与回看共用本局实际布阵，生成器只用于抽取新阵。"""
     return TwoDarkLiveSession(
       self.seed,
@@ -1425,6 +1432,7 @@ class TwoDarkLiveSession(TwoDarkSession):
       self.policies,
       temperature=temperature,
       setups=(self.red_setup.copy(), self.black_setup.copy()),
+      repetition_rule=repetition_rule or self.repetition_rule,
     )
 
   def at_ply(self, ply):
@@ -1442,7 +1450,12 @@ class TwoDarkLiveSession(TwoDarkSession):
 
   def state(self):
     state = super().state()
-    state.update(players=self.players, setup_editable=False, model_error=None)
+    state.update(
+      players=self.players,
+      setup_editable=False,
+      model_error=None,
+      repetition_rule=self.repetition_rule,
+    )
     for i, cell in enumerate(state["cells"]):
       cell["face"] = PIECE_NAMES.get(abs(self.board[i]), "")
       cell["revealed"] = self.known_engineer[i] or i in self.revealed_flags
@@ -1559,7 +1572,7 @@ class Workbench:
       ],
     }
 
-  def add_model(self, ruleset, name, source):
+  def add_model(self, ruleset, name, source, coordinate_format=None):
     """命令行与文件选择器共用加载入口；完整校验通过后才发布模型。"""
     if ruleset not in MODEL_RULESETS or not name.strip():
       raise RequestError("请选择玩法和模型文件。")
@@ -1577,7 +1590,7 @@ class Workbench:
         if required and set(required).difference(Game().observe(history_limit=0)):
           raise ValueError("当前裁判缺少模型所需的观测字段，请重新构建。")
       else:
-        policy = TwoDarkPolicy.load(source)
+        policy = TwoDarkPolicy.load(source, coordinate_format)
     except Exception as error:
       raise RequestError(f"无法将 {name} 载入当前玩法，请确认权重文件与玩法匹配。") from error
 
@@ -1616,11 +1629,25 @@ class Workbench:
         if type(temperature) not in (int, float) or temperature not in (0, 0.5, 1):
           raise RequestError("未知的模型出招方式。")
         opening = self._opening(data, self.two_games)
+        repetition_rule = data.get(
+          "repetition_rule", getattr(opening, "repetition_rule", "threefold")
+        )
+        if (
+          not isinstance(repetition_rule, str)
+          or repetition_rule not in judge.TWO_DARK_REPETITION_MODES
+        ):
+          raise RequestError("未知的重复走子规则。")
         if opening is None:
           seed = int(np.random.default_rng().integers(2**31))
-          game = TwoDarkLiveSession(seed, players, self.two_policies, temperature=temperature)
+          game = TwoDarkLiveSession(
+            seed,
+            players,
+            self.two_policies,
+            temperature=temperature,
+            repetition_rule=repetition_rule,
+          )
         else:
-          game = opening.reopen(players, temperature)
+          game = opening.reopen(players, temperature, repetition_rule)
         game_id = token_hex(16)
         if len(self.two_games) == _MAX_SESSIONS:
           self.two_games.pop(next(iter(self.two_games)))

@@ -61,9 +61,11 @@ __device__ inline LegalTargets legal_targets(const DeviceGame &game, const Devic
     return targets;
   }
 
+  const bool restricted = legal_detail::restricts_source(game, seat, source);
   for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
     const int destination = board.road[edge];
-    if (legal_detail::allowed_destination(game, board, seat, destination)) {
+    if (legal_detail::allowed_destination(game, board, seat, destination) &&
+        (!restricted || !legal_detail::blocks_destination(game, seat, source, destination))) {
       targets.insert(output_rotation == nullptr ? destination : output_rotation[destination]);
     }
   }
@@ -81,7 +83,8 @@ __device__ inline LegalTargets legal_targets(const DeviceGame &game, const Devic
           continue;
         }
         visited.insert(destination);
-        if (legal_detail::allowed_destination(game, board, seat, destination)) {
+        if (legal_detail::allowed_destination(game, board, seat, destination) &&
+            (!restricted || !legal_detail::blocks_destination(game, seat, source, destination))) {
           targets.insert(output_rotation == nullptr ? destination : output_rotation[destination]);
         }
         // 工兵可在铁路转弯，搜索路径遇到有子的格位即停止扩展。
@@ -95,7 +98,8 @@ __device__ inline LegalTargets legal_targets(const DeviceGame &game, const Devic
          ++ray) {
       for (int edge = board.ray_offsets[ray]; edge < board.ray_offsets[ray + 1]; ++edge) {
         const int destination = board.ray_cells[edge];
-        if (legal_detail::allowed_destination(game, board, seat, destination)) {
+        if (legal_detail::allowed_destination(game, board, seat, destination) &&
+            (!restricted || !legal_detail::blocks_destination(game, seat, source, destination))) {
           targets.insert(output_rotation == nullptr ? destination : output_rotation[destination]);
         }
         if (game.owner[destination] != no_cell) {
@@ -118,10 +122,15 @@ __device__ inline bool has_move(const DeviceGame &game, const DeviceBoard &board
     return false;
   }
   for (int source = 0; source < cells; ++source) {
-    if (legal_detail::movable_source(game, board, seat, source) &&
-        legal_detail::has_open_neighbor(game, board, seat, source)) {
+    if (!legal_detail::movable_source(game, board, seat, source) ||
+        !legal_detail::has_open_neighbor(game, board, seat, source))
+      continue;
+    if (!legal_detail::restricts_source(game, seat, source))
       return true;
-    }
+    const auto targets = legal_targets(game, board, seat, source);
+    for (const auto word : targets.words)
+      if (word != 0)
+        return true;
   }
   return false;
 }

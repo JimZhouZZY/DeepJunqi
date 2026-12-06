@@ -192,6 +192,60 @@ def move_config(config):
   return settings
 
 
+COORDINATE_FORMAT_KEY = "two_dark_coordinate_format"
+BOARD_XY = "board-xy-v1"
+LEGACY_ZERO = "legacy-zero-v1"
+_WEIGHT = "cell_projection.weight"
+_BIAS = "cell_projection.bias"
+
+
+def checkpoint_coordinate_format(checkpoint, override=None):
+  declared = checkpoint.get(COORDINATE_FORMAT_KEY)
+  selected = override or declared or BOARD_XY
+  if selected not in (BOARD_XY, LEGACY_ZERO):
+    raise ValueError(f"unsupported two-dark coordinate format: {selected}")
+  if declared is not None and declared != selected:
+    raise ValueError(f"coordinate override {selected} contradicts checkpoint tag {declared}")
+  return selected
+
+
+def _migrate_zero_coordinate_weights(weights, columns):
+  """Preserve the linear input under the old normalized coordinates (-1, -1)."""
+  weight = weights[_WEIGHT]
+  bias = weights[_BIAS]
+  if weight.ndim != 2 or weight.shape[1] <= columns.stop or bias.shape != weight.shape[:1]:
+    raise ValueError("unexpected two-dark cell projection shape")
+  result = dict(weights)
+  result[_WEIGHT] = weight.clone()
+  result[_BIAS] = (bias.float() - weight[:, columns].float().sum(dim=1)).to(bias.dtype)
+  result[_WEIGHT][:, columns] = 0
+  return result
+
+
+def migrate_zero_coordinate_checkpoint(checkpoint, model, *, keep_optimizer):
+  """Migrate move weights, EMA, and the two Adam columns with the changed input."""
+  columns = model.coordinate_columns
+  checkpoint["model"] = _migrate_zero_coordinate_weights(checkpoint["model"], columns)
+  if "ema_model" in checkpoint:
+    checkpoint["ema_model"] = _migrate_zero_coordinate_weights(checkpoint["ema_model"], columns)
+
+  if keep_optimizer and "optimizer" in checkpoint:
+    parameter_names = [name for name, _ in model.named_parameters()]
+    optimizer = checkpoint["optimizer"]
+    groups = optimizer["param_groups"]
+    if len(groups) != 1 or len(groups[0]["params"]) != len(parameter_names):
+      raise ValueError("unexpected move optimizer parameter groups")
+    projection_id = groups[0]["params"][parameter_names.index(_WEIGHT)]
+    moments = optimizer["state"].get(projection_id, {})
+    for name in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+      if name in moments:
+        if moments[name].shape != checkpoint["model"][_WEIGHT].shape:
+          raise ValueError("unexpected move optimizer projection state shape")
+        moments[name][:, columns] = 0
+  checkpoint[COORDINATE_FORMAT_KEY] = BOARD_XY
+  return checkpoint
+
+
 def move_checkpoint_weights(checkpoint):
   """把独立保存的跳过参数接回原模型权重，保留严格加载所需的完整名称。"""
   base = checkpoint["model"]

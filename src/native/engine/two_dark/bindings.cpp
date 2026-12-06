@@ -53,9 +53,12 @@ PYBIND11_MODULE(junqi_two_dark, module) {
   module.attr("BLACK") = static_cast<int>(BLACK);
   module.attr("UNKNOWN") = static_cast<int>(UNKNOWN);
   module.attr("PIECE_KINDS") = PIECE_KIND_COUNT;
-  module.attr("MAX_PLY") = 1000;
-  module.attr("NO_CAPTURE_LIMIT") = 200;
-  module.attr("REPETITION_LIMIT") = 3;
+  module.attr("MAX_PLY") = max_game_plies;
+  module.attr("NO_CAPTURE_LIMIT") = default_no_combat_limit;
+  module.attr("REPETITION_LIMIT") = threefold_limit;
+  module.attr("REPETITION_THREEFOLD") = static_cast<int>(RepetitionRule::threefold);
+  module.attr("REPETITION_TWO_SQUARE") = static_cast<int>(RepetitionRule::two_square);
+  module.attr("REPETITION_OFF") = static_cast<int>(RepetitionRule::off);
 
   // Python 布阵、策略和界面直接读取裁判的编号、地形与战果。
   const Board board;
@@ -105,6 +108,8 @@ PYBIND11_MODULE(junqi_two_dark, module) {
     .def("seed", &Environment::seed, py::arg("value"))
     .def("reset", &Environment::reset, py::arg("red_setup"), py::arg("black_setup"))
     .def("reset_random", &Environment::reset_random)
+    .def("configure_rules", &Environment::configure_rules, py::arg("repetition_mode"),
+         py::arg("no_combat_limit") = default_no_combat_limit, py::arg("ply_limit") = max_game_plies)
     .def(
       "step",
       [](Environment &self, int from, int to) { return static_cast<int>(self.step(from, to)); },

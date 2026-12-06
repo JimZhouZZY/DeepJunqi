@@ -116,7 +116,9 @@ class Handler(BaseHTTPRequestHandler):
       path, _, query = self.path.partition("?")
       if path.startswith("/api/models/"):
         ruleset = path.removeprefix("/api/models/")
-        name = parse_qs(query).get("name", [""])[0]
+        params = parse_qs(query)
+        name = params.get("name", [""])[0]
+        coordinate_format = params.get("coordinate_format", [None])[0]
         if ruleset not in MODEL_RULESETS or not name.strip() or len(name) > 255:
           raise RequestError("请选择玩法和模型文件。")
         if self.headers.get_content_type() != "application/octet-stream":
@@ -134,7 +136,11 @@ class Handler(BaseHTTPRequestHandler):
             source.write(chunk)
             remaining -= len(chunk)
           source.seek(0)
-          model = self.server.app.add_model(ruleset, name, source)
+          model = (
+            self.server.app.add_model(ruleset, name, source, coordinate_format)
+            if coordinate_format
+            else self.server.app.add_model(ruleset, name, source)
+          )
         self.send_json(model)
         return
       if path.startswith("/api/two-dark/"):
