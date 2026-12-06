@@ -1253,6 +1253,17 @@ class TwoDarkSession:
     position._restore(self.snapshots[ply])
     return position
 
+  def _display_history(self):
+    # 从落子前的快照取棋名；同步外部棋谱时，只展示本席棋子或当时已公开的工兵。
+    moves = []
+    for event, before in zip(self.history, self.snapshots):
+      src = event["from"]
+      piece = abs(before["board"][src]) if event["actor"] == self.my_side else None
+      if before["known_engineer"][src]:
+        piece = 10
+      moves.append({**event, "piece": PIECE_NAMES.get(piece)})
+    return moves
+
   def state(self) -> dict[str, Any]:
     # 对手回合只录入公开走法，页面不能借合法落点识别内部影子棋种。
     legal = (
@@ -1277,7 +1288,7 @@ class TwoDarkSession:
       "quiet_plies": self.quiet_plies,
       "cells": cells,
       "legal_actions": sorted(legal),
-      "history": self.history.copy(),
+      "history": self._display_history(),
       "my_setup": setup_text(
         canonical_setup(
           self.red_setup if self.my_side == two_dark.RED else self.black_setup,
@@ -1378,6 +1389,7 @@ class TwoDarkLiveSession(TwoDarkSession):
       raise ValueError("当前局面不能这样走。")
     src, dst = divmod(action, two_dark.CELLS)
     actor, flags = self.current_player, self.revealed_flags
+    piece, revealed = PIECE_NAMES[abs(self.board[src])], self.known_engineer[src]
     result = self.environment.step(src, dst)
     self.moved[src] = False
     self._read_position()
@@ -1387,6 +1399,8 @@ class TwoDarkLiveSession(TwoDarkSession):
         "from": src,
         "to": dst,
         "actor": actor,
+        "piece": piece,
+        "revealed": revealed,
         "result": result,
         "result_name": RESULT_NAMES.get(result, "夺旗"),
         "revealed_flags": [b if a != b else None for a, b in zip(flags, self.revealed_flags)],
@@ -1403,6 +1417,9 @@ class TwoDarkLiveSession(TwoDarkSession):
     for event in self.history[:ply]:
       position.play(event["from"] * two_dark.CELLS + event["to"])
     return position
+
+  def _display_history(self):
+    return self.history.copy()
 
   def state(self):
     state = super().state()

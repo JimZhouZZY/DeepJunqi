@@ -90,13 +90,16 @@ export function showValue(title, values, score = null) {
   });
 }
 
-export function candidateButton(label, probability) {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.className = "policy-move";
-  button.style.setProperty("--mass", percent(probability));
-  button.append(span(label), span(policyPercent(probability), "numbers"));
-  return button;
+export function candidateRow(label, probability, preview) {
+  const row = document.createElement("div");
+  row.className = "policy-move";
+  row.style.setProperty("--mass", percent(probability));
+  row.append(span(label), span(policyPercent(probability), "numbers"));
+  row.onpointerenter = (event) => {
+    if (event.pointerType !== "touch") preview(true);
+  };
+  row.onpointerleave = () => preview(false);
+  return row;
 }
 
 // 勾选状态和显示条数由控件自身保存；每种玩法只负责重绘或请求所需分析。
@@ -225,16 +228,18 @@ export function bindPieceDrag(canStart, select, drop) {
 // 列表从新到旧。仅当棋谱内容变化时重建行，回看时保留键盘焦点和滚动位置。
 export function moveHistory(select) {
   const list = el("history");
-  let record;
-  bindHistory(list, select);
+  let record, lastView, interactive;
+  bindHistory(list, select, () => interactive);
 
-  return (key, length, ply, describe) => {
+  return (key, length, ply, view, canSeek, describe) => {
     const focused = list.contains(document.activeElement);
-    if (key !== record) {
+    if (key !== record || lastView !== view || interactive !== canSeek) {
+      interactive = canSeek;
+      lastView = view;
       const rows = [];
       for (let i = length; i >= 0; i--) {
-        const row = document.createElement("button");
-        row.type = "button";
+        const row = document.createElement(interactive ? "button" : "div");
+        if (interactive) row.type = "button";
         row.dataset.ply = i;
         const [label, detail] = describe(i);
         row.append(span(String(i), "muted numbers"), span(label), span(detail || "", "muted"));
@@ -247,7 +252,7 @@ export function moveHistory(select) {
     const active = list.children[length - ply];
     list.querySelector("[aria-current]")?.removeAttribute("aria-current");
     active.setAttribute("aria-current", "step");
-    if (focused) active.focus({ preventScroll: true });
+    if (focused && interactive) active.focus({ preventScroll: true });
     const box = list.getBoundingClientRect(),
       item = active.getBoundingClientRect();
     if (item.top < box.top) list.scrollTop += item.top - box.top;

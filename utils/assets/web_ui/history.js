@@ -1,14 +1,14 @@
 // 从列表实际顺序选择相邻手，在线对局和离线棋谱可各自决定顺排或倒排。
-export function bindHistory(list, select) {
+export function bindHistory(list, select, canSeek = () => true) {
   const current = () => list.querySelector('[aria-current="step"]');
   function choose(row) {
-    if (row && row !== current()) select(Number(row.dataset.ply));
+    if (canSeek() && row && row !== current()) select(Number(row.dataset.ply));
   }
 
   list.addEventListener("click", (event) => choose(event.target.closest("button[data-ply]")));
   list.addEventListener("keydown", (event) => {
     const active = current();
-    if (!active) return;
+    if (!canSeek() || !active) return;
     const targets = {
       ArrowUp: active.previousElementSibling,
       ArrowDown: active.nextElementSibling,
@@ -25,6 +25,7 @@ export function bindHistory(list, select) {
     "wheel",
     (event) => {
       if (
+        !canSeek() ||
         event.ctrlKey ||
         !event.deltaY ||
         list.childElementCount < 2 ||

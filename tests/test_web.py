@@ -242,6 +242,8 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
       op = "move" if own else "advance"
       after = app.two_dark_request(start["id"] + "/" + op, {"action": action, "ply": ply})
       event = after["history"][-1]
+      self.assertEqual(event["piece"], frame["cells"][event["from"]]["face"])
+      self.assertEqual(event["revealed"], frame["cells"][event["from"]]["revealed"])
       self.assertEqual(referee.step(event["from"], event["to"]), event["result"])
       self.assertEqual(game.board, referee.perfect_state())
       self.assertEqual(game.quiet_plies, referee.no_capture_ply)
@@ -319,6 +321,20 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
       self.assertNotEqual(third["label"], second["label"])
       app.two_dark_request("select-model", {"model": second["id"]})
       self.assertIs(app.manual_game.policy, app.two_policies[second["id"]])
+
+  def test_recorded_history_names_follow_the_observers_information(self):
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      src, dst = next(
+        divmod(action, 60)
+        for action in opening["legal_actions"]
+        if opening["cells"][action % 60]["owner"] is None
+      )
+      moved = game.commit(src, dst, 0)
+      self.assertEqual(moved["history"][0]["piece"], opening["cells"][src]["label"])
+      self.assertIsNone(game.set_side(-opening["my_side"])["history"][0]["piece"])
+      self.assertNotIn("piece", game.export()["history"][0])
 
   def test_revisit_then_undo_uses_the_original_private_position(self):
 
