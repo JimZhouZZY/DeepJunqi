@@ -150,21 +150,31 @@ def evaluate(
   candidate_setup=None,
   opponent_setup=None,
   shared_setup=None,
+  record_layouts=False,
+  layout_seed=None,
   diagnostics=False,
   allow_pass=False,
 ):
-  """Swap sides and keep the absolute first seat fixed within each pair."""
+  """执行两方的一组换边赛，每对比赛保持绝对先手一致。
+
+  使用共享布阵时，两盘沿用相同的四席布局。layout_seed 仅控制这组布局的抽样；
+  record_layouts 将实际布局编号和裁判胜方写入赛果，供调用方汇总。
+  """
   if pairs < 1 or batch_size < 1:
     raise ValueError("pairs and batch-size must be positive")
   team_setups = candidate_setup is not None or opponent_setup is not None
   if shared_setup is not None and team_setups:
     raise ValueError("shared setup is incompatible with team setup policies")
+  if record_layouts and not hasattr(shared_setup, "layouts"):
+    raise ValueError("recording layout IDs requires a shared layout library")
   start = perf_counter()
   # 阵型、两盘行棋、区间重采样各用独立随机流，互不影响采样序列。
   layouts_rng, even_rng, odd_rng, interval_rng, setup_rng = [
     np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(5)
   ]
   if shared_setup is not None:
+    if layout_seed is not None:
+      setup_rng = np.random.default_rng(layout_seed)
     shared_layouts = _sample_layouts(shared_setup, pairs * SEATS, setup_rng)
     shared_layouts = shared_layouts.reshape(pairs, SEATS, LAYOUT_SIZE)
   else:
@@ -233,6 +243,19 @@ def evaluate(
       "quiet_limit_draws": report.quiet_limit_draws,
       "median_max_quiet_plies": float(np.median(max_quiet)),
     }
+  if record_layouts:
+    # 两盘的绝对座位和布局不变。把候选方视角的结果转回裁判队号，和棋记为 -1。
+    layout_ids = {row.tobytes(): i for i, row in enumerate(shared_setup.layouts)}
+    result["layout_pairs"] = [
+      {
+        "seats": [layout_ids[row.tobytes()] for row in board],
+        "winners": [
+          -1 if outcome == 0 else side if outcome > 0 else 1 - side
+          for side, outcome in enumerate(scores)
+        ],
+      }
+      for board, scores in zip(shared_layouts, outcomes)
+    ]
   if allow_pass:
     result["allow_pass"] = True
   return result
