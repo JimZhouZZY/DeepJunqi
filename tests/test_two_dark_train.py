@@ -13,9 +13,9 @@ from junqi.move_train import (
   _td_lambda_gae,
   _uniform_log_prior,
   source_uniform_log_prior,
-  terminal_outcomes,
 )
 from junqi.networks import AtaraxosMoveNet
+from junqi.rewards import two_dark_outcomes
 
 
 @pytest.mark.parametrize("version", ["v1", "v2", "v5"])
@@ -70,7 +70,7 @@ def test_two_dark_terminal_outcome_is_relative_to_acting_seat():
   winner_relative_to_first = torch.tensor([0, 0, 1, -1])
   done = torch.tensor([True, True, True, False])
   relative_first = torch.tensor([0, 1, 1, 0])
-  outcomes = terminal_outcomes(winner_relative_to_first, done, relative_first)
+  outcomes = two_dark_outcomes(winner_relative_to_first, done, relative_first)
   torch.testing.assert_close(outcomes, torch.tensor([1.0, -1.0, 1.0, 0.0]))
 
 
