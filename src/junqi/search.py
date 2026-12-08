@@ -644,7 +644,9 @@ class SearchPolicy:
 
 
 # 对照评测：同一冻结权重，一队搜索、一队直接出手，每组阵型换边各下一局。
-def evaluate_search(search, direct, *, pairs, seed, setup=None, allow_pass=False, progress=None):
+def evaluate_search(
+  search, direct, *, pairs, seed, setup=None, allow_pass=False, direction=1, progress=None
+):
   from .arena import play_game
 
   rng = np.random.default_rng(seed)
@@ -667,6 +669,7 @@ def evaluate_search(search, direct, *, pairs, seed, setup=None, allow_pass=False
         move_seed=move_seed + leg,
         first=(first + leg) % SEATS,
         allow_pass=allow_pass,
+        direction=direction,
         layouts=np.roll(layouts, leg, axis=0),
       )
       outcome = "draw" if winner < 0 else "win" if winner == leg else "loss"
@@ -700,6 +703,7 @@ def main(argv=None):
   parser.add_argument("--seed", type=int, default=420142)
   parser.add_argument("--device", default="cpu")
   parser.add_argument("--allow-pass", action="store_true")
+  parser.add_argument("--direction", type=int, choices=(1, -1), default=1, help="行棋方向")
   parser.add_argument("--direct-temperature", type=float, default=1.0)
   parser.add_argument("--rollouts", type=int, default=256)
   parser.add_argument("--depth", type=int, default=16)
@@ -742,6 +746,7 @@ def main(argv=None):
       seed=args.seed,
       setup=setup,
       allow_pass=args.allow_pass,
+      direction=args.direction,
       progress=lambda done, results: print(json.dumps({"pairs": done, **results}), flush=True),
     )
   except (ValueError, OSError) as error:
@@ -751,6 +756,7 @@ def main(argv=None):
     "setup": None if args.setup is None else str(args.setup),
     "seed": args.seed,
     "allow_pass": args.allow_pass,
+    "direction": args.direction,
     "direct_temperature": args.direct_temperature,
     **options,
   }
