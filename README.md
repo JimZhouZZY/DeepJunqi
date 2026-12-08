@@ -11,6 +11,16 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 ## 战力
 
+### 双暗
+
+下图展示双暗 v12 正式训练的 Elo 随训练更新数的变化。阴影表示逐点近似 95% 区间。
+
+![双暗 v12 战力图](docs/two-dark-elo-by-update.png)
+
+共列出 309 个 checkpoint，第 16,750 次更新的 Elo 排名第一（1,653.0）。[完整战力表](docs/two-dark-elo.md)
+
+### 四暗
+
 下图展示**四暗行棋**模型的 Elo 随累计训练代数的变化。阴影表示各模型 Elo 的 95% 置信区间。
 
 ![四暗战力图](docs/elo-by-generation.png)
@@ -266,6 +276,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [手动对弈](docs/two-dark-human-adapter.md) | 布阵、战果录入、模型建议与复盘 |
 | 双暗 | [教师预训练与热启动](docs/two-dark-warm-start.md) | 固定布局实验的模仿及热启动命令 |
 | 双暗 | [开发交接记录](docs/two-dark-handoff.md) | 构建、验证、评测与文件来源 |
+| 双暗 | [模型战力表](docs/two-dark-elo.md) | v12 正式训练的 Elo、名次与胜和负场数 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
