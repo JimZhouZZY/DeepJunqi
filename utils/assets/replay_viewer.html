@@ -79,18 +79,6 @@
         align-items: center;
         border-bottom: 1px solid var(--line);
       }
-      .mark {
-        display: grid;
-        place-items: center;
-        width: 31px;
-        height: 31px;
-        border: 1px solid #796848;
-        border-radius: 8px;
-        color: var(--accent);
-        font:
-          700 15px ui-monospace,
-          monospace;
-      }
       .wordmark {
         letter-spacing: 0.14em;
         font-weight: 760;
@@ -169,28 +157,7 @@
         gap: 10px;
         padding: 7px 14px;
       }
-      .turn {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 13px;
-        font-weight: 650;
-      }
-      .dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: var(--accent);
-        flex: 0 0 auto;
-      }
-      .dot[data-team="0"] {
-        background: var(--a);
-      }
-      .dot[data-team="1"] {
-        background: var(--b);
-      }
-      .board-top label,
-      .speed-label {
+      .board-top label {
         display: flex;
         align-items: center;
         gap: 8px;
@@ -200,16 +167,12 @@
       .board-top select {
         padding: 5px 8px;
       }
-      .board-stage {
-        background: #222c2a;
-        padding: 10px;
-      }
       .board {
         position: relative;
         isolation: isolate;
         margin: auto;
         width: 100%;
-        max-width: 578px;
+        max-width: min(100%, max(570px, calc(100dvh - 160px)));
         aspect-ratio: 1;
         container-type: inline-size;
         border-radius: 8px;
@@ -278,55 +241,6 @@
           0 0 0 0.28cqw #49351c,
           0 0 0 0.66cqw #f5bc50;
       }
-      .controls {
-        padding: 8px 13px 11px;
-      }
-      .timeline-row {
-        display: flex;
-        align-items: center;
-        gap: 13px;
-      }
-      #timeline {
-        flex: 1;
-        min-width: 0;
-        accent-color: var(--accent);
-        cursor: pointer;
-      }
-      #position {
-        color: var(--accent);
-        font:
-          600 12px ui-monospace,
-          monospace;
-        min-width: 76px;
-        text-align: right;
-        white-space: nowrap;
-      }
-      .transport {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-      }
-      .transport button {
-        padding: 4px 9px;
-        min-width: 37px;
-        font-size: 13px;
-      }
-      .transport #play {
-        background: var(--accent);
-        color: #292417;
-        border-color: var(--accent);
-        min-width: 72px;
-        font-weight: 700;
-      }
-      .transport #play:hover:not(:disabled) {
-        background: #f5d8a8;
-      }
-      .speed-label {
-        margin-left: auto;
-      }
-      .speed-label select {
-        padding: 3px 5px;
-      }
       .sidebar {
         display: flex;
         flex-direction: column;
@@ -375,11 +289,6 @@
       .roster [data-alive="false"] {
         color: #869088;
         text-decoration: line-through;
-      }
-      .chapters {
-        display: grid;
-        gap: 5px;
-        margin-top: 8px;
       }
       .chapter {
         width: 100%;
@@ -465,12 +374,6 @@
         color: var(--muted);
         overflow-wrap: anywhere;
       }
-      .footnote {
-        color: var(--muted);
-        font-size: 11px;
-        margin: 12px 3px 0;
-        line-height: 1.65;
-      }
       @media (max-width: 830px) {
         .shell {
           padding: 0 15px 22px;
@@ -501,19 +404,8 @@
         .replay {
           grid-template-columns: minmax(0, 1fr);
         }
-        .board-stage {
-          padding: 5px;
-        }
         .move-list {
           height: 230px;
-        }
-      }
-      @media (max-width: 350px) {
-        .transport {
-          flex-wrap: wrap;
-        }
-        .speed-label {
-          margin-left: 0;
         }
       }
     </style>
@@ -521,8 +413,7 @@
   <body>
     <main class="shell">
       <header class="masthead">
-        <span class="mark" aria-hidden="true">棋</span><span class="wordmark">JUNQI REPLAY</span
-        ><span class="ruleset">四暗军棋</span>
+        <span class="wordmark">DeepJunqi</span>
       </header>
       <section class="intro" aria-labelledby="title">
         <div>
@@ -535,11 +426,8 @@
         </div>
       </section>
       <div class="replay" id="replay">
-        <section class="panel" aria-label="棋盘和播放控制">
+        <section aria-label="棋盘">
           <div class="board-top">
-            <span class="turn" aria-live="polite"
-              ><i class="dot" id="turn-dot" aria-hidden="true"></i><span id="turn"></span
-            ></span>
             <label
               >视角
               <select id="perspective" aria-label="切换观察视角">
@@ -551,35 +439,9 @@
               </select></label
             >
           </div>
-          <div class="board-stage">
-            <div class="board" id="board" role="group" aria-label="四暗军棋棋盘">
-              <canvas id="map" width="1200" height="1200" aria-hidden="true"></canvas>
-              <div class="piece-layer" id="pieces" aria-label="棋子"></div>
-            </div>
-          </div>
-          <div class="controls">
-            <div class="timeline-row">
-              <input id="timeline" type="range" min="0" value="0" aria-label="对局进度" /><output
-                id="position"
-                for="timeline"
-              ></output>
-            </div>
-            <div class="transport">
-              <button id="first" title="回到布阵 (Home)" aria-label="回到布阵">⏮</button>
-              <button id="previous" title="上一步 (←)" aria-label="上一步">←</button>
-              <button id="play" title="播放或暂停 (空格)" aria-pressed="false">▶ 播放</button>
-              <button id="next" title="下一步 (→)" aria-label="下一步">→</button>
-              <button id="last" title="跳到终局 (End)" aria-label="跳到终局">⏭</button>
-              <label class="speed-label"
-                >速度
-                <select id="speed" aria-label="播放速度">
-                  <option value="0.5">0.5×</option>
-                  <option value="1" selected>1×</option>
-                  <option value="2">2×</option>
-                  <option value="4">4×</option>
-                </select></label
-              >
-            </div>
+          <div class="board" id="board" role="group" aria-label="四暗军棋棋盘">
+            <canvas id="map" width="1200" height="1200" aria-hidden="true"></canvas>
+            <div class="piece-layer" id="pieces" aria-label="棋子"></div>
           </div>
         </section>
         <aside class="sidebar" aria-label="走子记录">
@@ -589,34 +451,22 @@
             <p id="detail" class="detail"></p>
             <div id="roster" class="roster"></div>
           </section>
-          <section
-            id="highlight-panel"
-            class="panel block"
-            aria-labelledby="highlight-title"
-            hidden
-          >
-            <h2 id="highlight-title">关键走子</h2>
-            <div id="highlights" class="chapters"></div>
-          </section>
           <section class="panel" aria-labelledby="log-title">
             <div class="list-top">
-              <h2 id="log-title">对局记录</h2>
-              <span id="total-moves"></span>
+              <h2 id="log-title">走子历史</h2>
+              <span id="position"></span>
             </div>
             <div id="move-list" class="move-list" aria-label="逐步跳转"></div>
           </section>
         </aside>
       </div>
-      <p class="footnote" id="footnote">
-        棋盘上的标记连接当前走法的起点和终点。键盘 ← / → 逐步回放，空格播放或暂停。
-      </p>
       <p id="error" role="alert" hidden></p>
     </main>
     <script id="replay-data" type="application/json">
       __REPLAY_DATA__
     </script>
-    <script>
-      "use strict";
+    <script type="module">
+      __HISTORY_MODULE__
       (() => {
         const byId = (id) => document.getElementById(id);
         const seats = ["北", "东", "南", "西"];
@@ -642,7 +492,6 @@
           if (!data.frames.length) throw new Error("empty replay");
         } catch (error) {
           byId("replay").hidden = true;
-          byId("footnote").hidden = true;
           byId("error").hidden = false;
           byId("error").textContent = "无法读取棋谱。请使用 junqi 的导出命令生成回放页面。";
           return;
@@ -651,8 +500,6 @@
         const { board, frames } = data;
         const teams = data.teams || ["北南队", "东西队"];
         const end = frames.length - 1;
-        const timeline = byId("timeline");
-        const play = byId("play");
         const perspective = byId("perspective");
         const log = byId("move-list");
         const canvas = byId("map");
@@ -661,7 +508,6 @@
         const scale = size / 17.9;
         const margin = 0.95;
         let ply = Math.max(0, Math.min(end, Number(data.initial_ply) || 0));
-        let timer = null;
         let activeLog = null;
         let visibleLogEnd = end;
         const moves = [];
@@ -670,8 +516,6 @@
         byId("subtitle").textContent = data.subtitle || "";
         byId("team-a").textContent = "北南 · " + teams[0];
         byId("team-b").textContent = "东西 · " + teams[1];
-        byId("total-moves").textContent = end + " 步";
-        timeline.max = end;
 
         function labelCell(cell) {
           if (cell < 120) {
@@ -697,7 +541,6 @@
           button.className = className;
           button.dataset.ply = index;
           button.setAttribute("aria-label", index ? "跳到第 " + index + " 步" : "回到布阵");
-          button.addEventListener("click", () => seek(index));
           return button;
         }
 
@@ -728,14 +571,9 @@
         for (const highlight of data.highlights || []) {
           const index = highlight.ply;
           if (!Number.isInteger(index) || index < 0 || index > end) continue;
-          const button = stepButton(index, "chapter");
-          button.append(span("num", String(index).padStart(3, "0")));
-          const description = document.createElement("span");
-          description.append(span("label", highlight.label));
-          if (highlight.detail) description.append(span("note", highlight.detail));
-          button.append(description);
-          chapters.push(button);
-          byId("highlights").append(button);
+          const note = span("note", [highlight.label, highlight.detail].filter(Boolean).join(" · "));
+          moves[index].append(note);
+          chapters.push(note);
         }
 
         const points = board.coordinates.map(([x, y]) => [x + margin, y + margin]);
@@ -943,15 +781,7 @@
           updateLog(observer);
           drawMove(event);
           drawPieces(frame, observer);
-          timeline.value = ply;
-          timeline.setAttribute("aria-valuetext", "第 " + ply + " 步，共 " + end + " 步");
           byId("position").textContent = ply + " / " + end;
-          byId("turn").textContent = frame.done
-            ? frame.winner < 0
-              ? "终局 · 和棋"
-              : "终局 · " + teams[frame.winner] + "获胜"
-            : seats[frame.turn] + "方行棋";
-          byId("turn-dot").dataset.team = frame.done ? frame.winner : frame.turn % 2;
           byId("outcome").textContent = event
             ? seats[event.actor] + "方 · " + (event.pass ? "跳过" : outcomes[event.outcome])
             : "开局布阵";
@@ -962,6 +792,7 @@
             }
             for (const seat of event.eliminated || []) details.push(seats[seat] + "方出局");
           }
+          if (frame.done) details.push(frame.winner < 0 ? "和棋" : teams[frame.winner] + "获胜");
           byId("detail").textContent = details.join(" · ");
           const roster = frame.alive.map((alive, seat) => {
             const item = span("side-" + (seat % 2 ? "b" : "a"), seats[seat] + "方");
@@ -971,9 +802,6 @@
             return item;
           });
           byId("roster").replaceChildren(...roster);
-          byId("first").disabled = byId("previous").disabled = ply === 0;
-          byId("last").disabled = byId("next").disabled = ply === end;
-          play.disabled = end === 0;
           if (activeLog) activeLog.removeAttribute("aria-current");
           activeLog = moves[ply];
           activeLog.setAttribute("aria-current", "step");
@@ -982,65 +810,17 @@
           if (itemRect.top < listRect.top || itemRect.bottom > listRect.bottom) {
             log.scrollTop += itemRect.top - listRect.top - log.clientHeight / 2;
           }
-          byId("highlight-panel").hidden = observer !== "referee" || chapters.length === 0;
-          for (const chapter of chapters)
-            chapter.setAttribute("aria-current", Number(chapter.dataset.ply) === ply);
+          for (const note of chapters) note.hidden = observer !== "referee";
         }
 
-        function seek(index, pause = true) {
-          if (pause) stop();
-          ply = Math.max(0, Math.min(end, Math.trunc(index)));
+        function seek(index) {
+          ply = Math.max(0, Math.min(end, index));
           render();
+          if (log.contains(document.activeElement)) moves[ply].focus({ preventScroll: true });
         }
 
-        function stop() {
-          if (timer !== null) clearInterval(timer);
-          timer = null;
-          play.textContent = "▶ 播放";
-          play.setAttribute("aria-pressed", "false");
-        }
-
-        function start() {
-          stop();
-          if (ply === end) seek(0, false);
-          play.textContent = "Ⅱ 暂停";
-          play.setAttribute("aria-pressed", "true");
-          timer = setInterval(
-            () => {
-              seek(ply + 1, false);
-              if (ply === end) stop();
-            },
-            700 / Number(byId("speed").value),
-          );
-        }
-
-        play.addEventListener("click", () => (timer === null ? start() : stop()));
-        timeline.addEventListener("input", () => seek(Number(timeline.value)));
         perspective.addEventListener("change", render);
-        byId("speed").addEventListener("change", () => {
-          if (timer !== null) start();
-        });
-        byId("first").addEventListener("click", () => seek(0));
-        byId("previous").addEventListener("click", () => seek(ply - 1));
-        byId("next").addEventListener("click", () => seek(ply + 1));
-        byId("last").addEventListener("click", () => seek(end));
-        document.addEventListener("keydown", (event) => {
-          if (
-            event.altKey ||
-            event.ctrlKey ||
-            event.metaKey ||
-            event.target.matches("input, select, textarea")
-          )
-            return;
-          if (event.key === "ArrowLeft") seek(ply - 1);
-          else if (event.key === "ArrowRight") seek(ply + 1);
-          else if (event.key === "Home") seek(0);
-          else if (event.key === "End") seek(end);
-          else if (event.code === "Space" && !event.target.matches("button") && !play.disabled)
-            play.click();
-          else return;
-          event.preventDefault();
-        });
+        bindHistory(log, seek);
         render();
       })();
     </script>

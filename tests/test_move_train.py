@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, PASS_ACTION, RULESET, SEATS, checkpoint, move_train
+from junqi import CELLS, PASS_ACTION, RULESET, SEATS, checkpoint, move_train, rewards
 from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
@@ -21,7 +21,6 @@ from junqi.move_train import (
   resolved_config,
   run,
   source_uniform_log_prior,
-  team_targets,
 )
 
 
@@ -154,7 +153,9 @@ class TrainingTests(unittest.TestCase):
     winners = np.array([0, 1, -1])
     env = np.array([0, 0, 0, 1, 1, 2])
     seats = np.array([0, 1, 2, 3, 2, 1])
-    np.testing.assert_array_equal(team_targets(winners, env, seats), [1, -1, 1, 1, -1, 0])
+    np.testing.assert_array_equal(
+      rewards.four_dark_outcomes(winners[env], seats), [1, -1, 1, 1, -1, 0]
+    )
 
   def test_subset_legal_reorders_rows_without_shifting_local_action_indices(self):
     ids = np.arange(5, dtype=np.int32)
@@ -211,7 +212,6 @@ class TrainingTests(unittest.TestCase):
 
   def test_length_reward_decay_and_hard_limit(self):
     plies = np.array([499, 500, 501, 650, 799, 800, 801])
-    config = Config(max_plies=800)
     for base, expected in (
       (1, [1, 1, 149 / 150, 0, -149 / 150, -1, -1]),
       (0, [0, 0, -1 / 300, -0.5, -299 / 300, -1, -1]),
@@ -219,10 +219,33 @@ class TrainingTests(unittest.TestCase):
       (-0.3, [-0.3, -0.3, -0.3 - 0.7 / 300, -0.65, -1 + 0.7 / 300, -1, -1]),
     ):
       with self.subTest(base=base):
-        values = move_train.length_adjusted_returns(
-          np.full(len(plies), base, dtype=np.float32), plies, config
+        values = rewards.four_dark_terminal_reward(
+          np.full(len(plies), base, dtype=np.float32),
+          0,
+          0,
+          plies=plies,
+          length_penalty_start=500,
+          max_plies=800,
         )
         np.testing.assert_allclose(values, expected, rtol=0, atol=1e-7)
+
+  def test_quiet_penalty_cap_on_numpy_and_torch(self):
+    collisions = np.array([0, 3, 10, 17], dtype=np.int32)
+    pieces = np.array([100, 50, 20, 0], dtype=np.int32)
+    cells = np.zeros((4, CELLS, 2), dtype=np.int32)
+    cells[:, :, 1] = np.where(np.arange(CELLS) < pieces[:, None], 0, -1)
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for basis, expected in (("collisions", [1, 0.7, 0, 0]), ("remaining-pieces", [1, 0.5, 0.2, 0])):
+      config = Config(quiet_draw_penalty_basis=basis, quiet_draw_collision_limit=10)
+      np.testing.assert_allclose(move_train._penalty_cap(config, cells, collisions), expected)
+      for device in devices:
+        with self.subTest(basis=basis, device=device):
+          cap = move_train._penalty_cap(
+            config, torch.from_numpy(cells).to(device), torch.from_numpy(collisions).to(device)
+          )
+          torch.testing.assert_close(
+            cap, torch.tensor(expected, device=device, dtype=torch.float32)
+          )
 
   def test_length_cutoff_overrides_same_ply_win_for_every_seat(self):
     # Even a seat that last acted much earlier receives its team's real terminal reward.

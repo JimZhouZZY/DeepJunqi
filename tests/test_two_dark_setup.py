@@ -40,6 +40,26 @@ def test_setup_loss_has_finite_linear_entropy_target_and_gradients():
   assert any(parameter.grad is not None for parameter in model.parameters())
 
 
+def test_setup_draw_penalty_changes_policy_loss_but_keeps_outcome_labels():
+  torch.manual_seed(17)
+  model = AtaraxosSetupNet(width=16, depth=1, heads=2).eval()
+  samples = sample_setup_pool(model, 2, np.random.default_rng(17), "cpu")
+  outcomes = torch.tensor([[0.0, 25.0], [1.0, 40.0]])
+  _, base = setup_loss(model, samples, outcomes, update=1)
+  _, shaped = setup_loss(
+    model, samples, outcomes, update=1, draw_penalty=0.02, draw_material_beta=0.2
+  )
+  assert shaped["setup_policy_loss"] > base["setup_policy_loss"]
+  assert shaped["setup_value_loss"] == base["setup_value_loss"]
+
+  # 只有和棋才计剩子罚分。胜局的剩子数变化不影响任何损失。
+  outcomes[1, 1] = 5
+  _, changed = setup_loss(
+    model, samples, outcomes, update=1, draw_penalty=0.02, draw_material_beta=0.2
+  )
+  assert changed == shaped
+
+
 def test_completed_games_keep_paired_setups_and_sampling_order():
   model = AtaraxosSetupNet(width=16, depth=1, heads=2)
   samples = sample_setup_pool(model, 6, np.random.default_rng(17), "cpu")

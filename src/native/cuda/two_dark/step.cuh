@@ -2,6 +2,16 @@
 
 #include "device.cuh"
 
+namespace legal_detail {
+__device__ inline bool restricts_source(const DeviceGame &game, int seat, int source) {
+  return game.repetition_mode == RepetitionRule::two_square && game.trails[seat].restricts_source(source);
+}
+
+__device__ inline bool blocks_destination(const DeviceGame &game, int seat, int source, int destination) {
+  return game.trails[seat].blocks(source, destination);
+}
+} // namespace legal_detail
+
 #include "../legal.cuh"
 
 namespace step_detail {
@@ -13,8 +23,6 @@ inline constexpr int bomb = 10;
 inline constexpr int flag = 11;
 inline constexpr int unknown = 12;
 inline constexpr int headquarters = 3;
-inline constexpr int quiet_limit = 200;
-inline constexpr int max_ply = 1000;
 
 enum Result { quiet, attacker_wins, defender_wins, both_removed };
 
@@ -326,6 +334,15 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   const bool reveal_engineer =
     attacker == engineer && (game.known_engineer[source] ||
                              !can_move_to(game, board, attacker_seat, source, target, false));
+  if (game.repetition_mode == RepetitionRule::two_square) {
+    auto &trail = game.trails[attacker_seat];
+    if (result == quiet || result == attacker_wins)
+      trail.record(source, target);
+    else
+      trail = {};
+    if (defender_seat != no_cell && result != defender_wins)
+      game.trails[defender_seat].forget(target);
+  }
   clear_piece(game, source);
   if (result == quiet || result == attacker_wins) {
     game.owner[target] = attacker_seat;
@@ -352,8 +369,10 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
   advance_turn(game, board, (attacker_seat + 1) % seats, event);
-  if (!game.done && (game.ply >= max_ply || game.quiet_plies >= quiet_limit ||
-                     repetition_count(game, state_key(game)) >= 3)) {
+  if (!game.done && (game.ply >= game.ply_limit ||
+                     (game.no_combat_limit > 0 && game.quiet_plies >= game.no_combat_limit) ||
+                     (game.repetition_mode == RepetitionRule::threefold &&
+                      repetition_count(game, state_key(game)) >= junqi::twodark::threefold_limit))) {
     game.done = 1;
     game.turn = no_cell;
     game.winner = -1;

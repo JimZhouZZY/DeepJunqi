@@ -10,10 +10,85 @@ from unittest.mock import patch
 
 import numpy as np
 
-from utils.elo import ELO_SCALE, fit_elo, main
+from utils.elo import ELO_SCALE, fit_elo, layout_report, main
 
 
 class EloTests(unittest.TestCase):
+  def test_layout_rotation_only_changes_the_opening_seed(self):
+    from junqi import judge
+    from junqi.arena import evaluate
+
+    with TemporaryDirectory() as folder:
+      root = Path(folder)
+      weights = [root / f"{name}.pt" for name in ("a", "b", "c")]
+      for path in weights:
+        path.touch()
+      bank = root / "layouts.json"
+      bank.write_text(
+        json.dumps(
+          {
+            "format": "junqi-human-layouts-v2",
+            "ruleset": "four-dark-v1",
+            "layouts": judge.random_layouts(42).tolist(),
+          }
+        )
+      )
+
+      for rotate in (False, True):
+        with self.subTest(rotate=rotate):
+          output = root / ("rotated" if rotate else "fixed")
+          args = [
+            "--models",
+            *map(str, weights),
+            "--setup",
+            str(bank),
+            "--pairs",
+            "1",
+            "--output",
+            str(output),
+          ]
+          if rotate:
+            args.append("--rotate-layouts")
+
+          # 固定每盘终局，使检查只依赖联赛传入的种子、换边与结果汇总。
+          with (
+            patch("junqi.agent.make_policy") as policy,
+            patch("junqi.arena.play_leg", return_value=(np.array([1]), np.array([8]))),
+            patch("junqi.arena.evaluate", wraps=evaluate) as play,
+          ):
+            policy.return_value.name = "test"
+            main(args)
+            calls = [c.kwargs for c in play.call_args_list]
+          self.assertEqual(
+            [c["layout_seed"] for c in calls], [43, 44, 45] if rotate else [None] * 3
+          )
+          self.assertTrue(all(c["seed"] == 42 and c["record_layouts"] for c in calls))
+          report = json.loads((output / "layout-rates.json").read_text())
+          self.assertEqual(report["recorded_games"], 6)
+          self.assertEqual(sum(row["appearances"] for row in report["layouts"]), 24)
+          with patch(
+            "junqi.arena.evaluate", side_effect=AssertionError("completed match repeated")
+          ):
+            main([*args, "--resume"])
+
+  def test_layout_rates_count_both_teams_draws_and_repeated_layouts(self):
+    match = {
+      "games": 4,
+      "layout_pairs": [
+        {"seats": [0, 1, 0, 2], "winners": [0, -1]},
+        {"seats": [2, 0, 1, 2], "winners": [1, 1]},
+      ],
+    }
+    report = layout_report([{"games": 16}, match], [[i] for i in range(4)])
+    self.assertEqual(report["recorded_games"], 4)
+    rows = report["layouts"]
+    self.assertEqual(
+      [(r["wins"], r["draws"], r["losses"]) for r in rows],
+      [(4, 2, 0), (0, 1, 3), (2, 1, 3), (0, 0, 0)],
+    )
+    self.assertAlmostEqual(rows[0]["win_rate"], 4 / 6)
+    self.assertIsNone(rows[3]["win_rate"])
+
   def test_model_list_requires_distinct_files_and_existing_files(self):
     with TemporaryDirectory() as folder:
       base = ["--output", str(Path(folder) / "result"), "--models"]

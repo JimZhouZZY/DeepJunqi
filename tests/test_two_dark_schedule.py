@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from utils.two_dark_page import eval_watch, schedule
+from utils.evaluation import eval_watch, schedule
 
 
 def evaluation(games):
@@ -86,7 +86,8 @@ def test_watcher_forwards_the_game_count_to_arena_and_summary(tmp_path, monkeypa
   eval_watch.run_eval(args, 50, checkpoint, tmp_path)
   assert [command[command.index("--games") + 1] for command in commands] == ["24", "24"]
   summary = json.loads((tmp_path / "summary.jsonl").read_text(encoding="utf-8"))
-  assert summary["combined_eval_score"] == 0.5
+  assert summary["combined_eval_score"] == 0.25
+  assert summary["random_score_all"] == 0.75
   assert summary["fixed_reference_score_all"] == 0.25
 
 

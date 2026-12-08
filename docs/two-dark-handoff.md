@@ -1,66 +1,73 @@
 # 双暗军棋训练与交接
 
-双暗军棋已合入主分支。双暗 CUDA 裁判支持固定布阵的行棋训练，也支持在同一批自博弈对局上联合学习行棋与布阵。
+## 构建和验证
 
-## 从仓库根目录运行
+以下训练命令使用 Linux 或 WSL、带 CUDA 的 PyTorch 和相应的 CUDA 工具链。构建共享库前按目标设备设置 `CUDA_ARCH`。多卡训练进程使用 NCCL。
 
 ```sh
 python -m pip install -e '.[dev]'
+bash utils/build_cuda.sh --ruleset two-dark-v1
 cmake -S . -B build-check -DJUNQI_PYTHON=ON
 cmake --build build-check --config Release --parallel
 ctest --test-dir build-check -C Release --output-on-failure
-python -m pytest -q tests/test_two_dark.py tests/test_two_dark_setup.py \
-  tests/test_two_dark_setup_geometry.py tests/test_two_dark_train.py
+python -m pytest -q tests/test_two_dark_training_rules.py tests/test_two_dark_segment_terminal.py tests/test_two_dark_setup.py
 ```
 
-训练使用 Linux 或 WSL、支持 NCCL 的 PyTorch 和 CUDA 工具链。以下示例使用 Bash。先将 `CUDA_ARCH` 设为目标 GPU 的 CUDA 架构，并将 `CUDA_VISIBLE_DEVICES` 和 `JUNQI_GPU_COUNT` 设为本次获分配的设备及数量。
+## 联合训练
+
+`junqi.joint_train` 从同一批自博弈中学习行棋和布阵。行棋以相邻两个片段估算回报，后一个片段提供后继状态。已结束的对局在下一片段开始时独立重开，从按最新布阵策略生成的池中取阵。布阵回放保存阵型和对应的终局结果。
 
 ```sh
-bash utils/build_cuda.sh --ruleset two-dark-v1
-python -m torch.distributed.run --standalone --nproc_per_node="$JUNQI_GPU_COUNT" \
-  -m junqi.joint_train --output-dir runs/two-dark --envs 96 --updates 100
-python -m utils.two_dark_page.build_layout_library --output runs/eval-layouts.npz --count 8192
+python -m junqi.joint_train --output-dir runs/two-dark-smoke --envs 32 --updates 3
+python -m torch.distributed.run --standalone --nproc-per-node="$JUNQI_GPU_COUNT" \
+  -m junqi.joint_train --output-dir runs/two-dark --envs 4096 --updates 1000 \
+  --milestone-updates 50 --checkpoint-every 10 --retain-every 500
 ```
 
-在原运行目录续训时，使用 `--resume runs/two-dark/latest.pt`，并沿用网络尺寸。此文件默认每 10 次更新保存一次，里程碑及计划结束时也会保存。它保存优化器、布阵回放和 PyTorch 随机状态。每 50 次更新生成独立评测快照，保存行棋与布阵权重。
+`--envs` 是每张卡并行采样的棋局数。多卡运行前请设置该任务获分配的 `CUDA_VISIBLE_DEVICES` 与 `JUNQI_GPU_COUNT`，并从适合实际显存容量的批量开始。
 
-启动和恢复时为每局生成红黑两份阵型。之后每轮更新按本进程的环境数生成完整阵型池，从池中依次取出红黑阵型供已结束的棋局重开。`setup_pool_hash` 记录当轮生成的完整阵型池的哈希。
+| 参数 | 默认值 | 定义 |
+| --- | ---: | --- |
+| `--repetition-rule` | `two-square` | 从合法动作中去掉同一棋子在两格间往返时的第四手。另可选 `threefold` 或 `off`。 |
+| `--no-combat-limit` | 100 | 连续多少手没有发生战斗时判和。0 表示关闭。 |
+| `--max-plies` | 1000 | 每局单方落子总数上限。一手指红方或黑方一次落子。 |
+| `--draw-penalty` | 0.02 | 和局的固定成本。 |
+| `--draw-material-beta` | 0.2 | 按终局剩余棋子数施加和局成本的系数。 |
 
-使用独立评测进程时，将它的可见设备限制在获分配的 GPU 范围内。`REFERENCE_PT` 是同一个长期保留的可信基准文件，`REFERENCE_UPDATE` 为其真实更新编号。固定布局评测将候选与基准交换席位，以 `(胜局数 + 0.5 × 和局数) / 总局数` 计算得分。随机对手独立报告。只加载可信来源的 checkpoint。
+和局给双方相同的策略奖励 `-draw_penalty - draw_material_beta × N / 50`，其中 `N` 是两方终局剩余棋子数，50 是开局总数。这个标量进入行棋和布阵的优势估计。价值头仍预测胜、和、负三个类别。评测沿用胜局 1 分、和局 0.5 分、败局 0 分。`metrics.jsonl` 记录决胜局数、各类和局数和平均和局奖励。
+
+常规恢复使用 `--resume runs/two-dark/latest.pt`，自动沿用训练参数并校验进程数。可用 `--resume-override-config` 显式更换训练参数或进程数，网络尺寸沿用快照。新断点逐进程保存布阵回放与 NumPy、PyTorch 随机状态，完整恢复也加载优化器，进行中的对局与阵型池重新生成。旧断点如只保存主进程回放，恢复时各进程沿用该份回放。`--warm-start` 载入权重并从 update 1 建立新运行。评测快照位于 `evaluation-schedule/`，可以用于热启动。按 `--retain-every N` 归档的完整断点位于 `retained/`，评测清理只处理评测目录内的快照。启用剩余棋子惩罚时，恢复早期布阵回放会跳过缺少棋子数的历史和局标签。
+
+## 坐标兼容
+
+新建模型标记 `board-xy-v1`。已知用全零坐标训练的无标签权重，续训或热启动用 `--source-coordinate-format legacy-zero-v1` 声明来源。默认沿用来源编码，旧棋力推理只在该模型输入端代入全零坐标。要将旧模型迁移到真实坐标继续训练，加 `--migrate-legacy-coordinates`，它会把旧坐标的常数项并入线性层偏置，并清零坐标列对应的 Adam 动量。未指定格式的无标签快照沿用上游的真实坐标约定。工作台上传权重时可选择“旧版全零坐标”，本地实战可在开局前选择重复走子规则。只加载可信来源的权重。
+
+## 固定基准评测和看板
 
 ```sh
-python -m utils.two_dark_page.eval_watch --run-dir runs/two-dark \
-  --reference-checkpoint "$REFERENCE_PT" --reference-update "$REFERENCE_UPDATE" \
-  --layout-library runs/eval-layouts.npz
-python -m utils.two_dark_page.update_dashboard --local-run-dir runs/two-dark
+python -m utils.evaluation.eval_watch --run-dir runs/two-dark \
+  --reference-checkpoint "$REFERENCE_PT" --own-layouts --games 512 --batch-games 128
+python -m utils.evaluation.two_dark_dashboard --run-dir runs/two-dark \
+  --output runs/two-dark/dashboard.html
 ```
 
-双击 `artifacts/two-dark-training-dashboard.html` 查看结果。将 `--local-run-dir` 指向训练目录或已通过其他方式取得的本地遥测目录。加 `--watch` 按间隔刷新。
+首次评测将参考权重固定在 `evaluation-schedule/fixed-reference.pt`。候选与基准分别用自己的布阵策略采样，每组成对交换红黑席位，评测优先用 EMA 权重。参考缺少布阵权重时，可用 `--reference-layout-library` 提供明确的阵型库。共用阵型评测沿用 `--layout-library`，省略 `--own-layouts`。无标签的全零基准需传 `--reference-coordinate-format legacy-zero-v1`。
 
-## 审计结果
+`--include-random` 可打开额外监控，随机对手的实胜率达到 99% 后停止该项目的评测。固定基准得分用于排名。每次评测保存换边两场的胜、和、负，并写入 `summary.jsonl`。用 `--once` 补完当前已保存的里程碑后退出。评测进程也应只看见分配给它的 GPU。看板从 update 1 起显示本地日志，生成的 HTML 可双击打开。`--watch-seconds 30` 可定时重写该文件。
 
-- 双人布阵以 25 个可部署格依序采样。黑方引擎顺序由红方格坐标镜像得到，统一处理行营、军旗、地雷和炸弹限制。布阵学习对和局使用零收益标签。
-- GPU 初始隐藏棋种集合按本方大本营到前线的排号计算。战斗后只有阵亡者的身份受亮旗约束，存活司令会保留在候选集合中。GPU 观测补上棋盘坐标，铁路直行只从铁路格出发，扛旗优先于炸弹同归于尽。
-- 删除双人包对未纳入分支的四人扩展符号的引用。移除行棋更新中无法到达的空分组分支，该分支引用了未定义变量。
-- 训练端为评测单独保存里程碑。评测在汇总写完后标记完成，清理工具保留尚未评测的里程碑。
-- 真人适配器从已安装的 Python 包加载引擎，HTTP 接口绑定本机，校验 Host 与 Origin。训练看板只从本地目录读取 JSON 遥测，HTML 和 SVG 生成成功后才替换上一个版本。
-
-已有权重的张量形状仍可加载。CUDA 坐标特征、棋种候选集合和合法动作已修正，旧权重的得分需在新环境重测。现有运行产出的历史得分对应其原环境。
-
-GPU 裁判对照测试从 24 个红方先行的随机布阵出发，逐步比较当前行动方的合法动作、终局状态和胜方，同时验证本席坐标及 GPU 候选掩码包含真实棋种。两端候选集合逐位相等、完整观测一致性和终局原因仍待专门用例验证。Linux 或 WSL 上完成前面的 CPU 和 CUDA 构建后，可用下列命令复现。
+## 固定局面诊断和信念训练
 
 ```sh
-c++ -std=c++20 -I src/native -I src/native/cuda/two_dark \
-  -I "${CUDA_HOME:-/usr/local/cuda}/include" tests/cuda/check_two_dark.cpp \
-  build-check/libjunqi_two_dark.a -L build-cuda-two \
-  -L "${CUDA_HOME:-/usr/local/cuda}/lib64" -ljunqi_two_cuda_rollout -lcudart \
-  -o build-cuda-two/check_two_dark
-LD_LIBRARY_PATH="build-cuda-two:${CUDA_HOME:-/usr/local/cuda}/lib64:${LD_LIBRARY_PATH:-}" \
-  build-cuda-two/check_two_dark
+python -m utils.evaluation.probe_two_dark capture \
+  --checkpoint "$REFERENCE_PT" --bank runs/two-dark/probe.pt
+python -m utils.evaluation.probe_two_dark measure \
+  --checkpoint runs/two-dark/latest.pt --bank runs/two-dark/probe.pt
+python -m junqi.belief_train --checkpoint runs/two-dark/latest.pt \
+  --output runs/two-dark/belief.pt
 ```
 
-分支提交时的交接记录为 6 项 CTest、98 项 pytest 和 42 项子检查通过。原记录在 WSL 上完成 24 局 CPU/CUDA 对照，共 8,322 个半回合。完整的多卡训练仍待验证。
+探针复用一组带优势和价值目标的固定局面，报告参考策略相对于当前策略的 KL 散度、策略熵，以及策略损失和价值损失各自的梯度范数。把测量输出逐行写入 `fixed-training-probes.jsonl` 即可在看板显示。信念模型从行动方观测预测存活暗子的身份，使用裁判维护的候选集合约束预测，按整局切分训练和验证。训练输出含负对数似然、候选集合均匀分布基线和识别准确率。
 
-## 来源和提交范围
+## 提交范围
 
-双人原生裁判由另一个 Alphazero 工程中的 C++ 裁判移植，其中多个文件保留了上游代码。推送前需确认该工程的作者或许可证允许将代码共享到目标仓库，并按许可要求补充声明。本分支采用独立编写的 GPU 教师适配器，提交范围排除了参考压缩包、部署脚本及本地运行资料。
+双暗原生裁判沿用已合入主分支的实现，其中包含此前从 Alphazero 工程移植的代码。运行日志、数据、checkpoint、SSH 配置与机器专用调度由各运行环境管理。

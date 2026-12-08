@@ -3,6 +3,11 @@
 #include "device.cuh"
 
 #include "../../engine/four_dark/support_rules.hpp"
+namespace legal_detail {
+__device__ constexpr bool restricts_source(const DeviceGame &, int, int) { return false; }
+__device__ constexpr bool blocks_destination(const DeviceGame &, int, int, int) { return false; }
+} // namespace legal_detail
+
 #include "../legal.cuh"
 
 namespace step_detail {

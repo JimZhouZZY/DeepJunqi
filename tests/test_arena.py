@@ -207,10 +207,43 @@ class EvaluationTests(unittest.TestCase):
     judge.reset_layouts(Batch(2), first)
     judge.reset_layouts(Batch(2), second)
 
+  def test_layout_seed_changes_only_the_deployment_draw(self):
+    from junqi.agent import HumanLayoutPolicy
+
+    bank = HumanLayoutPolicy([judge.random_layouts(i)[0] for i in range(30)])
+    policy = make_policy("random")
+    draws = []
+
+    def play(candidate, opponent, layouts, side, rng, **kwargs):
+      draws.append(rng.random(len(layouts)).tolist())
+      return np.zeros(len(layouts)), np.ones(len(layouts))
+
+    with patch("junqi.arena.play_leg", side_effect=play):
+
+      def sample(seed):
+        return evaluate(
+          policy,
+          policy,
+          pairs=4,
+          batch_size=4,
+          seed=42,
+          shared_setup=bank,
+          layout_seed=seed,
+          record_layouts=True,
+        )["layout_pairs"]
+
+      first = sample(101)
+      self.assertEqual(first, sample(101))
+      self.assertNotEqual(first, sample(102))
+    self.assertEqual(draws[:2], draws[4:])
+    self.assertTrue(all(pair["winners"] == [-1, -1] for pair in first))
+
   def test_shared_setup_keeps_all_four_absolute_seats_across_legs(self):
     sampled = np.stack([judge.random_layouts(seed)[0] for seed in range(12)])
 
     class FixedSetup:
+      layouts = sampled
+
       def sample(self, rng, count):
         self.asserted_count = count
         return sampled
@@ -222,7 +255,9 @@ class EvaluationTests(unittest.TestCase):
         np.full(len(layouts), 1 if side == 0 else -1),
         np.full(len(layouts), 8),
       )
-      result = evaluate(policy, policy, pairs=3, batch_size=2, seed=59, shared_setup=setup)
+      result = evaluate(
+        policy, policy, pairs=3, batch_size=2, seed=59, shared_setup=setup, record_layouts=True
+      )
 
     self.assertEqual(setup.asserted_count, 12)
     self.assertEqual(play.call_count, 4)
@@ -233,6 +268,10 @@ class EvaluationTests(unittest.TestCase):
         np.testing.assert_array_equal(args[2], fixed_layouts[rows])
         self.assertEqual(args[3], side)
     self.assertEqual(result["deployment"], "paired_shared_setups")
+    self.assertEqual(
+      result["layout_pairs"],
+      [{"seats": list(range(i, i + 4)), "winners": [0, 0]} for i in (0, 4, 8)],
+    )
     self.assertEqual(result["score"], 0.5)
     with self.assertRaisesRegex(ValueError, "shared setup is incompatible"):
       evaluate(

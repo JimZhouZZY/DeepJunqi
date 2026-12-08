@@ -3,7 +3,7 @@
 固定布局的教师预训练实验分为三个阶段。联合训练的冷启动入口见[双暗军棋训练与交接](two-dark-handoff.md)。
 
 1. `junqi.move_train --ruleset two-dark-v1 imitate` 使用合法随机布局和双人启发式教师做模仿学习。
-2. `utils/two_dark_page/build_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
+2. `utils/evaluation/build_layout_library.py` 生成带规则集和 SHA-256 的合法布局库。
 3. `junqi.move_train --ruleset two-dark-v1` 加载教师预训练得到的行棋权重，重新开始 PPO 计数，在布局库上分段采样。
 
 当前训练入口示例：
@@ -16,7 +16,7 @@ python -m junqi.move_train --ruleset two-dark-v1 imitate \
   --history-limit 32 --width 128 --depth 2 --heads 4 \
   --minibatch 256 --epochs 3 --lr 2e-4
 
-python -m utils.two_dark_page.build_layout_library \
+python -m utils.evaluation.build_layout_library \
   --output runs/layout-bank-8192.npz --count 8192
 
 CUDA_VISIBLE_DEVICES="$JUNQI_GPUS" \

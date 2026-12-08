@@ -96,6 +96,17 @@ def compact_setup(setup):
     raise ValueError(f"unknown two-dark piece type: {error.args[0]}") from error
 
 
+def two_dark_setup_layouts(layouts):
+  """把统一视角的阵型换成 CUDA 格序。红方顺序相同，黑方按部署行翻转。"""
+  slots = geometry(two_dark.RULESET).slots
+  layouts = np.asarray(layouts, dtype=np.uint8)
+  if layouts.ndim != 3 or layouts.shape[1:] != (2, slots):
+    raise ValueError(f"expected [N, 2, {slots}] canonical layouts")
+  converted = layouts.copy()
+  converted[:, 1] = layouts[:, 1, two_dark.BLACK_SETUP_SLOTS]
+  return converted
+
+
 def random_layouts(seed=0, *, ruleset=RULESET):
   """从指定裁判生成一局可直接部署的阵型，默认四暗。"""
   if not is_two_dark(ruleset):
@@ -149,6 +160,11 @@ HISTORY_CAPACITY = MAX_HISTORY
 DEFAULT_LEGAL_WIDTH = 640
 _P = ctypes.c_void_p
 _I = ctypes.c_int
+TWO_DARK_REPETITION_MODES = {
+  "threefold": getattr(two_dark, "REPETITION_THREEFOLD", 0),
+  "two-square": getattr(two_dark, "REPETITION_TWO_SQUARE", 1),
+  "off": getattr(two_dark, "REPETITION_OFF", 2),
+}
 
 
 def load_rollout_library(path, prefix):
@@ -164,6 +180,8 @@ def load_rollout_library(path, prefix):
   }
   if prefix == "junqi_two_cuda_":
     symbols["reset_at"] = (_I, [_P, _P, _P, _P, _P, _I, _P])
+    if hasattr(lib, prefix + "configure_rules"):
+      symbols["configure_rules"] = (_I, [_P, _I, _I, _I, _I, _P])
   elif prefix == "junqi_cuda_":
     optional = {
       "initialize_with_pass": symbols["initialize"],
@@ -231,6 +249,9 @@ class CudaBatch:
     library=None,
     ruleset=RULESET,
     allow_pass=False,
+    repetition_rule="threefold",
+    no_combat_limit=two_dark.NO_CAPTURE_LIMIT,
+    ply_limit=two_dark.MAX_PLY,
   ):
     import torch
 
@@ -241,6 +262,17 @@ class CudaBatch:
     if type(allow_pass) is not bool or (two and allow_pass):
       raise ValueError("allow_pass must be a boolean and requires four-dark CUDA")
     self.allow_pass = allow_pass
+    custom_rules = (repetition_rule, no_combat_limit, ply_limit) != (
+      "threefold",
+      two_dark.NO_CAPTURE_LIMIT,
+      two_dark.MAX_PLY,
+    )
+    if custom_rules and not two:
+      raise ValueError("custom repetition and ply limits require two-dark")
+    if repetition_rule not in TWO_DARK_REPETITION_MODES:
+      raise ValueError(f"invalid repetition rule: {repetition_rule}")
+    if no_combat_limit < 0 or not 1 <= ply_limit <= two_dark.MAX_PLY:
+      raise ValueError("require nonnegative no-combat limit and ply limit between 1 and 1000")
 
     layouts, first = _batch_openings(layouts, first, dimensions)
     self.size = len(layouts)
@@ -263,6 +295,9 @@ class CudaBatch:
       library if library is not None else rollout_library_path(ruleset), prefix
     )
     # 早期共享库没有容量查询和吃子计数接口，历史环为 64 步。
+    configure_rules = getattr(self.lib, prefix + "configure_rules", None)
+    if custom_rules and configure_rules is None:
+      raise ValueError("custom two-dark rules require a CUDA judge rebuilt with rule configuration")
     query = getattr(self.lib, prefix + "history_capacity", None)
     if history_limit > (query() if query else 64):
       raise ValueError("history limit exceeds the loaded CUDA judge capacity")
@@ -317,6 +352,18 @@ class CudaBatch:
         ),
         "setup",
       )
+      if custom_rules:
+        _check_status(
+          configure_rules(
+            self.games.data_ptr(),
+            self.size,
+            TWO_DARK_REPETITION_MODES[repetition_rule],
+            no_combat_limit,
+            ply_limit,
+            self.stream.cuda_stream,
+          ),
+          "configure rules",
+        )
     if two:
       self.check()
 

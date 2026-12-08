@@ -5,6 +5,7 @@ import json
 import math
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from functools import lru_cache
 from itertools import combinations
 from multiprocessing import get_context
@@ -105,6 +106,45 @@ def fit_elo(names, matches, anchor, anchor_rating=1500.0, prior_sigma=800.0):
   return sorted(table, key=lambda row: (-row["elo"], row["name"]))
 
 
+def layout_report(matches, layouts):
+  """按绝对席位统计布局实际胜和负，分母为该布局出场的席次。"""
+  counts = np.zeros((len(layouts), 3), dtype=np.int64)
+  games = 0
+  for match in matches:
+    if "layout_pairs" not in match:
+      continue
+    pairs = match["layout_pairs"]
+    if 2 * len(pairs) != match["games"]:
+      raise ValueError("incomplete paired layout results")
+    for pair in pairs:
+      seats, winners = pair["seats"], pair["winners"]
+      if len(seats) != 4 or len(winners) != 2 or any(i < 0 or i >= len(layouts) for i in seats):
+        raise ValueError("invalid four-seat layout record")
+      for winner in winners:
+        if winner not in (-1, 0, 1):
+          raise ValueError("invalid terminal team")
+        for seat, layout_id in enumerate(seats):
+          outcome = 1 if winner == -1 else 0 if seat % 2 == winner else 2
+          counts[layout_id, outcome] += 1
+        games += 1
+
+  rows = []
+  for i, (wins, draws, losses) in enumerate(counts.tolist()):
+    total = wins + draws + losses
+    rows.append(
+      dict(
+        id=i,
+        layout=list(map(int, layouts[i])),
+        appearances=total,
+        wins=wins,
+        draws=draws,
+        losses=losses,
+        win_rate=wins / total if total else None,
+      )
+    )
+  return dict(recorded_games=games, layouts=rows)
+
+
 def file_hash(path):
   digest = hashlib.sha256()
   with Path(path).open("rb") as handle:
@@ -113,53 +153,76 @@ def file_hash(path):
   return digest.hexdigest()
 
 
-def _play_matches(jobs, players, args, total):
+@dataclass(frozen=True)
+class _MatchConfig:
+  """联赛确定的对局参数。进程调度、输出路径和排名基准由联赛单独管理。"""
+
+  ruleset: str
+  device: str
+  precision: str
+  setup: Path | None
+  pairs: int
+  seed: int
+  rotate_layouts: bool
+  greedy: bool = False
+
+  @property
+  def batch_size(self):
+    return min(self.pairs, 32)
+
+
+def _play_matches(jobs, players, match_config, match_dir, total):
   """每个进程独立持有模型和采样器，只写自己负责的组合，避免共享随机生成器。"""
   import torch
 
-  from junqi.agent import load_move_model, load_setup_policy, make_policy
+  from junqi.agent import HumanLayoutPolicy, load_move_model, load_setup_policy, make_policy
   from junqi.arena import evaluate, evaluate_two_models, prepare_layouts
 
-  torch.set_num_threads(args.threads)
-  two = judge.is_two_dark(args.ruleset)
+  torch.set_num_threads(1)
+  two = judge.is_two_dark(match_config.ruleset)
   if two:
-    layouts = prepare_layouts(args.setup, args.pairs, args.seed)
+    layouts = prepare_layouts(match_config.setup, match_config.pairs, match_config.seed)
   else:
-    setup = load_setup_policy(args.setup) if args.setup else None
+    setup = load_setup_policy(match_config.setup) if match_config.setup else None
 
   @lru_cache(maxsize=4)
   def policy(name):
     if two:
-      model, _, _ = load_move_model(players[name], args.device, ruleset=args.ruleset, use_ema=True)
+      model, _, _ = load_move_model(
+        players[name], match_config.device, ruleset=match_config.ruleset, use_ema=True
+      )
       return model
-    return make_policy(players[name], device=args.device, greedy=args.greedy)
+    return make_policy(players[name], device=match_config.device, greedy=match_config.greedy)
 
   for index, left, right in jobs:
-    # 所有组合共用开局和种子；两队交换位置，直接复用核心裁判。
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.precision == "bf16"):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=match_config.precision == "bf16"):
       try:
         if two:
           result = evaluate_two_models(
             policy(left),
             policy(right),
             layouts=layouts,
-            batch_size=args.batch_size,
-            seed=args.seed,
-            device=args.device,
+            batch_size=match_config.batch_size,
+            seed=match_config.seed,
+            device=match_config.device,
           )
         else:
+          # 用赛程编号派生布局种子，保证中断续赛和并行分片抽到相同的开局。
+          layout_seed = match_config.seed + index + 1 if match_config.rotate_layouts else None
           result = evaluate(
             policy(left),
             policy(right),
-            pairs=args.pairs,
-            batch_size=args.batch_size,
-            seed=args.seed,
+            pairs=match_config.pairs,
+            batch_size=match_config.batch_size,
+            seed=match_config.seed,
             shared_setup=setup,
+            record_layouts=isinstance(setup, HumanLayoutPolicy),
+            layout_seed=layout_seed,
           )
       except ValueError as error:
         raise RuntimeError(f"match {index + 1}: {left} vs {right} failed") from error
     match = dict(left=left, right=right, **result)
-    write_json(args.output / "matches" / f"{index:05d}.json", match)
+    write_json(match_dir / f"{index:05d}.json", match)
     print(
       json.dumps(
         {
@@ -181,28 +244,28 @@ def run(args):
   import torch
 
   from junqi import networks
+  from junqi.agent import HumanLayoutPolicy, load_setup_policy
 
   two = judge.is_two_dark(args.ruleset)
-  if args.device is None:
-    args.device = "cuda" if two else "cpu"
-  if two and args.device != "cuda":
+  library = None
+  if args.rotate_layouts:
+    library = load_setup_policy(args.setup) if args.setup and not two else None
+    if not isinstance(library, HumanLayoutPolicy):
+      raise ValueError("rotating layouts requires a four-dark human layout library")
+  device = args.device if args.device is not None else ("cuda" if two else "cpu")
+  if two and device != "cuda":
     raise ValueError("双暗 Elo 使用 CUDA 裁判，请选择 CUDA 设备")
 
   # 小批次 GPU 推理由独立进程并发推进，CPU 对局默认串行。
-  if args.parallel is None:
-    args.parallel = 4 if args.device == "cuda" else 1
-  if min(args.pairs, args.parallel) < 1:
+  parallel = args.parallel if args.parallel is not None else (4 if device == "cuda" else 1)
+  if min(args.pairs, parallel) < 1:
     raise ValueError("pairs and parallel must be positive")
   paths = [path.resolve() for path in args.models]
   if len(paths) < 2 or len(set(paths)) != len(paths):
     raise ValueError("provide at least two distinct model files")
-  args.threads = 1
-  args.batch_size = min(args.pairs, 32)
-  args.greedy = False
-  torch.set_num_threads(args.threads)
-  if args.device == "cuda" and not torch.cuda.is_available():
+  torch.set_num_threads(1)
+  if device == "cuda" and not torch.cuda.is_available():
     raise ValueError("CUDA is unavailable in this Python environment")
-  args.precision = "bf16" if args.device == "cuda" and torch.cuda.is_bf16_supported() else "fp32"
   # 同名权重用完整路径区分，列表可直接包含不同任务下的 latest.pt。
   stems = Counter(path.stem for path in paths)
   players = {path.stem if stems[path.stem] == 1 else path.as_posix(): str(path) for path in paths}
@@ -221,7 +284,15 @@ def run(args):
     raise ValueError("use an empty output directory for a new tournament")
 
   # 新联赛使用固定种子和首个模型基准；续赛沿用清单中的随机流与分数原点。
-  args.seed = previous["seed"] if previous else 42
+  match_config = _MatchConfig(
+    ruleset=args.ruleset,
+    device=device,
+    precision="bf16" if device == "cuda" and torch.cuda.is_bf16_supported() else "fp32",
+    setup=args.setup,
+    pairs=args.pairs,
+    seed=previous["seed"] if previous else 42,
+    rotate_layouts=args.rotate_layouts,
+  )
   anchor = previous["anchor"] if previous else names[0]
   anchor_rating = previous["anchor_rating"] if previous else 1500
   prior_sigma = previous["prior_sigma"] if previous else 800
@@ -233,17 +304,19 @@ def run(args):
     "native_sha256": file_hash(judge.two_dark.__file__ if two else junqi_four_dark.__file__),
     "network_sha256": file_hash(networks.__file__),
     "torch": torch.__version__,
-    "device": args.device,
-    "precision": args.precision,
-    "pairs": args.pairs,
-    "batch_size": args.batch_size,
-    "seed": args.seed,
-    "greedy": args.greedy,
+    "device": match_config.device,
+    "precision": match_config.precision,
+    "pairs": match_config.pairs,
+    "batch_size": match_config.batch_size,
+    "seed": match_config.seed,
+    "greedy": match_config.greedy,
     "anchor": anchor,
     "anchor_rating": anchor_rating,
     "prior_sigma": prior_sigma,
     "schedule": schedule,
   }
+  if args.rotate_layouts:
+    config["layout_seed_rule"] = "seed + zero_based_match_index + 1"
   if two:
     config["cuda_sha256"] = file_hash(judge.rollout_library_path(args.ruleset))
     config["prefer_ema"] = True
@@ -264,25 +337,31 @@ def run(args):
     else:
       jobs.append((index, left, right))
   print(
-    json.dumps({"planned": len(schedule), "pending": len(jobs), "parallel": args.parallel}),
+    json.dumps({"planned": len(schedule), "pending": len(jobs), "parallel": parallel}),
     flush=True,
   )
-  if jobs and args.parallel > 1:
+  if jobs and parallel > 1:
     # spawn 同时适用于 Windows 和 CUDA；进程数不改变任一组合的对局种子。
-    with ProcessPoolExecutor(max_workers=args.parallel, mp_context=get_context("spawn")) as pool:
+    with ProcessPoolExecutor(max_workers=parallel, mp_context=get_context("spawn")) as pool:
       futures = [
-        pool.submit(_play_matches, jobs[index :: args.parallel], players, args, len(schedule))
-        for index in range(min(args.parallel, len(jobs)))
+        pool.submit(
+          _play_matches, jobs[index::parallel], players, match_config, match_dir, len(schedule)
+        )
+        for index in range(min(parallel, len(jobs)))
       ]
       for future in as_completed(futures):
         future.result()
   elif jobs:
-    _play_matches(jobs, players, args, len(schedule))
+    _play_matches(jobs, players, match_config, match_dir, len(schedule))
   matches = [
     json.loads((match_dir / f"{index:05d}.json").read_text(encoding="utf-8"))
     for index in range(len(schedule))
   ]
   rankings = fit_elo(names, matches, anchor, anchor_rating, prior_sigma)
+  if any("layout_pairs" in match for match in matches):
+    if library is None:
+      library = load_setup_policy(args.setup)
+    write_json(output / "layout-rates.json", layout_report(matches, library.layouts))
   report = dict(config=config, games=sum(row["games"] for row in matches), rankings=rankings)
   write_json(output / "ratings.json", report)
   lines = [
@@ -310,6 +389,11 @@ def main(argv=None):
   parser.add_argument("--device", choices=("cpu", "cuda"), help="四暗默认 CPU，双暗使用 CUDA")
   parser.add_argument("--parallel", type=int, help="并行对战进程数，默认 CUDA 为 4、CPU 为 1")
   parser.add_argument("--resume", action="store_true")
+  parser.add_argument(
+    "--rotate-layouts",
+    action="store_true",
+    help="各模型配对从四暗人类阵型库独立抽取开局，同对两盘共用布局",
+  )
   parser.add_argument("--output", type=Path, required=True)
   args = parser.parse_args(argv)
   try:
