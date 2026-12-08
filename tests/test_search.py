@@ -188,3 +188,32 @@ def test_search_policy_plays_counterclockwise_games():
   assert record["direction"] == -1 and winner in (-1, 0, 1)
   summary = policy.summary()
   assert summary["searched"] > 0 and summary["no_world"] == 0
+
+
+def test_workbench_analysis_uses_the_search_distribution_in_live_and_reported_games():
+  from utils.web_session import FourDarkSession, MoveReport, ReportedOpening
+
+  searcher = search.SearchPolicy(
+    UniformPolicy(), rollouts=8, depth=2, worlds=2, max_candidates=4, prior_floor=0.0
+  )
+  rng = np.random.default_rng(3)
+  layouts = judge.random_layouts(12)
+  live = judge.game_from_layouts(layouts, first=1, direction=-1, allow_pass=True)
+  opening = ReportedOpening(layouts[1].tolist(), 1, 1, -1)
+  reported = FourDarkSession("r", opening.start(), "external", 1, (None, None), 0.0, rng)
+  reported.reported_opening = opening
+  for _ in range(4 * 6):
+    action = int(rng.choice(live.legal_actions()))
+    live.step(action)
+    event = judge.observe_for(live, 1, history_limit=1)["history"][0]
+    flags = tuple(int(cell) for cell in event[4:8])
+    reported.report(MoveReport(action, int(event[3]), flags, False, int(event[8]), None))
+  assert live.turn == reported.game.turn == 1
+
+  session = FourDarkSession("l", live, "watch", 0, ("m", "m"), 0.0, rng)
+  for current in (session, reported):
+    result = current.analysis(searcher)
+    assert result["search"]["searched"] and result["search"]["rollouts"] == 8
+    assert abs(sum(current.decision.probabilities) - 1) < 1e-9
+    assert np.count_nonzero(current.decision.probabilities) <= 4
+    assert result["moves"][0]["probability"] == max(current.decision.probabilities)

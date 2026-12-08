@@ -1022,6 +1022,15 @@ async function startFourDark() {
     }
 
     showValue(data.value, data.expected_value);
+    // 带搜索的模型说明候选概率的来源，以及这一步没有搜索的原因。
+    const search = data.search;
+    el("policy-source").textContent = !search
+      ? "策略概率"
+      : search.searched
+        ? "搜索 " + search.rollouts + " 次 · " + search.seconds.toFixed(1) + " 秒"
+        : search.reason
+          ? "未搜索：" + search.reason
+          : "仅一个候选，未搜索";
     showCandidates(data.moves.map((move) => policyRow(move, frame)));
     const recorded = el("recorded-move");
     recorded.hidden = !data.recorded_move;
@@ -1581,7 +1590,7 @@ async function startFourDark() {
     try {
       const body = { seat };
       if (file) {
-        if (file.size !== 50) throw new Error("QQ 军棋阵型文件应为 50 字节。");
+        if (file.size !== 50) throw new Error("四国军棋阵型文件应为 50 字节。");
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (formationRequest !== token) return;
         body.jql = btoa(String.fromCharCode(...bytes));

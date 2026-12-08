@@ -37,6 +37,7 @@ from junqi.agent import (
   softmax,
 )
 from junqi.judge import PIECE_TO_KIND, two_dark
+from junqi.search import InformationTrace, SearchPolicy, information_state
 from utils import PROJECT_ROOT
 from utils.import_layouts import decode_jql
 from utils.replay import annotations
@@ -94,6 +95,15 @@ class Decision:
   order: np.ndarray
   value: list | None
   expected_value: float | None
+  search: dict | None = None
+
+
+# 外部平台的裁判规则无法从录入中得知；采样世界按本项目新局的默认规则重放。
+_EXTERNAL_RULES = {
+  "immediate_no_move_elimination": True,
+  "last_flag_draw": True,
+  "allow_pass": True,
+}
 
 
 @dataclass(frozen=True)
@@ -450,6 +460,10 @@ class FourDarkSession:
     if self.decision is not None:
       return self.decision
     value = expected_value = None
+    # 搜索策略先由其行棋网络给出分布与价值，再在同一局面上做搜索更新。
+    searcher = policy if isinstance(policy, SearchPolicy) else None
+    if searcher is not None:
+      policy = searcher.policy
     view, model_actions, actions = four_dark_policy_inputs(
       self.game, getattr(policy, "history_length", 0)
     )
@@ -474,7 +488,55 @@ class FourDarkSession:
     self.decision = Decision(
       actions, probabilities, sampling_probabilities, order, value, expected_value
     )
+    if searcher is not None:
+      self.decision = self._searched(searcher, self.decision, view, model_actions)
     return self.decision
+
+  def _information_state(self, view, model_actions, actions):
+    """整理当前行棋席位的信息状态；实战录入只能给出录入席自己的。"""
+    if self.reported_opening is None:
+      trace_state = information_state(self.game, 0)
+      return replace(
+        trace_state, observation=view, model_actions=model_actions, step_actions=actions
+      )
+    opening = self.reported_opening
+    if self.game.turn != opening.seat:
+      raise ValueError("搜索只能分析录入席自己的回合")
+    trace = InformationTrace(
+      opening.seat, opening.layout, opening.first, opening.direction, _EXTERNAL_RULES
+    )
+    game = opening.start()
+    for move in self.reports:
+      if isinstance(move, ResignReport):
+        raise ValueError("投降无法在采样世界中重放")
+      trace.before(game)
+      move.apply(game)
+      trace.after(game, PASS_ACTION if isinstance(move, PassReport) else move.action)
+    return trace.state(game, view, model_actions, actions)
+
+  def _searched(self, searcher, decision, view, model_actions):
+    """在网络分布上叠加一次搜索更新；无法搜索时保留网络分布并说明原因。"""
+    try:
+      state = self._information_state(view, model_actions, decision.actions)
+      probabilities, record = searcher.distribution(state, self.rng)
+    except (ValueError, RuntimeError) as error:
+      return replace(decision, search={"searched": False, "reason": str(error)})
+    summary = {
+      key: record[key]
+      for key in ("searched", "candidates", "worlds", "rollouts", "seconds", "changed")
+      if key in record
+    }
+    if record.get("worlds") == 0:
+      summary["reason"] = "没有抽到与已知信息相容的局面"
+    # 概率相同的走法沿用网络的先后次序。
+    order = np.lexsort((np.arange(len(probabilities)), -decision.probabilities, -probabilities))
+    return replace(
+      decision,
+      probabilities=probabilities,
+      sampling_probabilities=probabilities,
+      order=order,
+      search=summary,
+    )
 
   def analysis(self, policy, *, recorded_action=None, expected_actions=()):
     decision = self.predict(policy)
@@ -489,6 +551,7 @@ class FourDarkSession:
       "quiet_urgency_alpha": self.quiet_urgency_alpha,
       "value": decision.value,
       "expected_value": decision.expected_value,
+      "search": decision.search,
       "moves": [
         {
           "action": transform_action(int(decision.actions[index]), game.turn),
@@ -1572,8 +1635,11 @@ class Workbench:
       ],
     }
 
-  def add_model(self, ruleset, name, source, coordinate_format=None):
-    """命令行与文件选择器共用加载入口；完整校验通过后才发布模型。"""
+  def add_model(self, ruleset, name, source, coordinate_format=None, *, search=None):
+    """命令行与文件选择器共用加载入口；完整校验通过后才发布模型。
+
+    `search` 给出 `SearchPolicy` 的参数时，四暗权重以带搜索的策略发布。
+    """
     if ruleset not in MODEL_RULESETS or not name.strip():
       raise RequestError("请选择玩法和模型文件。")
     try:
@@ -1589,6 +1655,8 @@ class Workbench:
         ]
         if required and set(required).difference(Game().observe(history_limit=0)):
           raise ValueError("当前裁判缺少模型所需的观测字段，请重新构建。")
+        if search is not None:
+          policy = SearchPolicy(policy, **search)
       else:
         policy = TwoDarkPolicy.load(source, coordinate_format)
     except Exception as error:
@@ -1692,7 +1760,7 @@ class Workbench:
       return {"layout": self.opening_layout(np.random.default_rng(), seat).tolist()}
     encoded = data["jql"]
     if not isinstance(encoded, str):
-      raise RequestError("请选择有效的 QQ 军棋 JQL 阵型文件。")
+      raise RequestError("请选择有效的 四国军棋 JQL 阵型文件。")
     try:
       return {"layout": list(decode_jql(b64decode(encoded, validate=True)))}
     except ValueError as error:

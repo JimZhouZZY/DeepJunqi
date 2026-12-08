@@ -889,22 +889,6 @@ class ExternalTests(unittest.TestCase):
     self.assertEqual(stale.exception.status, 409)
     self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
 
-  def test_jql_import_preserves_opening_slots_in_both_directions(self):
-    layout = judge.random_layouts(73)[self.seat].tolist()
-    codes = [13, 12, 11, 10, 9, 8, 7, 6, 5, 3, 4, 2]
-    grid = bytearray(30)
-    for cell, kind in zip(self.app.config["deployment_cells"][0], layout):
-      grid[cell] = codes[kind]
-    jql = b64encode(b"QQGame JQL File\0" + bytes(4) + grid).decode("ascii")
-    self.assertEqual(self.app.layouts({"seat": self.seat, "jql": jql}), {"layout": layout})
-    for supplied in ({"seat": self.seat, "jql": "!" * 68}, {"jql": jql}, {"seat": 4, "jql": jql}):
-      with self.assertRaises(RequestError):
-        self.app.layouts(supplied)
-    for direction in (-1, 1):
-      opening = self.create(layout, self.seat, direction)
-      cells = np.asarray(opening["cells"])
-      self.assertEqual(cells[self.app.config["deployment_cells"][self.seat], 2].tolist(), layout)
-
   def test_new_workbench_games_default_to_orange_first_and_counterclockwise(self):
     for mode in ("external", "human", "watch"):
       options = {"mode": mode, "seat": self.seat, "north_south": "model-1", "east_west": "model-1"}

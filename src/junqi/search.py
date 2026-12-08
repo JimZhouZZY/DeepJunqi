@@ -79,47 +79,70 @@ def _visible_support(view):
   return support
 
 
+class InformationTrace:
+  """随对局推进累积某一席位的逐步观测，供整局重放和实战录入共用。
+
+  每一步先调用 `before`，在棋局推进后调用 `after`，轮到本席时用 `state` 取信息状态。
+  """
+
+  def __init__(self, seat, layout, first, direction, rules):
+    self.seat = int(seat)
+    self.layout = np.array(layout, dtype=np.uint8)
+    self.first = int(first)
+    self.direction = int(direction)
+    self.rules = {name: bool(rules.get(name, False)) for name in RULE_OPTIONS}
+    self.actions = []
+    self.events = []
+    self.supports = []
+    self.owners = []
+
+  def before(self, game):
+    view = judge.observe_for(game, self.seat, history_limit=0)
+    self.supports.append(_visible_support(view))
+    self.owners.append(view["cells"][:, 1].astype(np.int8))
+
+  def after(self, game, action):
+    event = judge.observe_for(game, self.seat, history_limit=1)["history"][0].copy()
+    if action != PASS_ACTION and event[3] in (Outcome.DEFENDER_WINS, Outcome.BOTH_REMOVED):
+      # 阵亡的出手棋子不会留下工兵标记，这里按出手前的公开占位补上同一判定。
+      source, target = divmod(int(action), CELLS)
+      if not position_moves(self.owners[-1], int(event[0]))[0][source, target]:
+        self.supports[-1][source] &= 1 << Kind.ENGINEER
+    self.actions.append(int(action))
+    self.events.append(event)
+
+  def state(self, game, observation, model_actions, step_actions):
+    """`game` 停在本席行棋的当前局面，后三项来自 `agent.four_dark_policy_inputs`。"""
+    final = judge.observe_for(game, self.seat, history_limit=MAX_HISTORY)
+    return InformationState(
+      seat=self.seat,
+      layout=self.layout,
+      first=self.first,
+      direction=self.direction,
+      rules=self.rules,
+      actions=np.asarray(self.actions, dtype=np.int32),
+      events=np.asarray(self.events, dtype=np.int16).reshape(-1, 10),
+      supports=np.stack(self.supports + [_visible_support(final)]),
+      owners=np.stack(self.owners + [final["cells"][:, 1].astype(np.int8)]),
+      final=final,
+      observation=observation,
+      model_actions=model_actions,
+      step_actions=step_actions,
+    )
+
+
 def information_state(game, history_length):
   """由可信驱动调用：重放真实棋局，只保留当前行棋席位的观测序列。"""
   seat = int(game.turn)
   record = judge.record(game)
-  actions = np.asarray(record["actions"], dtype=np.int32)
-  replayed = _new_game(record["layouts"], record["first"], record.get("direction", 1), record)
-  supports = np.empty((len(actions) + 1, CELLS), dtype=np.uint16)
-  owners = np.empty((len(actions) + 1, CELLS), dtype=np.int8)
-  events = np.empty((len(actions), 10), dtype=np.int16)
-  for ply, action in enumerate(actions):
-    view = judge.observe_for(replayed, seat, history_limit=0)
-    supports[ply] = _visible_support(view)
-    owners[ply] = view["cells"][:, 1]
+  direction = record.get("direction", 1)
+  trace = InformationTrace(seat, record["layouts"][seat], record["first"], direction, record)
+  replayed = _new_game(record["layouts"], record["first"], direction, record)
+  for action in record["actions"]:
+    trace.before(replayed)
     replayed.step(int(action))
-    events[ply] = judge.observe_for(replayed, seat, history_limit=1)["history"][0]
-    source, target = divmod(int(action), CELLS)
-    if action != PASS_ACTION and events[ply, 3] in (Outcome.DEFENDER_WINS, Outcome.BOTH_REMOVED):
-      # 阵亡的出手棋子不会留下工兵标记，这里按出手前的公开占位补上同一判定。
-      ordinary = position_moves(owners[ply], int(events[ply, 0]))[0]
-      if not ordinary[source, target]:
-        supports[ply, source] &= 1 << Kind.ENGINEER
-  final = judge.observe_for(replayed, seat, history_limit=MAX_HISTORY)
-  supports[-1] = _visible_support(final)
-  owners[-1] = final["cells"][:, 1]
-
-  observation, model_actions, step_actions = four_dark_policy_inputs(game, history_length)
-  return InformationState(
-    seat=seat,
-    layout=np.array(record["layouts"][seat], dtype=np.uint8),
-    first=int(record["first"]),
-    direction=int(record.get("direction", 1)),
-    rules={name: bool(record.get(name, False)) for name in RULE_OPTIONS},
-    actions=actions,
-    events=events,
-    supports=supports,
-    owners=owners,
-    final=final,
-    observation=observation,
-    model_actions=model_actions,
-    step_actions=step_actions,
-  )
+    trace.after(replayed, int(action))
+  return trace.state(replayed, *four_dark_policy_inputs(game, history_length))
 
 
 # 约束构建：跟踪每枚初始棋子，把候选集与碰子关系整理成一元、二元约束。
@@ -528,8 +551,12 @@ class SearchPolicy:
     terminal = np.where(winner < 0, self.draw_value, np.where(winner == team, 1.0, -1.0))
     return np.where(result[:, 4] != 0, terminal, leaf)
 
-  def choose(self, state, rng):
-    """返回 `step(..., canonical=True)` 使用的动作编号。"""
+  def distribution(self, state, rng):
+    """返回全部合法走法上的出手分布，以及这一步的搜索记录。
+
+    分布与 `state.model_actions` 逐项对应。只剩一个候选时全部概率落在该走法上，
+    没有抽到相容世界时退回网络先验；未进入候选的走法概率为零。
+    """
     started = perf_counter()
     log_prior, log_magnet = self._root(state)
     prior = np.exp(log_prior)
@@ -538,16 +565,12 @@ class SearchPolicy:
     record = {"ply": len(state.actions), "legal": len(prior), "candidates": len(candidates)}
     self.statistics.append(record)
 
-    def finish(index, searched):
+    def finish(probabilities, searched):
       record.update(seconds=perf_counter() - started, searched=searched)
-      return int(state.step_actions[index])
-
-    def fallback():
-      index = int(prior.argmax()) if self.greedy else int(rng.choice(len(prior), p=prior))
-      return finish(index, False)
+      return probabilities, record
 
     if len(candidates) == 1:
-      return finish(int(candidates[0]), False)
+      return finish(np.eye(len(prior))[candidates[0]], False)
     per_action = max(1, self.rollouts // len(candidates))
     sample = self.belief(state, min(self.worlds, per_action), rng)
     record.update(
@@ -557,7 +580,7 @@ class SearchPolicy:
       rejected=sample.rejected,
     )
     if not sample.games:
-      return fallback()
+      return finish(prior, False)
 
     # 所有候选共用同一批世界，候选之间的估值差按世界配对。
     world_index = np.arange(per_action) % len(sample.games)
@@ -587,8 +610,18 @@ class SearchPolicy:
       value_spread=float(q.max() - q.min()),
       changed=bool(posterior.argmax() != prior[candidates].argmax()),
     )
-    pick = int(posterior.argmax()) if self.greedy else int(rng.choice(len(candidates), p=posterior))
-    return finish(int(candidates[pick]), True)
+    probabilities = np.zeros(len(prior))
+    probabilities[candidates] = posterior
+    return finish(probabilities, True)
+
+  def choose(self, state, rng):
+    """返回 `step(..., canonical=True)` 使用的动作编号。"""
+    probabilities, _ = self.distribution(state, rng)
+    if self.greedy:
+      index = int(probabilities.argmax())
+    else:
+      index = int(rng.choice(len(probabilities), p=probabilities))
+    return int(state.step_actions[index])
 
   def summary(self):
     """汇总本策略至今的搜索开销与采样通过率。"""
