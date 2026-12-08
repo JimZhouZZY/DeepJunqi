@@ -15,7 +15,7 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 ![四暗战力图](docs/elo-by-generation.png)
 
-共评测 336 个模型，累计第 8,664 代的 Elo 排名第一（2,217.4）。[完整战力表](docs/four-dark-elo.md)
+共评测 357 个模型，累计第 9,016 代的 Elo 排名第一（2,207.5）。[完整战力表](docs/four-dark-elo.md)
 
 布局胜率表记录本轮补赛中各布局的出场次数、胜和负及实战胜率。[布局胜率 CSV](docs/layout-rates.csv)
 
