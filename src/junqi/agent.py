@@ -140,33 +140,42 @@ def _four_dark_mirror():
 
 
 def _mirror_four_dark_observation(view, cells, seats, masks):
+  """左右镜像 canonical 观测；单局和带批次维的观测共用同一套索引。"""
   reflected = dict(view)
   cell_order = cells[:CELLS]
   seat_order = seats[:SEATS]
-  board_rows = view["cells"][cell_order]
-  board_rows[:, 1] = seats[board_rows[:, 1]]
-  board_rows[:, 6:8] = view["cells"][:, 6:8]
+  board_rows = view["cells"][..., cell_order, :]
+  board_rows[..., 1] = seats[board_rows[..., 1]]
+  board_rows[..., 6:8] = view["cells"][..., 6:8]
   reflected["cells"] = board_rows
   for field in ("piece_support", "capture_counts"):
     if field in view:
-      reflected[field] = view[field][cell_order]
+      reflected[field] = view[field][..., cell_order]
   if "remaining_inventory" in view:
-    reflected["remaining_inventory"] = view["remaining_inventory"][seat_order]
+    reflected["remaining_inventory"] = view["remaining_inventory"][..., seat_order, :]
   if "pass_remaining" in view:
-    reflected["pass_remaining"] = view["pass_remaining"][seat_order]
+    reflected["pass_remaining"] = view["pass_remaining"][..., seat_order]
     reflected["pass_history"] = seats[view["pass_history"]].astype(view["pass_history"].dtype)
 
   history = view["history"].copy()
-  history[:, 0] = seats[history[:, 0]]
-  history[:, 1:3] = cells[history[:, 1:3]]
-  history[:, 4:8] = cells[history[:, 4:8][:, seat_order]]
-  history[:, 8] = masks[history[:, 8]]
+  history[..., 0] = seats[history[..., 0]]
+  history[..., 1:3] = cells[history[..., 1:3]]
+  history[..., 4:8] = cells[history[..., 4:8][..., seat_order]]
+  history[..., 8] = masks[history[..., 8]]
   reflected["history"] = history
   status = view["global"].copy()
-  status[[0, 1, 11]] = seats[status[[0, 1, 11]]]
-  status[6:10] = status[6:10][seat_order]
+  status[..., [0, 1, 11]] = seats[status[..., [0, 1, 11]]]
+  status[..., 6:10] = status[..., 6:10][..., seat_order]
   reflected["global"] = status
   return reflected
+
+
+def _mirror_four_dark_actions(actions, cells):
+  mirrored = actions.copy()
+  board_actions = (actions != PASS_ACTION) & (actions >= 0)
+  moves = actions[board_actions]
+  mirrored[board_actions] = cells[moves // CELLS] * CELLS + cells[moves % CELLS]
+  return mirrored
 
 
 def four_dark_policy_inputs(game, history_length):
@@ -178,13 +187,24 @@ def four_dark_policy_inputs(game, history_length):
 
   # 转到本席朝北后做左右镜像，交换东、西。队伍归属与历史时间顺序保持原样。
   cells, seats, masks = _four_dark_mirror()
-  mirrored_actions = actions.copy()
-  board_actions = actions != PASS_ACTION
-  moves = actions[board_actions]
-  mirrored_actions[board_actions] = cells[moves // CELLS] * CELLS + cells[moves % CELLS]
+  mirrored_actions = _mirror_four_dark_actions(actions, cells)
   order = np.argsort(mirrored_actions)
   view = _mirror_four_dark_observation(view, cells, seats, masks)
   return view, mirrored_actions[order], actions[order]
+
+
+def four_dark_batch_policy_inputs(observation, ids, direction):
+  """把同一行棋方向的批量 canonical 观测与合法动作换成模型约定。
+
+  返回的动作与传入的 `ids` 逐项对应，推进裁判时仍使用原编号。
+  """
+  if direction == 1:
+    return observation, ids
+  cells, seats, masks = _four_dark_mirror()
+  return (
+    _mirror_four_dark_observation(observation, cells, seats, masks),
+    _mirror_four_dark_actions(ids, cells),
+  )
 
 
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):

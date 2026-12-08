@@ -1,0 +1,733 @@
+"""四暗推理时搜索：按本席信息采样隐藏阵型，截断模拟估值，再做一步带正则的策略更新。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from . import (
+  CELLS,
+  INVENTORY,
+  KINDS,
+  LAYOUT_SIZE,
+  MAX_HISTORY,
+  NO_ACTION,
+  PASS_ACTION,
+  SEATS,
+  Kind,
+  Outcome,
+  board,
+  combat_outcomes,
+  judge,
+  position_moves,
+)
+from .agent import (
+  four_dark_batch_policy_inputs,
+  four_dark_policy_inputs,
+  pad_legal,
+  select_rows,
+)
+
+ALL_KINDS = (1 << KINDS) - 1
+IMMOBILE = (1 << Kind.MINE) | (1 << Kind.FLAG)
+RULE_OPTIONS = ("immediate_no_move_elimination", "last_flag_draw", "allow_pass")
+
+
+# 信息状态：可信驱动只把本席阵型、公开棋谱和本席逐步观测交给搜索。
+@dataclass(frozen=True)
+class InformationState:
+  """行棋席位到当前为止能看到的全部信息，坐标与席位均为绝对编号。
+
+  `supports[t]` 和 `owners[t]` 是第 t 步之前本席看到的身份候选与占位，
+  `events[t]` 是第 t 步的公开事件。`observation`、`model_actions` 和
+  `step_actions` 与 `agent.four_dark_policy_inputs` 的返回值一致。
+  """
+
+  seat: int
+  layout: np.ndarray
+  first: int
+  direction: int
+  rules: dict
+  actions: np.ndarray
+  events: np.ndarray
+  supports: np.ndarray
+  owners: np.ndarray
+  final: dict
+  observation: dict
+  model_actions: np.ndarray
+  step_actions: np.ndarray
+
+
+def _new_game(layouts, first, direction, rules):
+  options = {name: bool(rules.get(name, False)) for name in RULE_OPTIONS}
+  return judge.game_from_layouts(layouts, first=int(first), direction=int(direction), **options)
+
+
+def _visible_support(view):
+  """本席候选集并入公开的工兵标记与已亮明棋种。"""
+  support = view["piece_support"].copy()
+  cells = view["cells"]
+  support[cells[:, 5] > 0] &= 1 << Kind.ENGINEER
+  public = cells[:, 3] >= 0
+  support[public] &= (1 << cells[public, 3]).astype(np.uint16)
+  return support
+
+
+def information_state(game, history_length):
+  """由可信驱动调用：重放真实棋局，只保留当前行棋席位的观测序列。"""
+  seat = int(game.turn)
+  record = judge.record(game)
+  actions = np.asarray(record["actions"], dtype=np.int32)
+  replayed = _new_game(record["layouts"], record["first"], record.get("direction", 1), record)
+  supports = np.empty((len(actions) + 1, CELLS), dtype=np.uint16)
+  owners = np.empty((len(actions) + 1, CELLS), dtype=np.int8)
+  events = np.empty((len(actions), 10), dtype=np.int16)
+  for ply, action in enumerate(actions):
+    view = judge.observe_for(replayed, seat, history_limit=0)
+    supports[ply] = _visible_support(view)
+    owners[ply] = view["cells"][:, 1]
+    replayed.step(int(action))
+    events[ply] = judge.observe_for(replayed, seat, history_limit=1)["history"][0]
+    source, target = divmod(int(action), CELLS)
+    if action != PASS_ACTION and events[ply, 3] in (Outcome.DEFENDER_WINS, Outcome.BOTH_REMOVED):
+      # 阵亡的出手棋子不会留下工兵标记，这里按出手前的公开占位补上同一判定。
+      ordinary = position_moves(owners[ply], int(events[ply, 0]))[0]
+      if not ordinary[source, target]:
+        supports[ply, source] &= 1 << Kind.ENGINEER
+  final = judge.observe_for(replayed, seat, history_limit=MAX_HISTORY)
+  supports[-1] = _visible_support(final)
+  owners[-1] = final["cells"][:, 1]
+
+  observation, model_actions, step_actions = four_dark_policy_inputs(game, history_length)
+  return InformationState(
+    seat=seat,
+    layout=np.array(record["layouts"][seat], dtype=np.uint8),
+    first=int(record["first"]),
+    direction=int(record.get("direction", 1)),
+    rules={name: bool(record.get(name, False)) for name in RULE_OPTIONS},
+    actions=actions,
+    events=events,
+    supports=supports,
+    owners=owners,
+    final=final,
+    observation=observation,
+    model_actions=model_actions,
+    step_actions=step_actions,
+  )
+
+
+# 约束构建：跟踪每枚初始棋子，把候选集与碰子关系整理成一元、二元约束。
+@lru_cache(maxsize=1)
+def _combat_masks():
+  """按战果返回进攻方、防守方的相容棋种位图：`[战果][己方棋种] -> 对方位图`。"""
+  table = np.asarray(combat_outcomes())
+  defenders = np.zeros((4, KINDS), dtype=np.int64)
+  attackers = np.zeros((4, KINDS), dtype=np.int64)
+  for attacker in range(KINDS):
+    for defender in range(KINDS):
+      outcome = int(table[attacker, defender])
+      defenders[outcome, attacker] |= 1 << defender
+      attackers[outcome, defender] |= 1 << attacker
+  return defenders.tolist(), attackers.tolist()
+
+
+def _union(table_row, domain):
+  result = 0
+  kind = 0
+  while domain:
+    if domain & 1:
+      result |= table_row[kind]
+    domain >>= 1
+    kind += 1
+  return result
+
+
+@dataclass
+class Constraints:
+  """三家暗子的取值约束。变量编号为 `席位 * 25 + 阵型格序`，本席变量已定。"""
+
+  seat: int
+  layout: np.ndarray
+  domains: list
+  battles: list = field(default_factory=list)
+
+
+def build_constraints(state):
+  deployment = np.asarray(board()["deployment_cells"])
+  defenders, attackers = _combat_masks()
+  domains = [0] * (SEATS * LAYOUT_SIZE)
+  piece_at = np.full(CELLS, -1, dtype=np.int64)
+  for seat in range(SEATS):
+    for slot, cell in enumerate(deployment[seat]):
+      piece = seat * LAYOUT_SIZE + slot
+      piece_at[cell] = piece
+      if seat == state.seat:
+        domains[piece] = 1 << int(state.layout[slot])
+      else:
+        domains[piece] = int(state.supports[0, cell])
+  battles = []
+
+  def restrict(piece, mask):
+    domains[piece] &= mask
+
+  for ply, event in enumerate(state.events):
+    source, target, outcome = int(event[1]), int(event[2]), int(event[3])
+    eliminated = int(event[8])
+    if source >= 0:
+      mover = int(piece_at[source])
+      defender = int(piece_at[target]) if outcome != Outcome.QUIET else -1
+      # 引擎的候选集已含此前的全部推断；阵亡前最后一次读取即该子的最终候选。
+      restrict(mover, int(state.supports[ply, source]) & ~IMMOBILE)
+      removed = []
+      if defender >= 0:
+        restrict(defender, int(state.supports[ply, target]))
+        restrict(defender, _union(defenders[outcome], domains[mover]))
+        restrict(mover, _union(attackers[outcome], domains[defender]))
+        battles.append((mover, defender, outcome))
+        if outcome != Outcome.DEFENDER_WINS:
+          removed.append(defender)
+          # 被吃掉而所属席位没有在这一步退场，说明它不是军旗。
+          if not eliminated >> (defender // LAYOUT_SIZE) & 1:
+            restrict(defender, ~(1 << Kind.FLAG))
+        if outcome != Outcome.ATTACKER_WINS:
+          removed.append(mover)
+      # 亮旗与退场字段只记录这一步新发生的公开结果。
+      disclosed = [seat for seat in range(SEATS) if event[4 + seat] >= 0]
+      for piece in removed:
+        owner = piece // LAYOUT_SIZE
+        if owner in disclosed:
+          restrict(piece, 1 << Kind.MARSHAL)
+        elif not eliminated >> owner & 1:
+          restrict(piece, ~(1 << Kind.MARSHAL))
+        piece_at[source if piece == mover else target] = -1
+      if piece_at[source] == mover:
+        piece_at[target] = mover
+        piece_at[source] = -1
+      for seat in disclosed:
+        restrict(int(piece_at[event[4 + seat]]), 1 << Kind.FLAG)
+
+      # 无棋可走退场：结算后的盘面上，凡是普通子力还能走动的位置只能是地雷或军旗。
+      # 被吃子所属席位可能是丢旗退场，这种情形留给重放校验区分。
+      for seat in range(SEATS):
+        lost_piece = defender >= 0 and defender // LAYOUT_SIZE == seat and defender in removed
+        if not eliminated >> seat & 1 or lost_piece:
+          continue
+        occupancy = np.where(piece_at >= 0, piece_at // LAYOUT_SIZE, -1).astype(np.int16)
+        if state.rules["allow_pass"]:
+          # 启用跳过时裁判把队友占据的格点视为空位再检查可动性。
+          occupancy[occupancy == (seat + 2) % SEATS] = -1
+        mobile = position_moves(occupancy, seat)[0].any(axis=1)
+        for cell in np.flatnonzero((occupancy == seat) & mobile):
+          restrict(int(piece_at[cell]), IMMOBILE)
+
+    # 退场清子等其余变化直接以下一步的公开占位为准。
+    after = state.owners[ply + 1]
+    occupied = piece_at >= 0
+    if np.any(occupied != (after >= 0)) or np.any(
+      piece_at[occupied] // LAYOUT_SIZE != after[occupied]
+    ):
+      cleared = occupied & (after < 0)
+      piece_at[cleared] = -1
+      occupied = piece_at >= 0
+      if np.any(occupied != (after >= 0)) or np.any(
+        piece_at[occupied] // LAYOUT_SIZE != after[occupied]
+      ):
+        raise RuntimeError(f"public piece tracking diverged at ply {ply}")
+
+  for cell in np.flatnonzero(piece_at >= 0):
+    piece = int(piece_at[cell])
+    if piece // LAYOUT_SIZE != state.seat:
+      restrict(piece, int(state.supports[-1, cell]))
+  return Constraints(state.seat, state.layout, domains, battles)
+
+
+# 采样：按最少候选优先回溯，取值按剩余库存加权，近似各席阵型上的均匀分布。
+class _DeadEnd(Exception):
+  pass
+
+
+def _propagate(domains, remaining, assigned, neighbors, pending):
+  """把已定棋子的库存与碰子关系传播到其余候选，直到没有新的确定项。"""
+  defenders, attackers = _combat_masks()
+  while pending:
+    piece, kind = pending.pop()
+    seat = piece // LAYOUT_SIZE
+    if assigned[piece] >= 0:
+      if assigned[piece] != kind:
+        raise _DeadEnd
+      continue
+    if not domains[piece] >> kind & 1 or remaining[seat][kind] == 0:
+      raise _DeadEnd
+    assigned[piece] = kind
+    domains[piece] = 1 << kind
+    remaining[seat][kind] -= 1
+    for other, outcome, attacking in neighbors[piece]:
+      if assigned[other] >= 0:
+        expected = (
+          (assigned[piece], assigned[other]) if attacking else (assigned[other], assigned[piece])
+        )
+        if not defenders[outcome][expected[0]] >> expected[1] & 1:
+          raise _DeadEnd
+        continue
+      domains[other] &= (defenders if attacking else attackers)[outcome][kind]
+
+    begin = seat * LAYOUT_SIZE
+    free = [p for p in range(begin, begin + LAYOUT_SIZE) if assigned[p] < 0]
+    available = sum(1 << k for k in range(KINDS) if remaining[seat][k])
+    for other in free:
+      domains[other] &= available
+    # 候选变化可能波及邻居所在的其他席位，统一检查所有未定棋子。
+    for other in range(len(domains)):
+      if assigned[other] >= 0:
+        continue
+      domain = domains[other]
+      if domain == 0:
+        raise _DeadEnd
+      if domain & (domain - 1) == 0:
+        pending.append((other, domain.bit_length() - 1))
+    for k in range(KINDS):
+      need = remaining[seat][k]
+      if not need:
+        continue
+      holders = [p for p in free if domains[p] >> k & 1]
+      if len(holders) < need:
+        raise _DeadEnd
+      if len(holders) == need:
+        pending.extend((p, k) for p in holders)
+
+
+def sample_layouts(constraints, rng, *, node_limit=4000):
+  """抽取一组满足全部约束的四席阵型；预算内无解时返回 None。"""
+  count = SEATS * LAYOUT_SIZE
+  neighbors = [[] for _ in range(count)]
+  for mover, defender, outcome in constraints.battles:
+    neighbors[mover].append((defender, outcome, True))
+    neighbors[defender].append((mover, outcome, False))
+  domains = list(constraints.domains)
+  remaining = [list(INVENTORY) for _ in range(SEATS)]
+  assigned = [-1] * count
+  own = constraints.seat * LAYOUT_SIZE
+  pending = [(own + slot, int(kind)) for slot, kind in enumerate(constraints.layout)]
+  pending += [
+    (piece, domain.bit_length() - 1)
+    for piece, domain in enumerate(domains)
+    if domain and domain & (domain - 1) == 0
+  ]
+  budget = [node_limit]
+
+  def search(domains, remaining, assigned, pending):
+    _propagate(domains, remaining, assigned, neighbors, pending)
+    free = [piece for piece in range(count) if assigned[piece] < 0]
+    if not free:
+      return assigned
+    sizes = np.array([domains[piece].bit_count() for piece in free])
+    tied = np.flatnonzero(sizes == sizes.min())
+    piece = free[int(tied[rng.integers(len(tied))])]
+    seat = piece // LAYOUT_SIZE
+    kinds = [kind for kind in range(KINDS) if domains[piece] >> kind & 1]
+    weights = np.array([remaining[seat][kind] for kind in kinds], dtype=np.float64)
+    # Gumbel 排序等价于按权重不放回抽样，依次作为回溯的尝试顺序。
+    order = np.argsort(-(np.log(weights) + rng.gumbel(size=len(kinds))))
+    for index in order:
+      if budget[0] <= 0:
+        return None
+      budget[0] -= 1
+      try:
+        result = search(
+          list(domains), [list(row) for row in remaining], list(assigned), [(piece, kinds[index])]
+        )
+      except _DeadEnd:
+        continue
+      if result is not None or budget[0] <= 0:
+        return result
+    raise _DeadEnd
+
+  try:
+    result = search(domains, remaining, assigned, pending)
+  except _DeadEnd:
+    return None
+  if result is None:
+    return None
+  return np.asarray(result, dtype=np.uint8).reshape(SEATS, LAYOUT_SIZE)
+
+
+# 相容性校验：采样世界必须让本席看到与真实对局逐步相同的事件和最终观测。
+def replay_world(state, layouts):
+  """在采样阵型上重放公开棋谱。与本席观测一致时返回该世界的棋局，否则返回 None。"""
+  try:
+    game = _new_game(layouts, state.first, state.direction, state.rules)
+    for begin in range(0, len(state.actions), MAX_HISTORY):
+      chunk = state.actions[begin : begin + MAX_HISTORY]
+      for action in chunk:
+        game.step(int(action))
+      view = judge.observe_for(game, state.seat, history_limit=len(chunk))
+      if not np.array_equal(view["history"], state.events[begin : begin + len(chunk)]):
+        return None
+  except ValueError:
+    return None
+  view = judge.observe_for(game, state.seat, history_limit=MAX_HISTORY)
+  if view.keys() != state.final.keys():
+    return None
+  if any(not np.array_equal(view[key], state.final[key]) for key in view):
+    return None
+  return game
+
+
+@dataclass
+class WorldSample:
+  games: list
+  attempts: int
+  unsolved: int
+  rejected: int
+
+
+def sample_worlds(state, count, rng, *, max_attempts=None):
+  """抽取至多 `count` 个与本席信息相容的完整棋局，并统计求解与校验的失败次数。"""
+  constraints = build_constraints(state)
+  limit = 4 * count if max_attempts is None else max_attempts
+  result = WorldSample([], 0, 0, 0)
+  while len(result.games) < count and result.attempts < limit:
+    result.attempts += 1
+    layouts = sample_layouts(constraints, rng)
+    if layouts is None:
+      result.unsolved += 1
+      continue
+    game = replay_world(state, layouts)
+    if game is None:
+      result.rejected += 1
+      continue
+    result.games.append(game)
+  return result
+
+
+# 搜索：每个候选走法在同一批世界上强制执行，随后四席都按行棋网络模拟。
+def updated_policy(values, log_prior, log_magnet, *, network_kl, magnet_kl):
+  """磁镜像下降的单步闭式解：argmax <q, π> - α KL(π, ρ) - β KL(π, π_θ)。"""
+  if network_kl < 0 or magnet_kl < 0 or network_kl + magnet_kl <= 0:
+    raise ValueError("KL coefficients must be nonnegative with a positive sum")
+  scores = (values + magnet_kl * log_magnet + network_kl * log_prior) / (network_kl + magnet_kl)
+  weights = np.exp(scores - scores.max())
+  return weights / weights.sum()
+
+
+def _outcome_value(value, draw_value):
+  """把网络价值输出换成行棋席位所在队伍的期望得分。"""
+  value = np.asarray(value, dtype=np.float64)
+  if value.ndim == 1:
+    return value
+  probabilities = np.exp(value - value.max(axis=1, keepdims=True))
+  probabilities /= probabilities.sum(axis=1, keepdims=True)
+  return probabilities[:, 2] - probabilities[:, 0] + draw_value * probabilities[:, 1]
+
+
+class SearchPolicy:
+  """在冻结的行棋网络上做一步搜索更新。`belief` 留作学习信念的接入点。
+
+  默认用规则相容的近似均匀采样代替信念网络，对应论文消融中的均匀信念基线。
+  """
+
+  needs_information_state = True
+
+  def __init__(
+    self,
+    policy,
+    *,
+    rollouts=256,
+    depth=16,
+    worlds=16,
+    network_kl=0.05,
+    magnet_kl=0.002,
+    prior_floor=0.01,
+    max_candidates=16,
+    rollout_temperature=1.0,
+    draw_value=0.0,
+    batch_size=1024,
+    greedy=False,
+    belief=None,
+  ):
+    if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
+      raise ValueError("search budgets must be positive")
+    self.policy = policy
+    self.name = f"search({policy.name})"
+    self.history_length = policy.history_length
+    self.rollouts = rollouts
+    self.depth = depth
+    self.worlds = worlds
+    self.network_kl = network_kl
+    self.magnet_kl = magnet_kl
+    self.prior_floor = prior_floor
+    self.max_candidates = max_candidates
+    self.rollout_temperature = rollout_temperature
+    self.draw_value = draw_value
+    self.batch_size = batch_size
+    self.greedy = greedy
+    self.belief = belief or sample_worlds
+    self.statistics = []
+
+  def _root(self, state):
+    """返回根局面各合法走法的网络对数概率与磁铁先验。"""
+    import torch
+
+    from .move_train import source_uniform_log_prior
+
+    count = len(state.model_actions)
+    offsets = np.array([0, count])
+    batched = {key: value[None] for key, value in state.observation.items()}
+    _, logits, _ = self.policy.predict(batched, state.model_actions, offsets)
+    logits = logits[0, :count].astype(np.float64)
+    log_prior = logits - logits.max()
+    log_prior -= np.log(np.exp(log_prior).sum())
+    legal = torch.as_tensor(state.model_actions[None].astype(np.int64))
+    remaining = state.observation.get("pass_remaining")
+    log_magnet = source_uniform_log_prior(
+      legal,
+      torch.float64,
+      pass_remaining=None if remaining is None else torch.as_tensor(remaining[None]),
+    )[0].numpy()
+    return log_prior, log_magnet
+
+  def _rollout(self, state, games, forced, rng):
+    """强制首步后模拟到指定深度，返回每局对本席队伍的估值。"""
+    batch = judge.batch_from_games(games)
+    batch.step(np.asarray(forced, dtype=np.int32), canonical=True)
+    size = len(games)
+    team = state.seat % 2
+    leaf = np.zeros(size)
+    for step in range(self.depth):
+      observation = batch.observe(history_limit=self.policy.history_length, canonical=True)
+      active = np.flatnonzero(observation["global"][:, 4] == 0)
+      if not active.size:
+        break
+      ids, offsets = batch.legal_actions(canonical=True)
+      rows, row_ids, row_offsets = select_rows(observation, ids, offsets, active)
+      # 逆时针对局按模型约定镜像输入，落子仍用裁判的原动作编号。
+      model_rows, model_ids = four_dark_batch_policy_inputs(rows, row_ids, state.direction)
+      _, logits, value = self.policy.predict(model_rows, model_ids, row_offsets)
+      padded = pad_legal(row_ids, row_offsets)
+      if step == self.depth - 1:
+        # canonical 首席编号是绝对首席减去行棋席位，据此把估值换到本席队伍。
+        actor = (state.first - observation["global"][active, 11]) % SEATS
+        sign = np.where(actor % 2 == team, 1.0, -1.0)
+        leaf[active] = sign * _outcome_value(value, self.draw_value)
+        break
+      logits = logits.astype(np.float64)
+      if self.rollout_temperature > 0:
+        logits = logits / self.rollout_temperature + rng.gumbel(size=logits.shape)
+      actions = np.full(size, NO_ACTION, dtype=np.int32)
+      actions[active] = padded[np.arange(len(active)), logits.argmax(axis=1)]
+      batch.step(actions, canonical=True)
+
+    result = batch.observe(history_limit=0)["global"]
+    winner = result[:, 5]
+    terminal = np.where(winner < 0, self.draw_value, np.where(winner == team, 1.0, -1.0))
+    return np.where(result[:, 4] != 0, terminal, leaf)
+
+  def choose(self, state, rng):
+    """返回 `step(..., canonical=True)` 使用的动作编号。"""
+    started = perf_counter()
+    log_prior, log_magnet = self._root(state)
+    prior = np.exp(log_prior)
+    order = np.argsort(-prior)[: self.max_candidates]
+    candidates = np.sort(order[prior[order] >= min(self.prior_floor, prior[order[0]])])
+    record = {"ply": len(state.actions), "legal": len(prior), "candidates": len(candidates)}
+    self.statistics.append(record)
+
+    def finish(index, searched):
+      record.update(seconds=perf_counter() - started, searched=searched)
+      return int(state.step_actions[index])
+
+    def fallback():
+      index = int(prior.argmax()) if self.greedy else int(rng.choice(len(prior), p=prior))
+      return finish(index, False)
+
+    if len(candidates) == 1:
+      return finish(int(candidates[0]), False)
+    per_action = max(1, self.rollouts // len(candidates))
+    sample = self.belief(state, min(self.worlds, per_action), rng)
+    record.update(
+      worlds=len(sample.games),
+      attempts=sample.attempts,
+      unsolved=sample.unsolved,
+      rejected=sample.rejected,
+    )
+    if not sample.games:
+      return fallback()
+
+    # 所有候选共用同一批世界，候选之间的估值差按世界配对。
+    world_index = np.arange(per_action) % len(sample.games)
+    games = [sample.games[w] for _ in candidates for w in world_index]
+    forced = np.repeat(state.step_actions[candidates], per_action)
+    values = np.concatenate(
+      [
+        self._rollout(
+          state,
+          games[begin : begin + self.batch_size],
+          forced[begin : begin + self.batch_size],
+          rng,
+        )
+        for begin in range(0, len(games), self.batch_size)
+      ]
+    )
+    q = values.reshape(len(candidates), per_action).mean(axis=1)
+    posterior = updated_policy(
+      q,
+      log_prior[candidates],
+      log_magnet[candidates],
+      network_kl=self.network_kl,
+      magnet_kl=self.magnet_kl,
+    )
+    record.update(
+      rollouts=len(games),
+      value_spread=float(q.max() - q.min()),
+      changed=bool(posterior.argmax() != prior[candidates].argmax()),
+    )
+    pick = int(posterior.argmax()) if self.greedy else int(rng.choice(len(candidates), p=posterior))
+    return finish(int(candidates[pick]), True)
+
+  def summary(self):
+    """汇总本策略至今的搜索开销与采样通过率。"""
+    searched = [row for row in self.statistics if row.get("searched")]
+    sampled = [row for row in self.statistics if "attempts" in row]
+    attempts = sum(row["attempts"] for row in sampled)
+    return {
+      "decisions": len(self.statistics),
+      "searched": len(searched),
+      "no_world": sum(row["worlds"] == 0 for row in sampled),
+      "seconds_per_search": float(np.mean([row["seconds"] for row in searched])) if searched else 0,
+      "rollouts_per_search": float(np.mean([row["rollouts"] for row in searched]))
+      if searched
+      else 0,
+      "world_attempts": attempts,
+      "world_unsolved": sum(row["unsolved"] for row in sampled) / max(1, attempts),
+      "world_rejected": sum(row["rejected"] for row in sampled) / max(1, attempts),
+      "changed_top_move": float(np.mean([row["changed"] for row in searched])) if searched else 0,
+    }
+
+
+# 对照评测：同一冻结权重，一队搜索、一队直接出手，每组阵型换边各下一局。
+def evaluate_search(search, direct, *, pairs, seed, setup=None, allow_pass=False, progress=None):
+  from .arena import play_game
+
+  rng = np.random.default_rng(seed)
+  scores = []
+  results = {"win": 0, "draw": 0, "loss": 0}
+  plies = []
+  for pair in range(pairs):
+    layout_seed, move_seed = (int(value) for value in rng.integers(2**31, size=2))
+    layouts = judge.random_layouts(layout_seed)
+    if setup is not None:
+      layouts = np.asarray(setup.sample(rng, SEATS), dtype=np.uint8)
+    first = pair % SEATS
+    pair_score = 0.0
+    for leg in range(2):
+      # 第二局把阵型和先手一起顺移一席，搜索方换到另一队。
+      teams = (search, direct) if leg == 0 else (direct, search)
+      winner, record = play_game(
+        *teams,
+        layout_seed=layout_seed,
+        move_seed=move_seed + leg,
+        first=(first + leg) % SEATS,
+        allow_pass=allow_pass,
+        layouts=np.roll(layouts, leg, axis=0),
+      )
+      outcome = "draw" if winner < 0 else "win" if winner == leg else "loss"
+      results[outcome] += 1
+      pair_score += {"win": 1.0, "draw": 0.5, "loss": 0.0}[outcome]
+      plies.append(len(record["actions"]))
+    scores.append(pair_score / 2)
+    if progress is not None:
+      progress(pair + 1, results)
+
+  scores = np.asarray(scores)
+  error = float(scores.std(ddof=1) / np.sqrt(len(scores))) if len(scores) > 1 else float("nan")
+  return {
+    "pairs": pairs,
+    "games": 2 * pairs,
+    **results,
+    "score": float(scores.mean()),
+    "score_standard_error": error,
+    "mean_plies": float(np.mean(plies)),
+    "search": search.summary(),
+  }
+
+
+def main(argv=None):
+  from .agent import CheckpointPolicy, load_setup_policy
+
+  parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+  parser.add_argument("--checkpoint", required=True, help="两队共用的行棋权重")
+  parser.add_argument("--setup", type=Path, help="四席共用的布阵策略或阵型池，默认随机合法阵型")
+  parser.add_argument("--pairs", type=int, default=16)
+  parser.add_argument("--seed", type=int, default=420142)
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--allow-pass", action="store_true")
+  parser.add_argument("--direct-temperature", type=float, default=1.0)
+  parser.add_argument("--rollouts", type=int, default=256)
+  parser.add_argument("--depth", type=int, default=16)
+  parser.add_argument("--worlds", type=int, default=16)
+  parser.add_argument("--network-kl", type=float, default=0.05)
+  parser.add_argument("--magnet-kl", type=float, default=0.002)
+  parser.add_argument("--prior-floor", type=float, default=0.01)
+  parser.add_argument("--max-candidates", type=int, default=16)
+  parser.add_argument("--rollout-temperature", type=float, default=1.0)
+  parser.add_argument("--draw-value", type=float, default=0.0)
+  parser.add_argument("--batch-size", type=int, default=1024)
+  parser.add_argument("--greedy", action="store_true", help="搜索后取概率最高的走法")
+  parser.add_argument("--output", type=Path)
+  args = parser.parse_args(argv)
+
+  options = {
+    name: getattr(args, name)
+    for name in (
+      "rollouts",
+      "depth",
+      "worlds",
+      "network_kl",
+      "magnet_kl",
+      "prior_floor",
+      "max_candidates",
+      "rollout_temperature",
+      "draw_value",
+      "batch_size",
+      "greedy",
+    )
+  }
+  try:
+    direct = CheckpointPolicy(args.checkpoint, args.device, temperature=args.direct_temperature)
+    search = SearchPolicy(CheckpointPolicy(args.checkpoint, args.device), **options)
+    setup = None if args.setup is None else load_setup_policy(args.setup, args.device)
+    report = evaluate_search(
+      search,
+      direct,
+      pairs=args.pairs,
+      seed=args.seed,
+      setup=setup,
+      allow_pass=args.allow_pass,
+      progress=lambda done, results: print(json.dumps({"pairs": done, **results}), flush=True),
+    )
+  except (ValueError, OSError) as error:
+    parser.error(str(error))
+  report["config"] = {
+    "checkpoint": args.checkpoint,
+    "setup": None if args.setup is None else str(args.setup),
+    "seed": args.seed,
+    "allow_pass": args.allow_pass,
+    "direct_temperature": args.direct_temperature,
+    **options,
+  }
+  if args.output is not None:
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
+      json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+  print(json.dumps(report, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+  main()

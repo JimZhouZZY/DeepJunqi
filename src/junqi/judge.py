@@ -11,6 +11,9 @@ import junqi_four_dark
 import junqi_two_dark as two_dark
 import numpy as np
 from junqi_four_dark import (
+  _batch_from_games as batch_from_games,
+)
+from junqi_four_dark import (
   _fork as fork,
 )
 from junqi_four_dark import (
@@ -124,6 +127,7 @@ def random_layouts(seed=0, *, ruleset=RULESET):
 __all__ = [
   "two_dark",
   "CudaBatch",
+  "batch_from_games",
   "geometry",
   "is_two_dark",
   "compact_setup",

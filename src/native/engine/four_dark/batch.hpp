@@ -12,6 +12,8 @@ struct LegalBatch {
 class Batch {
 public:
   Batch(std::size_t size, std::uint64_t seed, bool allow_pass = false);
+  // 把已有棋局的独立拷贝组成一批，供搜索从任意中盘局面批量模拟。各局的跳过规则必须一致。
+  [[nodiscard]] static Batch from_games(std::span<const Game> games);
   [[nodiscard]] const std::vector<Game> &games() const { return games_; }
   [[nodiscard]] bool allow_pass() const { return allow_pass_; }
 

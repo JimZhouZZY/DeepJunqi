@@ -12,6 +12,7 @@ import numpy as np
 from . import KINDS, LAYOUT_SIZE, NO_ACTION, RULESET, SEATS, Batch, judge
 from .agent import (
   CheckpointPolicy,
+  four_dark_policy_inputs,
   load_move_model,
   make_policy,
   sample_two_dark_setup_checkpoint,
@@ -20,6 +21,7 @@ from .agent import (
 )
 from .checkpoint import latest_snapshots, write_json
 from .heuristics import HiddenMacV7Teacher
+from .search import information_state
 
 
 def play_game(
@@ -32,24 +34,35 @@ def play_game(
   north_south_setup=None,
   east_west_setup=None,
   allow_pass=False,
+  layouts=None,
+  direction=1,
 ):
-  """Run each policy on only its acting seat's canonical view."""
+  """Run each policy on only its acting seat's canonical view.
+
+  传入 `layouts` 时直接使用这四席阵型，布阵策略与 `layout_seed` 不再参与。
+  """
   layout_rng = np.random.default_rng(layout_seed)
   move_rngs = [np.random.default_rng(child) for child in np.random.SeedSequence(move_seed).spawn(2)]
-  layouts = judge.random_layouts(layout_seed)
-  for side, setup in enumerate((north_south_setup, east_west_setup)):
-    if setup is not None:
-      layouts[side::2] = setup.sample(layout_rng, 2)
-  game = judge.game_from_layouts(layouts, first=first, allow_pass=allow_pass)
+  if layouts is None:
+    layouts = judge.random_layouts(layout_seed)
+    for side, setup in enumerate((north_south_setup, east_west_setup)):
+      if setup is not None:
+        layouts[side::2] = setup.sample(layout_rng, 2)
+  game = judge.game_from_layouts(layouts, first=first, allow_pass=allow_pass, direction=direction)
   teams = (north_south, east_west)
   while not game.done:
     side = game.turn % 2
     policy = teams[side]
-    view = game.observe(history_limit=policy.history_length, canonical=True)
+    if getattr(policy, "needs_information_state", False):
+      # 搜索策略读取本席的完整信息状态，由驱动从真实棋局中整理。
+      state = information_state(game, policy.history_length)
+      game.step(policy.choose(state, move_rngs[side]), canonical=True)
+      continue
+    # 逆时针对局由输入适配层镜像，策略选出的模型动作再换回裁判编号。
+    view, legal, step_actions = four_dark_policy_inputs(game, policy.history_length)
     batched_view = {key: value[None] for key, value in view.items()}
-    legal = game.legal_actions(canonical=True)
     actions = policy(batched_view, legal, np.array([0, len(legal)]), move_rngs[side])
-    game.step(int(actions[0]), canonical=True)
+    game.step(int(step_actions[np.flatnonzero(legal == actions[0])[0]]), canonical=True)
   record = judge.record(game)
   record["layouts"] = record["layouts"].tolist()
   record["actions"] = record["actions"].tolist()
