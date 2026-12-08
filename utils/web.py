@@ -183,6 +183,17 @@ def main():
     metavar="RULESET=PATH",
     help="预载行棋权重，例如 two-dark-v1=runs/two.pt；可重复传入",
   )
+  parser.add_argument(
+    "--search-model",
+    action="append",
+    default=[],
+    metavar="PATH",
+    help="预载带推理时搜索的四暗权重；可重复传入",
+  )
+  parser.add_argument("--search-rollouts", type=int, default=64)
+  parser.add_argument("--search-depth", type=int, default=8)
+  parser.add_argument("--search-candidates", type=int, default=8)
+  parser.add_argument("--search-network-kl", type=float, default=0.05)
   parser.add_argument("--layouts", type=Path, help="human layout pool or deployment checkpoint")
   parser.add_argument(
     "--scenario",
@@ -223,6 +234,19 @@ def main():
         parser.error("--model 使用 four-dark-v1=路径 或 two-dark-v1=路径")
       checkpoint = Path(path)
       app.add_model(ruleset, checkpoint.name, checkpoint)
+    for path in args.search_model:
+      checkpoint = Path(path)
+      label = (
+        f"{checkpoint.name} · 搜索 {args.search_rollouts}×{args.search_depth}"
+        f" β={args.search_network_kl:g}"
+      )
+      options = {
+        "rollouts": args.search_rollouts,
+        "depth": args.search_depth,
+        "max_candidates": args.search_candidates,
+        "network_kl": args.search_network_kl,
+      }
+      app.add_model(RULESET, label, checkpoint, search=options)
     # 启动时指定的四暗模型优先列入默认对阵。
     app.config["models"].sort(key=lambda model: model["id"] in ("strong", "random"))
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
