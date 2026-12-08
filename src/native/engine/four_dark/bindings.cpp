@@ -903,6 +903,16 @@ PYBIND11_MODULE(junqi_four_dark, module) {
       return batch.fork(integer_vector<std::size_t>(indices));
     },
     py::arg("batch"), py::arg("indices"));
+  module.def(
+    "_batch_from_games",
+    [](py::iterable games) {
+      std::vector<Game> copies;
+      for (auto game : games) {
+        copies.push_back(game.cast<const Game &>());
+      }
+      return Batch::from_games(copies);
+    },
+    py::arg("games"));
   module.def("_snapshot", &snapshot, py::arg("game"));
   module.def(
     "_snapshot_at",

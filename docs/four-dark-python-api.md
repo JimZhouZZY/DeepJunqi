@@ -153,4 +153,24 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 - `judge.snapshot(game)` and `judge.snapshot_at(batch, index)` export true position data for debugging and auxiliary training targets. The two `board` columns are seat and piece kind. Bit strings for moved pieces and known engineers use cell 0 at the rightmost position.
 - `judge.observe_for(game, seat, history_limit=40, canonical=False)` exports the observation for an explicit seat.
 - `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the booleans `immediate_no_move_elimination` and `last_flag_draw`. Counterclockwise games also save `direction=-1`. `judge.replay(**record)` reconstructs the game with the saved rule options. A missing rule option defaults to false on replay, and a missing direction defaults to clockwise. These records contain private setups.
+- `judge.batch_from_games(games)` copies arbitrary `Game` positions into one `Batch`, keeping each game's first seat and rule options. All games must share the pass rule. Search uses it to simulate sampled mid-game worlds in bulk.
 - `judge.fork(batch, indices)` makes independent branches of selected current positions with their histories. Repeated indices give separate copies. The branches contain the referee's true positions.
+
+## 推理时搜索
+
+`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索的规则采样基线。学习信念网络尚未接入，`SearchPolicy(belief=...)` 是它的接入点，签名与 `sample_worlds(state, count, rng)` 相同。
+
+- `information_state(game, history_length)` 由可信驱动调用，返回当前行棋席位的 `InformationState`：本席阵型、公开走法、逐步公开事件，以及本席在每一步之前看到的占位和身份候选。候选已并入公开的工兵标记、亮明棋种和阵亡出手子的工兵判定。真实棋局只在这里读取。
+- `build_constraints(state)` 跟踪四席各 25 枚初始棋子。存活子取当前候选，阵亡子取阵亡前的候选，再加上出手子可移动、未亮旗的阵亡子不是司令、所属席位未退场的被吃子不是军旗、无棋可走退场时仍能走动的位置只能是地雷或军旗等一元约束。两枚暗子之间的每次碰子按战果表成为二元约束。
+- `sample_layouts(constraints, rng)` 按最少候选优先回溯，取值按该席剩余库存加权，输出四席完整阵型。无约束时这等价于在阵型上均匀抽样，有约束时是近似。
+- `replay_world(state, layouts)` 在采样阵型上重放公开走法，要求本席看到的每一步事件和最终观测与真实对局逐项相同，否则丢弃。丢旗与无棋可走同时可能的退场、未退场席位必有可动子等约束只靠这一步筛掉。
+- `SearchPolicy.choose(state, rng)` 取先验概率不低于 `prior_floor` 的至多 `max_candidates` 个走法，在同一批世界上各强制走一步，其后四席都按行棋网络采样到 `depth` 步，用末端行棋席位的胜负概率差估值并换算到本席队伍，终局取真实结果。最终分布为 `exp((q + α·log ρ + β·log π) / (α + β))`，`ρ` 是训练所用的合法走法先验。只剩一个候选或没有抽到相容世界时直接按网络出手。
+
+`arena.play_game` 对声明 `needs_information_state` 的策略传入信息状态。下面的命令让同一权重的搜索队与直接采样队在每组阵型上换边各下一局，输出胜和负、配对得分与标准误、每次搜索耗时、采样求解失败率和重放拒绝率。
+
+```sh
+python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --device cuda \
+  --allow-pass --rollouts 256 --depth 16 --worlds 16 --network-kl 0.05 --output runs/search/report.json
+```
+
+顺时针与逆时针对局都可搜索，逆时针的模拟输入由 `agent.four_dark_batch_policy_inputs` 按模型约定镜像。当前限制：对局逐盘串行，搜索内部按 `batch_size` 批量推理；信息状态每步从头重放；`--draw-value` 默认 0，未计入训练使用的和棋与长度罚分。随机走子的对局中约 4% 的采样被重放拒绝。

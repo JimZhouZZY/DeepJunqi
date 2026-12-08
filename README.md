@@ -62,6 +62,7 @@ flowchart TD
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
+    search["search.py · 四暗推理时搜索：相容世界采样、截断模拟与单步策略更新"]
     joint["joint_train.py · 双暗联合训练"]
     belief["belief_train.py · 双暗暗子身份预测训练"]
     rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
@@ -76,6 +77,8 @@ flowchart TD
     move & setup --> rewards
     belief --> arena & agent & nets & judge
     move & setup & arena --> agent
+    arena --> search
+    search --> agent & judge & move
     setup --> arena
     agent --> nets & heur & ckpt & judge
     move & arena --> judge

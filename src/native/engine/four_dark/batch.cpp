@@ -24,6 +24,22 @@ Batch::Batch(std::size_t size, std::uint64_t seed, bool allow_pass) : allow_pass
   }
 }
 
+Batch Batch::from_games(std::span<const Game> games) {
+  Batch result;
+  result.allow_pass_ = !games.empty() && games.front().allow_pass();
+  result.games_.reserve(games.size());
+  for (const Game &game : games) {
+    if (game.is_reported()) {
+      throw std::invalid_argument("batched simulation requires complete games");
+    }
+    if (game.allow_pass() != result.allow_pass_) {
+      throw std::invalid_argument("batched games must share the pass rule");
+    }
+    result.games_.push_back(game);
+  }
+  return result;
+}
+
 void Batch::reset(std::uint64_t seed) {
   *this = Batch(games_.size(), seed, allow_pass_);
 }
