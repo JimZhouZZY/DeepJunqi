@@ -229,7 +229,7 @@ python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/l
 python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --pairs 16 --device cuda
 ```
 
-每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。搜索加上 `--belief` 后按信念网络采样隐藏阵型，省略时使用规则相容的均匀采样。[信念网络与搜索](docs/four-dark-python-api.md#推理时搜索)
+每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。搜索加上 `--belief` 后按信念网络采样隐藏阵型，省略时使用规则相容的均匀采样。A100 上搜索统一加 `--precision bf16`，行棋网络与信念网络都用 BF16 自动混合精度前向。[信念网络与搜索](docs/four-dark-python-api.md#推理时搜索)
 
 ### 对战评估
 

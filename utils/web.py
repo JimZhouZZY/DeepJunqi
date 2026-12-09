@@ -206,6 +206,12 @@ def main():
     "--threads", type=int, default=min(4, os.cpu_count() or 1), help="CPU inference threads"
   )
   parser.add_argument("--device", default="cpu")
+  parser.add_argument(
+    "--precision",
+    choices=("fp32", "bf16"),
+    default="fp32",
+    help="四暗行棋权重与搜索的推理精度；bf16 需要原生支持 BF16 的 CUDA GPU",
+  )
   parser.add_argument("--port", type=int, default=8765)
   parser.add_argument("--ruleset", choices=MODEL_RULESETS, default=RULESET)
   parser.add_argument("--host", choices=("127.0.0.1", "localhost"), default="127.0.0.1")
@@ -226,7 +232,13 @@ def main():
       setup = load_setup_policy(args.layouts, args.device)
       label = "人类阵型池" if isinstance(setup, HumanLayoutPolicy) else "预设布阵策略"
     app = Workbench(
-      models, setup, label, load_scenarios(args.scenario), device=args.device, threads=args.threads
+      models,
+      setup,
+      label,
+      load_scenarios(args.scenario),
+      device=args.device,
+      threads=args.threads,
+      precision=args.precision,
     )
     for item in args.model:
       ruleset, _, path = item.partition("=")
