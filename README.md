@@ -48,7 +48,7 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["import_layouts.py · 阵型导入<br/>import_replays.py · QQ JGS 复盘解析与核对<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py / titan/ / eit/ · 训练与监控"]
+    ops["import_layouts.py · 阵型导入<br/>import_replays.py · QQ JGS 复盘解析与核对<br/>replay_agreement.py · 复盘吻合率评测与分歧挖掘<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py / titan/ / eit/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
