@@ -337,7 +337,7 @@ class CheckpointPolicy:
         logits, value = self.model(inputs, legal, return_outcome_logits=True)
       else:
         logits, value = self.model(inputs, legal)
-    return padded, legal, logits.float(), value.float()
+    return padded, legal, logits.float(), value
 
   def predict(self, observation, ids, offsets):
     """Return NumPy arrays for padded legal IDs, raw logits, and value.
@@ -352,7 +352,7 @@ class CheckpointPolicy:
       observation = {key: value[None] for key, value in observation.items()}
     with torch.inference_mode():
       padded, _, logits, value = self._forward(observation, ids, offsets, distribution=True)
-      return padded, logits.cpu().numpy(), value.cpu().numpy()
+      return padded, logits.cpu().numpy(), value.float().cpu().numpy()
 
   def __call__(self, observation, ids, offsets, rng):
     import torch
