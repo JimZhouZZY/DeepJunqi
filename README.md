@@ -52,7 +52,7 @@ flowchart TD
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
-    search["search.py · 四暗推理时搜索：相容世界采样（规则或信念网络）、截断模拟与单步策略更新"]
+    search["search.py · 四暗推理时搜索<br/>搜索相容世界 · 搜索行棋决策"]
     joint["joint_train.py · 双暗联合训练"]
     belief["belief_train.py · 信念训练：双暗逐子身份预测，四暗自回归阵型预测"]
     rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
@@ -229,7 +229,7 @@ python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/l
 python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --pairs 16 --device cuda
 ```
 
-每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。搜索加上 `--belief` 后按信念网络采样隐藏阵型，省略时使用规则相容的均匀采样。[信念网络与搜索](docs/four-dark-python-api.md#推理时搜索)
+每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。
 
 ### 对战评估
 
@@ -238,6 +238,11 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 ```
 
 四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋局数与最长静默段的中位数。候选和对手均可使用权重路径或内置策略名。
+
+### 推理时搜索
+
+- **搜索相容世界**。固定本席布阵，根据公开走法、交战结果和各席棋种库存，为其余三席的暗子采样可能的身份。默认在规则约束下近似均匀采样；传入 `--belief` 时，由信念网络逐枚采样，缺额再由规则采样补充。裁判用**每份阵型重放棋谱**，只保留逐手公开事件和本席当前观测都吻合的世界。
+- **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。[搜索参数与评测示例](docs/four-dark-python-api.md#推理时搜索)
 
 ## Elo
 
