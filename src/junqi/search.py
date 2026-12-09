@@ -35,8 +35,10 @@ from .agent import (
   four_dark_batch_policy_inputs,
   four_dark_model_cells,
   four_dark_policy_inputs,
+  inference_autocast,
   pad_legal,
   select_rows,
+  validate_inference_precision,
 )
 
 ALL_KINDS = (1 << KINDS) - 1
@@ -532,11 +534,9 @@ class BeliefSampler:
   """
 
   def __init__(self, model, device="cpu", *, mix=0.05, temperature=1.0, precision="fp32"):
-    from .agent import inference_autocast
-
     if not 0 <= mix <= 1 or temperature <= 0:
       raise ValueError("require mix in [0, 1] and a positive temperature")
-    inference_autocast(device, precision)
+    validate_inference_precision(device, precision)
     self.model = model
     self.device = device
     self.precision = precision
@@ -620,8 +620,6 @@ class BeliefSampler:
 
   def __call__(self, state, count, rng, *, max_attempts=None):
     import torch
-
-    from .agent import inference_autocast
 
     constraints = build_constraints(state)
     limit = 4 * count if max_attempts is None else max_attempts
