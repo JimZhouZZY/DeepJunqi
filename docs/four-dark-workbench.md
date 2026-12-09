@@ -58,3 +58,17 @@ utils/titan/workbench.sh --search-model models/eit-9504.pt --layouts holdout.jso
 
 可重复传入 `--scenario` 加载 JSON 棋谱或棋谱数组。棋谱沿用 `junqi.judge.record` 格式。`metadata` 的 `id` 和 `title` 用于选择棋谱，`target_ply` 是关键着法之前已经走过的步数。`review_question`、`answer` 和 `expected_actions` 可附题目、解答及关键局面的合法走法编号。
 
+### 吻合率评测与分歧挖掘
+
+`utils.replay_agreement` 用一批 JGS 复盘评测行棋权重。`collect` 逐局重放，在录制者每次走子前取权重在全部合法走法上的分布与价值；超时跳过和投降不是他的选择，不计入。`report` 汇总各分片：
+
+```bash
+python -m utils.replay_agreement collect "$EXTRACTED_JGS_DIRECTORY" --checkpoint "$CHECKPOINT" \
+  --device cuda --shard 0 --shards 8 --output reports/part-0.npz
+python -m utils.replay_agreement report reports/part-*.npz --output reports/agreement \
+  --source "$EXTRACTED_JGS_DIRECTORY"
+```
+
+`summary.json` 给出首选、前三、前五吻合率、录制者着法的平均概率与交叉熵，并按手数、合法走法数、碰子与走空、所动棋子、赛果、年份和模型首选概率分组。分歧指模型首选概率不低于 `--top-probability`（默认 0.9）而录制者着法概率不高于 `--probability`（默认 0.02）的局面，全部列在 `sharp_disagreements.jsonl`。再按模型自己的评估在录制者下一次行棋时的变化分成两类：上升超过 `--swing`（默认 0.2）的是模型可能低估的着法（`model_blind_spots.jsonl`），下降超过它的是录制者可能的失误（`recorder_mistakes.jsonl`）。对手随后的应对同样会改变评估，这两类只是筛选线索。给出 `--source` 时，每类最突出的 `--examples` 个局面写入 `scenarios.json`，用 `--scenario` 载入后可在「局面复盘」中逐个查看，参考走法是模型的首选。
+
+网页对局默认使用实际无交战步数。需要研究静默观测指数时，可在工作台接口传入 `quiet_urgency_alpha`（1–5，默认 1）；该设置只影响行棋模型的输入，判和由裁判处理。
