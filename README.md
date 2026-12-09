@@ -52,9 +52,9 @@ flowchart TD
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
-    search["search.py · 四暗推理时搜索：相容世界采样、截断模拟与单步策略更新"]
+    search["search.py · 四暗推理时搜索：相容世界采样（规则或信念网络）、截断模拟与单步策略更新"]
     joint["joint_train.py · 双暗联合训练"]
-    belief["belief_train.py · 双暗暗子身份预测训练"]
+    belief["belief_train.py · 信念训练：双暗逐子身份预测，四暗自回归阵型预测"]
     rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
     move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
@@ -65,7 +65,7 @@ flowchart TD
     judge["judge.py / 原生接口 · 局面、合法动作与推进"]
     joint --> move & setup & rewards
     move & setup --> rewards
-    belief --> arena & agent & nets & judge
+    belief --> arena & search & agent & nets & judge
     move & setup & arena --> agent
     arena --> search
     search --> agent & judge & move
@@ -163,7 +163,7 @@ python -m junqi.joint_train --output-dir runs/two-dark-joint --envs 32 --updates
 信念模型估计每枚存活敌子属于各个棋种的概率。固定已有行棋策略生成自博弈棋谱，以开局布阵中的真实身份作标签。模型从行动方可见的棋面和走子历史学习，在裁判给出的候选棋种中预测身份。只有仍有多个候选的敌子参与训练和验证。
 
 ```sh
-python -m junqi.belief_train --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
+python -m junqi.belief_train --ruleset two-dark-v1 --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
 ```
 
 示例使用联合训练权重中的布阵策略生成开局。如果使用单独训练的行棋权重，则加上 `--layout-library runs/two-dark/layouts.npz` 指定阵型来源。验证按整局划分，对照候选棋种等概率猜测的基线，报告负对数似然和身份识别准确率。[信念训练说明](docs/two-dark-handoff.md#固定局面诊断和信念训练)
@@ -219,6 +219,17 @@ python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --outp
 ```sh
 python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
+
+### 训练：信念与搜索
+
+四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型。它读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。固定行棋策略下完整对局，以真实阵型作标签。
+
+```sh
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --pairs 16 --device cuda
+```
+
+每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。搜索加上 `--belief` 后按信念网络采样隐藏阵型，省略时使用规则相容的均匀采样。[信念网络与搜索](docs/four-dark-python-api.md#推理时搜索)
 
 ### 对战评估
 
