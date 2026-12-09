@@ -149,6 +149,25 @@ def test_belief_sampler_returns_worlds_the_seat_cannot_distinguish():
   assert accepted >= 0.95 * 4 * positions
 
 
+@pytest.mark.parametrize(("network_attempts", "expected_fallback"), [(8, 0), (1, 2)])
+def test_belief_sampler_counts_learned_and_rule_worlds_separately(
+  network_attempts, expected_fallback
+):
+  game = judge.game_from_layouts(judge.random_layouts(9))
+  state = search.information_state(game, 8)
+  sampler = search.BeliefSampler(small_model())
+
+  # 同一开局允许多组阵型。只给一次解码机会时，其余两个世界必须由规则补齐。
+  sample = sampler(state, 3, np.random.default_rng(5), max_attempts=network_attempts)
+  assert len(sample.games) == 3
+  assert sample.fallback == expected_fallback
+  assert sample.attempts == len(sample.games) + sample.rejected + sample.unsolved
+  for world in sample.games:
+    actual = judge.observe_for(world, state.seat, history_limit=judge.MAX_HISTORY)
+    for key, expected in state.final.items():
+      np.testing.assert_array_equal(actual[key], expected)
+
+
 def test_inference_precision_is_validated_before_any_forward_pass():
   with pytest.raises(ValueError, match="precision"):
     search.BeliefSampler(small_model(), precision="fp16")
