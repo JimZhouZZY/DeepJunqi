@@ -27,7 +27,7 @@
               >模式<select id="setup-mode">
                 <option value="live">实战</option>
                 <option value="external">手动录入</option>
-                <option value="scenario" hidden disabled>局面复盘</option>
+                <option value="scenario">局面复盘</option>
               </select></label
             >
             <ul id="loaded-models" aria-label="已添加的模型" hidden></ul>
@@ -126,6 +126,9 @@
                 <select id="scenario-model" required></select
               ></label>
               <button class="primary" id="open-scenario">打开棋谱</button>
+              <button id="import-replay" type="button">导入 JGS 复盘</button>
+              <input id="replay-file" type="file" accept=".jgs" hidden />
+              <p id="replay-status" class="muted" role="status"></p>
             </form>
             <div class="two-only settings-fields">
               <label id="two-repetition-label">重复走子规则

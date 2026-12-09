@@ -13,7 +13,16 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from junqi import CELLS, PASS_ACTION, RULESET, SEATS, checkpoint, move_train, rewards
+from junqi import (
+  CELLS,
+  PASS_ACTION,
+  QUIET_LIMIT,
+  RULESET,
+  SEATS,
+  checkpoint,
+  move_train,
+  rewards,
+)
 from junqi.agent import make_move_network, subset_legal
 from junqi.move_train import (
   Config,
@@ -187,7 +196,7 @@ class TrainingTests(unittest.TestCase):
 
   def test_simultaneous_elimination_at_quiet_limit_has_no_training_penalty(self):
     state = np.zeros((3, 12), dtype=np.int32)
-    state[:, 3:6] = [70, 1, -1]
+    state[:, 3:6] = [QUIET_LIMIT, 1, -1]
     state[0, 6:10] = 1
     state[2, 4] = 0
     np.testing.assert_array_equal(move_train._quiet_draw_mask(state), [True, False, False])
