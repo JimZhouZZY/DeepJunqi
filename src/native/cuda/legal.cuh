@@ -22,27 +22,28 @@ __device__ inline bool movable_source(const DeviceGame &game, const DeviceBoard 
          (kind <= marshal || kind == bomb);
 }
 
+// ignore_camp 用于启用跳过时的退场判定：相邻行营一律算可走，兵站要求空位或敌子。
 __device__ inline bool allowed_destination(const DeviceGame &game, const DeviceBoard &board,
-                                           int seat, int destination,
-                                           bool ignore_teammate = false) {
+                                           int seat, int destination, bool ignore_camp = false) {
   const int owner = game.owner[destination];
-  return owner == no_cell || (ignore_teammate && owner == (seat + seats / 2) % seats) ||
-         (((owner ^ seat) & 1) && board.terrain[destination] != camp);
+  const bool enemy = ((owner ^ seat) & 1) != 0;
+  const bool in_camp = board.terrain[destination] == camp;
+  return owner == no_cell || (ignore_camp ? in_camp || enemy : enemy && !in_camp);
 }
 
 // 一条合法铁路走法必有合法首步。是否存在走法只取决于相邻格，不需要棋种真值。
 __device__ inline bool has_open_neighbor(const DeviceGame &game, const DeviceBoard &board, int seat,
-                                         int source, bool ignore_teammate = false) {
+                                         int source, bool ignore_camp = false) {
   if (game.owner[source] != seat || board.terrain[source] == headquarters) {
     return false;
   }
   for (int edge = board.road_offsets[source]; edge < board.road_offsets[source + 1]; ++edge) {
-    if (allowed_destination(game, board, seat, board.road[edge], ignore_teammate)) {
+    if (allowed_destination(game, board, seat, board.road[edge], ignore_camp)) {
       return true;
     }
   }
   for (int edge = board.rail_offsets[source]; edge < board.rail_offsets[source + 1]; ++edge) {
-    if (allowed_destination(game, board, seat, board.rail[edge], ignore_teammate)) {
+    if (allowed_destination(game, board, seat, board.rail[edge], ignore_camp)) {
       return true;
     }
   }

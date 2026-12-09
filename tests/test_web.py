@@ -19,6 +19,7 @@ from junqi import (
   LAYOUT_SIZE,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
   SEATS,
   Game,
   Outcome,
@@ -699,7 +700,7 @@ class WebTests(unittest.TestCase):
     view = adjusted.game.observe(history_limit=policy.history_length, canonical=True)
     result = self.app.update(adjusted.id, "analysis", {"ply": 1})
     expected_global = view["global"].astype(np.float32)
-    expected_global[3] = 2 - 1 / 70
+    expected_global[3] = 2 - 1 / QUIET_LIMIT
     np.testing.assert_array_equal(policy.view["global"], expected_global)
     self.assertEqual(policy.view["global"].dtype, np.float32)
     for key in view.keys() - {"global"}:
@@ -727,7 +728,9 @@ class WebTests(unittest.TestCase):
     state = self.app.update(baseline.id, "quiet-urgency", {"ply": 1, "quiet_urgency_alpha": 3.5})
     self.assertEqual(state["ply"], 1)
     self.assertEqual(state["quiet"], 1)
-    self.assertAlmostEqual(state["quiet_observed"], 70 * (1 - (69 / 70) ** 3.5))
+    self.assertAlmostEqual(
+      state["quiet_observed"], QUIET_LIMIT * (1 - (1 - 1 / QUIET_LIMIT) ** 3.5)
+    )
     updated = self.app.update(baseline.id, "analysis", {"ply": 1})
     self.assertEqual(updated["quiet_urgency_alpha"], 3.5)
     self.assertAlmostEqual(float(policy.view["global"][3]), state["quiet_observed"], places=6)
@@ -934,7 +937,8 @@ class ExternalTests(unittest.TestCase):
         [cell[1] for cell in state["cells"]],
         [cell[1] if cell[1] >= 0 and alive[cell[1]] else -1 for cell in opening["cells"]],
       )
-      self.assertEqual((state["ply"], state["quiet"]), (ply + 1, ply + 1))
+      # 跳过不是走子，不计入连续无碰撞步数。
+      self.assertEqual((state["ply"], state["quiet"]), (ply + 1, 0))
       if not state["done"]:
         self.assertEqual(state["turn"], (actor - 1) % SEATS)
       self.assertEqual(state["pass_remaining"], remaining)
@@ -956,7 +960,7 @@ class ExternalTests(unittest.TestCase):
     self.assertTrue(self.app.config["resign_supported"])
     passed = self.app.update(game_id, "pass", {"ply": 0})
     state = self.app.update(game_id, "resign", {"ply": 1, "seat": 1})
-    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (2, 3, 1))
+    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (2, 3, 0))
     self.assertEqual(state["pass_remaining"], passed["pass_remaining"])
     self.assertEqual(state["elimination_reasons"][1], "RESIGNED")
     self.assertEqual(state["history"][0][:4], [1, -1, -1, 0])
@@ -1139,20 +1143,20 @@ class ExternalTests(unittest.TestCase):
     reference = judge.game_from_layouts(layouts, first=0)
     state = self.create(layouts[self.seat], first=0)
     game_id = state["id"]
-    for _ in range(70):
+    for _ in range(QUIET_LIMIT):
       previous = state
       action = next(a for a in reference.legal_actions() if state["cells"][a % CELLS][1] == -1)
       report = {**self.quiet_report(state), "action": int(action)}
       reference.step(int(action))
       state = self.app.update(game_id, "move", report)
     self.assertTrue(reference.done)
-    self.assertEqual(state["quiet"], 70)
+    self.assertEqual(state["quiet"], QUIET_LIMIT)
     self.assertFalse(state["done"])
-    terminal = self.app.update(game_id, "amend", {"ply": 70, "winner": -1})
-    self.assertEqual(terminal["ply"], 70)
+    terminal = self.app.update(game_id, "amend", {"ply": QUIET_LIMIT, "winner": -1})
+    self.assertEqual(terminal["ply"], QUIET_LIMIT)
     self.assertTrue(terminal["done"])
     self.assertEqual(terminal["winner"], -1)
-    self.assertEqual(self.app.update(game_id, "undo", {"ply": 70}), previous)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": QUIET_LIMIT}), previous)
 
   def test_only_compatible_flags_are_offered_and_can_be_added_to_the_last_move(self):
     self.seat = 3

@@ -41,27 +41,29 @@ bool same_team(Seat a, Seat b) {
   return (a % 2) == (b % 2);
 }
 
-bool can_enter(const Board &board, std::span<const Piece, kCells> position, Seat seat,
-               Cell target, bool ignore_teammate = false) {
+// ignore_camp 用于启用跳过时的退场判定。平台把相邻的行营一律当作可走，兵站则要求
+// 空位或敌子，被己方和对家的兵站堵死才算无棋可走。实际走法仍受行营保护。
+bool can_enter(const Board &board, std::span<const Piece, kCells> position, Seat seat, Cell target,
+               bool ignore_camp = false) {
   const auto owner = position[target].seat;
+  const bool camp = board.terrain[target] == Terrain::Camp;
   return owner == kNoSeat ||
-         (ignore_teammate && owner == (seat + kSeats / 2) % kSeats) ||
-         (!same_team(owner, seat) && board.terrain[target] != Terrain::Camp);
+         (ignore_camp ? camp || !same_team(owner, seat) : !camp && !same_team(owner, seat));
 }
 
 Cell first_open_neighbor(const Board &board, std::span<const Piece, kCells> position, Cell source,
-                         Seat seat, bool ignore_teammate = false) {
+                         Seat seat, bool ignore_camp = false) {
   if (board.terrain[source] == Terrain::Headquarters) {
     return kNoCell;
   }
   // 公路和铁路的任意合法路径都从一个可直接进入的相邻格开始。
   for (Cell target : board.road[source]) {
-    if (can_enter(board, position, seat, target, ignore_teammate)) {
+    if (can_enter(board, position, seat, target, ignore_camp)) {
       return target;
     }
   }
   for (Cell target : board.rail[source]) {
-    if (can_enter(board, position, seat, target, ignore_teammate)) {
+    if (can_enter(board, position, seat, target, ignore_camp)) {
       return target;
     }
   }
@@ -69,10 +71,9 @@ Cell first_open_neighbor(const Board &board, std::span<const Piece, kCells> posi
 }
 
 Cell first_step_from(const Board &board, std::span<const Piece, kCells> position, Cell source,
-                     bool ignore_teammate = false) {
+                     bool ignore_camp = false) {
   const auto [seat, kind] = position[source];
-  return movable(kind) ? first_open_neighbor(board, position, source, seat, ignore_teammate)
-                       : kNoCell;
+  return movable(kind) ? first_open_neighbor(board, position, source, seat, ignore_camp) : kNoCell;
 }
 
 bool allowed_at(Cell cell, Kind kind) {
@@ -137,7 +138,8 @@ constexpr std::size_t kSupportCount = 1U << kKindCount;
 constexpr auto kAllKinds = static_cast<std::uint16_t>(kSupportCount - 1);
 constexpr auto kMovableKinds =
   static_cast<std::uint16_t>(kAllKinds & ~(kind_bit(Kind::Mine) | kind_bit(Kind::Flag)));
-static_assert(kAllKinds == support_rules::all_kinds && kind_bit(Kind::Flag) == support_rules::flag_bit);
+static_assert(kAllKinds == support_rules::all_kinds &&
+              kind_bit(Kind::Flag) == support_rules::flag_bit);
 
 // 按公开战果查询双方兼容身份；阵亡棋子也可由本席信息推断为确定棋种。
 constexpr auto combat_support(Outcome outcome, bool attacker) {
@@ -267,12 +269,24 @@ Move decode_action(ActionId id) {
   return {static_cast<Cell>(id / kCells), static_cast<Cell>(id % kCells)};
 }
 
+ActionId resign_action(Seat seat) {
+  if (!valid_seat(seat)) {
+    throw std::invalid_argument("invalid resigning seat");
+  }
+  return kResignAction + seat;
+}
+
 ActionId transform_action(ActionId id, int quarter_turns) {
   if (id == kPassAction) {
     return id;
   }
-  const auto move = decode_action(id);
   const auto &board = Board::get();
+  if (is_resign_action(id)) {
+    // 席位随其阵地一起旋转。
+    const Cell corner = sector_cell(id - kResignAction, 0, 0);
+    return kResignAction + board.rotate(corner, quarter_turns) / sector_cell(1, 0, 0);
+  }
+  const auto move = decode_action(id);
   return action_id({board.rotate(move.src, quarter_turns), board.rotate(move.dst, quarter_turns)});
 }
 
@@ -693,6 +707,9 @@ ActionError Game::check_action(ActionId id) const {
   if (id == kPassAction && can_pass()) {
     return ActionError::None;
   }
+  if (is_resign_action(id) && !is_reported()) {
+    return state_.alive[id - kResignAction] ? ActionError::None : ActionError::OutOfRange;
+  }
   if (id < 0 || id >= kCells * kCells) {
     return ActionError::OutOfRange;
   }
@@ -741,6 +758,8 @@ void Game::step(ActionId id) {
 void Game::apply(ActionId action) {
   if (action == kPassAction) {
     apply_pass();
+  } else if (is_resign_action(action)) {
+    apply_resign(static_cast<Seat>(action - kResignAction));
   } else {
     apply_move(decode_action(action));
   }
@@ -753,11 +772,23 @@ void Game::consume_pass(Event &event) {
   }
 }
 
+// 投降记为一手但不是走子：静默步数不变，未轮到的席位投降时回合保留。
+void Game::apply_resign(Seat seat) {
+  auto &event = history_.emplace_back(Event{seat, Move{}, Outcome::Quiet});
+  eliminate(seat, EliminationReason::Resigned, event);
+  ++state_.ply;
+  if (!finish_if_eliminated() && seat == state_.turn) {
+    advance(next_seat(seat), event);
+  }
+  event.done = done();
+  event.winner = winner();
+}
+
 void Game::apply_pass() {
   auto &event = history_.emplace_back(Event{turn(), Move{}, Outcome::Quiet});
   consume_pass(event);
   ++state_.ply;
-  ++state_.quiet_plies;
+  // 跳过不是走子，不计入连续无碰撞步数。
   settle_turn(next_seat(event.actor), event);
   event.done = done();
   event.winner = winner();
@@ -814,6 +845,27 @@ bool Game::remember_legal_move(Seat seat) {
   return false;
 }
 
+// 无棋可走判定：每手走子后只检查被攻击的一席和出手席，先守方后攻方，胜负已定
+// 即停。被别人的静默走子堵住的席位留在局内，轮到时只能跳过。
+void Game::eliminate_blocked_fighters(Seat attacker, Seat defender, Event &event) {
+  const auto &board = Board::get();
+  for (const Seat seat : {defender, attacker}) {
+    const bool decided =
+      !(state_.alive[0] || state_.alive[2]) || !(state_.alive[1] || state_.alive[3]);
+    if (decided || seat == kNoSeat || !state_.alive[seat]) {
+      continue;
+    }
+    bool blocked = true;
+    for (Cell cell = 0; cell < kCells && blocked; ++cell) {
+      blocked = state_.board[cell].seat != seat ||
+                first_step_from(board, state_.board, cell, true) == kNoCell;
+    }
+    if (blocked) {
+      eliminate(seat, EliminationReason::NoLegalMove, event);
+    }
+  }
+}
+
 void Game::eliminate_immobile_seats(Event &event) {
   const auto &board = Board::get();
   const auto [source, target] = event.move;
@@ -826,12 +878,12 @@ void Game::eliminate_immobile_seats(Event &event) {
     if (witness.src != kNoCell) {
       // 腾空别的格点不能使已知的合法首步失效。只检查被走子触及的证明。
       if (witness.src != source && witness.src != target &&
-          (witness.dst != target || can_enter(board, state_.board, seat, target, allow_pass_))) {
+          (witness.dst != target || can_enter(board, state_.board, seat, target))) {
         continue;
       }
       const Cell current = witness.src == source ? target : witness.src;
       if (state_.board[current].seat == seat) {
-        const Cell next = first_step_from(board, state_.board, current, allow_pass_);
+        const Cell next = first_step_from(board, state_.board, current);
         if (next != kNoCell) {
           witness = {current, next};
           continue;
@@ -846,7 +898,7 @@ void Game::eliminate_immobile_seats(Event &event) {
     if (seat == kNoSeat || !immobile[seat]) {
       continue;
     }
-    if (const Cell dst = first_step_from(board, state_.board, src, allow_pass_); dst != kNoCell) {
+    if (const Cell dst = first_step_from(board, state_.board, src); dst != kNoCell) {
       move_witnesses_[seat] = {src, dst};
       immobile.reset(seat);
     }
@@ -890,7 +942,7 @@ void Game::settle_turn(Seat candidate, Event &event) {
   if (finish_if_eliminated()) {
     return;
   }
-  if (allow_pass_ || immediate_no_move_elimination_) {
+  if (!allow_pass_ && immediate_no_move_elimination_) {
     eliminate_immobile_seats(event);
     if (finish_if_eliminated()) {
       return;
@@ -914,8 +966,9 @@ void Game::propagate_support(Seat owner) {
   }
   const auto occupied = std::span<const Cell>(cells).first(count);
   for (Seat viewer = 0; viewer < kSeats; ++viewer) {
-    if (!support_rules::propagate_inventory(support_[viewer].data(), occupied.data(), occupied.size(),
-                                            remaining_[viewer][owner].data(), state_.alive[owner])) {
+    if (!support_rules::propagate_inventory(support_[viewer].data(), occupied.data(),
+                                            occupied.size(), remaining_[viewer][owner].data(),
+                                            state_.alive[owner])) {
       throw std::invalid_argument("identity candidates contradict the seat inventory");
     }
   }
@@ -1065,6 +1118,9 @@ void Game::apply_move(Move move) {
       }
     }
   }
+  if (allow_pass_) {
+    eliminate_blocked_fighters(attacker.seat, defender.seat, event);
+  }
   settle_turn(next_seat(attacker.seat), event);
   event.done = done();
   event.winner = winner();
@@ -1199,7 +1255,7 @@ void Game::settle_reported_event(bool played_turn, std::uint8_t no_move_eliminat
 
   auto immobile = no_move_seats == nullptr ? std::vector<Seat>{} : reported_can_have_no_move();
   ++state_.ply;
-  if (played_turn) {
+  if (played_turn && event.move.src != kNoCell) {
     state_.quiet_plies = event.outcome == Outcome::Quiet ? state_.quiet_plies + 1 : 0;
   }
   if (finish_if_eliminated()) {

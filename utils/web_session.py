@@ -23,6 +23,8 @@ from junqi import (
   LAYOUT_SIZE,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
+  RESIGN_ACTION,
   RULESET,
   SEATS,
   Game,
@@ -40,6 +42,7 @@ from junqi.judge import PIECE_TO_KIND, two_dark
 from junqi.search import InformationTrace, SearchPolicy, information_state
 from utils import PROJECT_ROOT
 from utils.import_layouts import decode_jql
+from utils.import_replays import decode_jgs, scenario_record
 from utils.replay import annotations
 
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")
@@ -47,7 +50,6 @@ _MAX_SESSIONS = 64
 SCENARIO_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 MODEL_RULESETS = (RULESET, "two-dark-v1")
 _TOP_MOVES = 10
-_QUIET_LIMIT = 70  # four-dark-v1
 _ORANGE_SEAT = 0
 _EXTERNAL_PLAY = callable(judge.reported_move_options)
 
@@ -82,9 +84,9 @@ def _read_quiet_urgency_alpha(data):
 
 
 def _observed_quiet(quiet, alpha):
-  if alpha == 1 or quiet >= _QUIET_LIMIT:
+  if alpha == 1 or quiet >= QUIET_LIMIT:
     return float(quiet)
-  return _QUIET_LIMIT * (1.0 - (1.0 - quiet / _QUIET_LIMIT) ** alpha)
+  return QUIET_LIMIT * (1.0 - (1.0 - quiet / QUIET_LIMIT) ** alpha)
 
 
 @dataclass(frozen=True)
@@ -98,10 +100,10 @@ class Decision:
   search: dict | None = None
 
 
-# 外部平台的裁判规则无法从录入中得知；采样世界按本项目新局的默认规则重放。
+# 采样世界按 四国军棋的规则重放，与本项目新局的默认规则一致。
 _EXTERNAL_RULES = {
   "immediate_no_move_elimination": True,
-  "last_flag_draw": True,
+  "last_flag_draw": False,
   "allow_pass": True,
 }
 
@@ -245,9 +247,15 @@ class Scenario:
     )
     expected = metadata.get("expected_actions", [])
     action_limit = PASS_ACTION + int(allow_pass)
-    for name, moves in (("actions", actions), ("expected_actions", expected)):
+    # 棋谱可以记录投降；参考走法只能是轮到该席时的合法动作。
+    for name, moves, limit in (
+      ("actions", actions, RESIGN_ACTION + SEATS),
+      ("expected_actions", expected, action_limit),
+    ):
       if not isinstance(moves, list) or any(
-        type(action) is not int or not 0 <= action < action_limit for action in moves
+        type(action) is not int
+        or not (0 <= action < action_limit or RESIGN_ACTION <= action < limit)
+        for action in moves
       ):
         raise ValueError(f"scenario {scenario_id} {name} must contain absolute move IDs")
     details["expected_actions"] = expected
@@ -279,11 +287,15 @@ class Scenario:
 
 
 def load_scenarios(paths):
+  """读取裁判棋谱 JSON，或直接读取 四国军棋的 JGS 复盘。"""
   scenarios = []
   for path in paths:
     try:
-      data = json.loads(path.read_text(encoding="utf-8"))
-      records = data if isinstance(data, list) else [data]
+      if path.suffix.lower() == ".jgs":
+        records = [scenario_record(decode_jgs(path.read_bytes()), path.stem)]
+      else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        records = data if isinstance(data, list) else [data]
       scenarios.extend(Scenario.from_record(record) for record in records)
     except (TypeError, ValueError, OverflowError) as error:
       raise ValueError(f"{path}: {error}") from error
@@ -1770,10 +1782,36 @@ class Workbench:
     encoded = data["jql"]
     if not isinstance(encoded, str):
       raise RequestError("请选择有效的 四国军棋 JQL 阵型文件。")
+    direction = data.get("direction", -1)
+    if direction not in (-1, 1):
+      raise RequestError("请选择有效的行棋顺序。")
     try:
-      return {"layout": list(decode_jql(b64decode(encoded, validate=True)))}
+      # 逆时针对局与 平台座次一致，阵型要按棋手的左右手摆放；顺时针对局是它的镜像。
+      layout = decode_jql(b64decode(encoded, validate=True), mirror=direction == -1)
+      return {"layout": list(layout)}
     except ValueError as error:
       raise RequestError("JQL 格式或布阵无效，请检查棋子数量和位置。") from error
+
+  def import_replay(self, data):
+    """把上传的 平台 JGS 复盘加入「局面复盘」，同一份复盘重复上传时沿用已有条目。"""
+    name, encoded = data.get("name"), data.get("jgs")
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+      raise RequestError("请选择 四国军棋的 JGS 复盘文件。")
+    if not isinstance(encoded, str):
+      raise RequestError("请选择 四国军棋的 JGS 复盘文件。")
+    try:
+      replay = decode_jgs(b64decode(encoded, validate=True))
+    except ValueError as error:
+      raise RequestError("无法读取这份 JGS 复盘，目前只支持四人对局。") from error
+    try:
+      scenario = Scenario.from_record(scenario_record(replay, Path(name).stem))
+    except ValueError as error:
+      raise RequestError(f"复盘与裁判规则不一致：{error}") from error
+    summary = {key: scenario.metadata[key] for key in ("id", "title", "category", "target_ply")}
+    if summary["id"] not in self.scenarios:
+      self.scenarios[summary["id"]] = scenario
+      self.config["scenarios"].append(summary)
+    return summary
 
   def scenario(self, scenario_id):
     scenario = self.scenarios.get(scenario_id)
@@ -1814,6 +1852,9 @@ class Workbench:
       quiet_urgency_alpha=alpha,
     )
     recorded = scenario.actions[ply] if ply < len(scenario.actions) else None
+    if recorded is not None and recorded >= RESIGN_ACTION:
+      # 投降不在候选走法里，没有可比较的概率和名次。
+      recorded = None
     expected = (
       scenario.metadata["expected_actions"] if ply == scenario.metadata["target_ply"] else ()
     )
