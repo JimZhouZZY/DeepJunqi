@@ -884,22 +884,24 @@ def evaluate_search(
   plies = []
   for pair in range(pairs):
     layout_seed, move_seed = (int(value) for value in rng.integers(2**31, size=2))
-    layouts = judge.random_layouts(layout_seed)
-    if setup is not None:
-      layouts = np.asarray(setup.sample(rng, SEATS), dtype=np.uint8)
+    layouts = (
+      judge.random_layouts(layout_seed)
+      if setup is None
+      else np.asarray(setup.sample(rng, SEATS), dtype=np.uint8)
+    )
     first = pair % SEATS
     pair_score = 0.0
     for leg in range(2):
-      # 第二局把阵型和先手一起顺移一席，搜索方换到另一队。
+      # 两局固定绝对席位上的阵型和先手，只交换双方策略。
       teams = (search, direct) if leg == 0 else (direct, search)
       winner, record = play_game(
         *teams,
         layout_seed=layout_seed,
         move_seed=move_seed + leg,
-        first=(first + leg) % SEATS,
+        first=first,
         allow_pass=allow_pass,
         direction=direction,
-        layouts=np.roll(layouts, leg, axis=0),
+        layouts=layouts,
       )
       outcome = "draw" if winner < 0 else "win" if winner == leg else "loss"
       results[outcome] += 1
