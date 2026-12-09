@@ -26,7 +26,7 @@ python -m utils.web
 python -m utils.web --model "four-dark-v1=runs/checkpoint_6860.pt" --model "two-dark-v1=runs/checkpoint-update-8701-fp16.pt"
 ```
 
-`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 3 秒。
+`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 3 秒。在 A100 等原生支持 BF16 的 GPU 上加 `--device cuda --precision bf16`，四暗的 Ataraxos 权重及其搜索改用 BF16 自动混合精度前向。
 
 ```sh
 python -m utils.web --search-model runs/web-models/eit-obs256/eit-9504.pt

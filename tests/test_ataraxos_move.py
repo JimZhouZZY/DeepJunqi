@@ -136,6 +136,11 @@ class AtaraxosMoveTests(unittest.TestCase):
       torch.save(saved, path)
       frozen = CheckpointPolicy(path, "cpu")
       self.assertEqual(frozen.history_length, 32)
+      # 精度在载入阶段校验：未知取值与没有原生 BF16 的设备都不进入前向。
+      with self.assertRaisesRegex(ValueError, "precision"):
+        CheckpointPolicy(path, "cpu", precision="fp16")
+      with self.assertRaisesRegex(ValueError, "bf16"):
+        CheckpointPolicy(path, "cpu", precision="bf16")
       for short_input, long_input in zip(
         frozen.predict(short, ids, offsets),
         frozen.predict(long, ids, offsets),

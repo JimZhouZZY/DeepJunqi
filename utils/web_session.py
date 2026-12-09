@@ -1598,9 +1598,18 @@ class TwoDarkLiveSession(TwoDarkSession):
 
 class Workbench:
   def __init__(
-    self, models, setup=None, layout_label="随机合法布阵", scenarios=(), *, device="cpu", threads=4
+    self,
+    models,
+    setup=None,
+    layout_label="随机合法布阵",
+    scenarios=(),
+    *,
+    device="cpu",
+    threads=4,
+    precision="fp32",
   ):
     self.device = device
+    self.precision = precision
     self.threads = threads
     self.two_policies = {}
     self.manual_game = None
@@ -1647,7 +1656,7 @@ class Workbench:
 
       torch.set_num_threads(self.threads)
       if ruleset == RULESET:
-        policy = CheckpointPolicy(source, self.device)
+        policy = CheckpointPolicy(source, self.device, precision=self.precision)
         required = [
           key
           for key in ("piece_support", "capture_counts")

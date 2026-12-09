@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from junqi import INVENTORY, KINDS, LAYOUT_SIZE, SEATS, judge, search
@@ -146,6 +147,13 @@ def test_belief_sampler_returns_worlds_the_seat_cannot_distinguish():
       positions += 1
   # 随机初始化的网络也应在绝大多数局面凑满世界，凑不满时有规则采样兜底。
   assert accepted >= 0.95 * 4 * positions
+
+
+def test_inference_precision_is_validated_before_any_forward_pass():
+  with pytest.raises(ValueError, match="precision"):
+    search.BeliefSampler(small_model(), precision="fp16")
+  with pytest.raises(ValueError, match="bf16"):
+    search.BeliefSampler(small_model(), "cpu", precision="bf16")
 
 
 def test_collected_labels_agree_with_masks_and_the_entry_trains_a_loadable_model(tmp_path):
