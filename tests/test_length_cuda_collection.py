@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from junqi import CELLS, LAYOUT_SIZE, NO_ACTION, SEATS, move_train
+from junqi import CELLS, LAYOUT_SIZE, NO_ACTION, QUIET_LIMIT, SEATS, move_train
 
 
 class ScriptedBatch:
@@ -72,7 +72,7 @@ def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypat
   batch = ScriptedBatch(
     terminal_plies=[500, 650, 799, 799, 799, 800, 801],
     winners=[0, 1, 0, -1, -1, 0, -1],
-    quiet_plies=[0, 0, 0, 70, 4, 0, 0],
+    quiet_plies=[0, 0, 0, QUIET_LIMIT, 4, 0, 0],
   )
   monkeypatch.setattr(move_train, "CudaBatch", lambda *args, **kwargs: batch)
   config = move_train.Config(
@@ -133,7 +133,7 @@ def test_cuda_collection_caps_after_the_last_step_without_changing_wdl(monkeypat
 
 @pytest.mark.parametrize("penalty, limit", [(0.0, 0), (0.0, 3), (0.5, 0)])
 def test_cuda_optional_penalties_use_only_the_required_head(monkeypatch, penalty, limit):
-  batch = ScriptedBatch([2, 4], [-1, 0], [70, 0])
+  batch = ScriptedBatch([2, 4], [-1, 0], [QUIET_LIMIT, 0])
   # 动作 1 落在已有棋子上，第一局两次交战后离目标五次还差三次。
   batch.observation["cells"][:, 1, 1] = 1
   monkeypatch.setattr(move_train, "CudaBatch", lambda *args, **kwargs: batch)

@@ -27,6 +27,8 @@ _GAME_ROUTE = re.compile(
 )
 _SCENARIO_ROUTE = re.compile(rf"/api/scenarios/({SCENARIO_ID})(/analysis)?")
 _MAX_BODY = 4096
+# 最长的 JGS 复盘约 8 KiB，Base64 后仍远小于这个上限。
+_MAX_REPLAY_BODY = 64 * 1024
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -58,11 +60,11 @@ class Handler(BaseHTTPRequestHandler):
     if origin is not None and origin != f"http://{host}":
       raise RequestError("请求来源与工作台地址不同。", HTTPStatus.FORBIDDEN)
 
-  def read_json(self):
+  def read_json(self, limit=_MAX_BODY):
     if self.headers.get_content_type() != "application/json":
       raise RequestError("请求必须使用 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
     length = self.headers.get("Content-Length", "")
-    if not re.fullmatch(r"[0-9]{1,5}", length) or not 0 < int(length) <= _MAX_BODY:
+    if not re.fullmatch(r"[0-9]{1,5}", length) or not 0 < int(length) <= limit:
       raise RequestError("请求大小无效。")
     try:
       data = json.loads(self.rfile.read(int(length)).decode("utf-8"))
@@ -151,15 +153,17 @@ class Handler(BaseHTTPRequestHandler):
         return
       match = _GAME_ROUTE.fullmatch(path)
       scenario = _SCENARIO_ROUTE.fullmatch(path)
-      if path not in ("/api/games", "/api/layouts") and not (
+      if path not in ("/api/games", "/api/layouts", "/api/scenarios") and not (
         match and match[2] or scenario and scenario[2]
       ):
         raise RequestError("找不到操作。", HTTPStatus.NOT_FOUND)
-      data = self.read_json()
+      data = self.read_json(_MAX_REPLAY_BODY if path == "/api/scenarios" else _MAX_BODY)
       app = self.server.app
       with app.lock:
         if path == "/api/layouts":
           result = app.layouts(data)
+        elif path == "/api/scenarios":
+          result = app.import_replay(data)
         elif scenario:
           result = app.scenario_analysis(scenario[1], data)
         elif match:

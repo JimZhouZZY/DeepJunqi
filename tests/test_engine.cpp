@@ -284,7 +284,7 @@ Outcome reference_combat(Kind attacker, Kind defender) {
 }
 
 // 参考裁判只操作公开 State，独立完成走子、亮旗、清场、计数和轮转。
-Event reference_step(State &state, ActionId action) {
+Event reference_step(State &state, ActionId action, bool last_flag_draw = false) {
   const auto [src, dst] = decode_action(action);
   const auto attacker = state.board[src];
   const auto defender = state.board[dst];
@@ -364,7 +364,7 @@ Event reference_step(State &state, ActionId action) {
     return true;
   };
   const bool finished = terminal();
-  if (!finished || defender.kind == Kind::Flag) {
+  if (!finished || (last_flag_draw && defender.kind == Kind::Flag)) {
     // 同一次走子造成的退场，要在清除任何无走法席位之前统一判断。
     auto before_eliminations = state;
     before_eliminations.done = false;
@@ -385,7 +385,7 @@ Event reference_step(State &state, ActionId action) {
     }
   }
   if (!terminal()) {
-    if (state.quiet_plies == 70) {
+    if (state.quiet_plies == kQuietLimit) {
       state.done = true;
       state.turn = kNoSeat;
       state.winner = -1;
@@ -570,7 +570,7 @@ void exhaustive_combat_boundaries() {
       for (unsigned defense = 0; defense < kKindCount; ++defense) {
         auto state = fixture();
         state.turn = actor;
-        state.quiet_plies = 69;
+        state.quiet_plies = kQuietLimit - 1;
         state.board[src] = {actor, static_cast<Kind>(attack)};
         state.board[dst] = {opponent, static_cast<Kind>(defense)};
         if (defense != static_cast<unsigned>(Kind::Flag)) {
@@ -583,8 +583,9 @@ void exhaustive_combat_boundaries() {
         require(game.state() == expected && game.history().back() == event,
                 "combat transition mismatch for attacker " + std::to_string(attack) + " defender " +
                   std::to_string(defense) + " seat " + std::to_string(actor));
-        require(game.state().quiet_plies == 0 && !game.done(),
-                "combat on the 70th ply must reset quiet count, including a single flag exit");
+        require(
+          game.state().quiet_plies == 0 && !game.done(),
+          "combat on the last quiet ply must reset quiet count, including a single flag exit");
         for (Seat viewer = 0; viewer < kSeats; ++viewer) {
           for (Cell cell = 0; cell < kCells; ++cell) {
             const auto piece = game.state().board[cell];
@@ -693,7 +694,7 @@ void termination_examples() {
 
   // 本席最后一枚可动棋子夺末旗后，双亡或留在大本营都可能使整队无棋可走。
   state.board[89] = Piece{};
-  state.quiet_plies = 69;
+  state.quiet_plies = kQuietLimit - 1;
   for (const auto [kind, outcome] : {std::pair{Kind::Bomb, Outcome::BothRemoved},
                                      std::pair{Kind::Platoon, Outcome::AttackerWins}}) {
     state.board[51] = {0, kind};
@@ -706,9 +707,9 @@ void termination_examples() {
       require(kind == Kind::Bomb || game.state().capture_counts[56] == 3,
               "a living flag captor must retain its count when historical rules award a win");
 
-      game = Game::from_position(state, immediate);
+      game = Game::from_position(state, immediate, true);
       auto expected = game.state();
-      const auto event = reference_step(expected, id(51, 56));
+      const auto event = reference_step(expected, id(51, 56), true);
       game.step(id(51, 56));
       require(game.state() == expected && game.history().back() == event,
               "the last-flag terminal state must match the independent oracle");
@@ -734,7 +735,7 @@ void termination_examples() {
   state.board[55] = {2, Kind::Platoon};
   for (const auto [kind, winner] : {std::pair{Kind::Bomb, 0}, std::pair{Kind::Platoon, -1}}) {
     state.board[51] = {0, kind};
-    game = Game::from_position(state);
+    game = Game::from_position(state, true, true);
     game.step(id(51, 56));
     require(game.done() && game.winner() == winner,
             "a teammate's only exit must be evaluated on the settled board");
@@ -762,10 +763,10 @@ void termination_examples() {
           "an immobilized team must lose before any opening move");
 
   state = fixture();
-  state.quiet_plies = 69;
+  state.quiet_plies = kQuietLimit - 1;
   game = Game::from_position(state);
   game.step(id(29, 24));
-  require(game.done() && game.winner() == -1, "70th quiet ply must cause a draw");
+  require(game.done() && game.winner() == -1, "the last quiet ply must cause a draw");
   require(game.state().terminal_reason == TerminalReason::NoCollisionLimit,
           "quiet draw must have a distinct terminal reason");
 
@@ -777,8 +778,8 @@ void termination_examples() {
   require(game.state().alive[0] && game.state().alive[2],
           "both allied seats must be able to move before headquarters entry");
   game.step(id(83, 88));
-  require(game.done() && game.winner() == 1 && game.ply() == 1 && game.state().quiet_plies == 70 &&
-            game.state().turn == kNoSeat &&
+  require(game.done() && game.winner() == 1 && game.ply() == 1 &&
+            game.state().quiet_plies == kQuietLimit && game.state().turn == kNoSeat &&
             game.state().terminal_reason == TerminalReason::TeamEliminated &&
             game.state().elimination_reasons[0] == EliminationReason::NoLegalMove &&
             game.state().elimination_reasons[2] == EliminationReason::NoLegalMove &&
@@ -842,9 +843,9 @@ void capture_count_examples() {
 }
 
 void compound_rule_boundaries() {
-  // 重复局面不提前判和，严格按实际走子累计到 70 步；查询不计步。
+  // 重复局面不提前判和，严格按实际走子累计到上限；查询不计步。
   auto game = Game::from_position(fixture());
-  for (unsigned ply = 0; ply < 70; ++ply) {
+  for (unsigned ply = 0; ply < kQuietLimit; ++ply) {
     const Seat seat = static_cast<Seat>(ply % 4);
     const bool returning = (ply / 4) % 2;
     const auto source = sector_cell(seat, returning ? 4 : 5, 4);
@@ -859,7 +860,7 @@ void compound_rule_boundaries() {
   }
   require(game.done() && game.winner() == -1 &&
             game.state().terminal_reason == TerminalReason::NoCollisionLimit,
-          "repeated quiet loop must finish exactly at 70 plies");
+          "repeated quiet loop must finish exactly at the quiet limit");
 
   // 无论本阵、对家还是敌阵，大本营中的可动子力进入后均不可再移出。
   for (Seat home = 0; home < kSeats; ++home) {
@@ -1500,10 +1501,9 @@ void reported_pass() {
   auto expected = before;
   expected.turn = 0;
   expected.ply = 1;
-  expected.quiet_plies = 1;
   require(game.state() == expected && game.piece_support(0) == support &&
             game.remaining_inventory(0) == inventory && immobile.empty(),
-          "a standalone pass must only advance the turn, ply, and quiet count");
+          "a standalone pass must only advance the turn and ply");
   require(game.history() == std::vector<Event>{{1, {kNoCell, kNoCell}, Outcome::Quiet}},
           "a pass needs a public event with no origin or destination");
   constexpr std::array<std::int16_t, kEventFeatures> absolute{1, -1, -1, 0, -1, -1, -1, -1, 0, -1};
@@ -1541,8 +1541,9 @@ void reported_pass() {
   for (unsigned ply = game.ply(); ply < kQuietLimit; ++ply) {
     game.report_pass();
   }
-  require(!game.done() && game.state().quiet_plies == kQuietLimit,
-          "external pass records must preserve the exact quiet count pending the external verdict");
+  // 跳过不是走子，不计入连续无碰撞步数。
+  require(!game.done() && game.ply() == kQuietLimit && game.state().quiet_plies == 0,
+          "external pass records must not advance the quiet count");
   game.report_pass(0, -1);
   require(game.done() && game.winner() == -1 && game.history().back().done &&
             game.state().terminal_reason == TerminalReason::Reported,
@@ -1617,9 +1618,9 @@ void pass_rules() {
   require(game.turn() == 2 && game.legal_actions() == std::vector<ActionId>{kPassAction},
           "blocking the only mobile piece must leave a pass as the sole legal action");
   game.step(kPassAction);
-  require(game.turn() == 3 && game.ply() == 1 && game.state().quiet_plies == 1 &&
+  require(game.turn() == 3 && game.ply() == 1 && game.state().quiet_plies == 0 &&
             game.state().board == state.board && game.pass_remaining()[2] == 4,
-          "an ordinary pass must count once and leave all pieces in place");
+          "a pass must use one quota without counting as a quiet move or moving a piece");
   const auto view = observe(game, 3, 2, true);
   require(view.pass_history == std::vector<std::int8_t>{-1, 3} &&
             view.pass_remaining == PassRemaining{5, 5, 5, 4} &&
@@ -1628,18 +1629,38 @@ void pass_rules() {
             transform_action(kPassAction, 3) == kPassAction,
           "pass quota and actor must rotate independently of pass coordinates and action ID");
 
+  // QQ 只在走子后检查被攻击席和出手席。被堵住而没有参与碰撞的席位留在局内，只能跳过。
   state.board[88] = {2, Kind::Mine};
-  game = Game::from_position(state, true, true, true);
-  require(!game.state().alive[2] && game.turn() == 3 && game.ply() == 0 &&
+  game = Game::from_position(state, true, false, true);
+  require(game.state().alive[2] && game.legal_actions() == std::vector<ActionId>{kPassAction},
+          "a seat blocked outside a collision must stay in and pass");
+
+  // 出手席撞死最后一枚能动的棋子后，余子被自己的地雷堵死，当即退场。
+  state.board[sector_cell(2, 0, 0)] = {2, Kind::Platoon};
+  state.board[sector_cell(2, 1, 0)] = {3, Kind::Company};
+  game = Game::from_position(state, true, false, true);
+  game.step(id(sector_cell(2, 0, 0), sector_cell(2, 1, 0)));
+  require(!game.done() && !game.state().alive[2] && game.turn() == 3 &&
+            game.history().back().outcome == Outcome::DefenderWins &&
+            game.history().back().eliminated == (1U << 2) &&
             game.state().elimination_reasons[2] == EliminationReason::NoLegalMove &&
             std::ranges::none_of(game.state().board, [](Piece piece) { return piece.seat == 2; }),
-          "own mines blocking the last movable piece must retire the seat and clear its pieces");
+          "a mover left with no way out must retire and clear its pieces");
 
-  state.board[88] = {0, Kind::Platoon};
-  state.board[89] = {2, Kind::Mine};
-  game = Game::from_position(state, true, true, true);
-  require(!game.state().alive[2] && game.turn() == 3 && game.ply() == 0,
-          "spare passes cannot save a seat with no intrinsically mobile piece");
+  // 被攻击席同样在这一手后检查；敌子占着的相邻兵站仍算出路。
+  state.turn = 3;
+  state.board[sector_cell(2, 0, 0)] = {2, Kind::Platoon};
+  state.board[sector_cell(2, 1, 0)] = {3, Kind::Company};
+  game = Game::from_position(state, true, false, true);
+  game.step(id(sector_cell(2, 1, 0), sector_cell(2, 0, 0)));
+  require(!game.state().alive[2] && game.history().back().eliminated == (1U << 2) &&
+            game.state().elimination_reasons[2] == EliminationReason::NoLegalMove,
+          "a defender left with no way out must retire after the collision");
+  state.board[88] = {1, Kind::Platoon};
+  game = Game::from_position(state, true, false, true);
+  game.step(id(sector_cell(2, 1, 0), sector_cell(2, 0, 0)));
+  require(game.state().alive[2] && game.history().back().eliminated == 0,
+          "an adjacent station held by an enemy must count as a way out");
 
   state = fixture();
   state.alive[2] = false;
@@ -1649,11 +1670,11 @@ void pass_rules() {
   state.quiet_plies = kQuietLimit - 1;
   game = Game::from_position(state, true, true, true);
   game.step(kPassAction);
-  require(game.done() && game.winner() == 1 && game.ply() == 1 && game.state().quiet_plies == 70 &&
-            game.pass_remaining()[0] == 0 && game.history().back().passed &&
-            game.history().back().eliminated == 1 &&
+  require(game.done() && game.winner() == 1 && game.ply() == 1 &&
+            game.state().quiet_plies == kQuietLimit - 1 && game.pass_remaining()[0] == 0 &&
+            game.history().back().passed && game.history().back().eliminated == 1 &&
             game.state().elimination_reasons[0] == EliminationReason::PassLimit,
-          "a fifth pass must settle team elimination before the coinciding quiet limit");
+          "a fifth pass must settle team elimination without advancing the quiet count");
 
   state = fixture();
   state.alive[3] = false;
@@ -1664,10 +1685,17 @@ void pass_rules() {
   state.board[50] = {2, Kind::Mine};
   state.board[55] = {2, Kind::Platoon};
   state.board[51] = {0, Kind::Platoon};
+  // QQ 夺下最后一面军旗即获胜，不再检查夺旗方能否继续行棋。
+  game = Game::from_position(state, true, false, true);
+  game.step(id(51, 56));
+  require(game.done() && game.winner() == 0 && game.state().alive[0] && game.state().alive[2] &&
+            game.history().back().eliminated == (1U << 1),
+          "capturing the last flag must win even if neither captor can move afterward");
+  // 旧的末旗判和选项沿用同一套出路判定：队友占着的兵站不算出路。
   game = Game::from_position(state, true, true, true);
   game.step(id(51, 56));
-  require(game.done() && game.winner() == 0 && game.state().alive[2],
-          "a blocked intrinsically movable teammate must preserve the last-flag win");
+  require(game.done() && game.winner() == -1,
+          "the legacy last-flag draw must treat a teammate's station as blocked");
 
   auto reported = Game::reported_game(random_layouts(27)[0], 0, 0, -1, true);
   for (int action = 0; action < 17; ++action) {
