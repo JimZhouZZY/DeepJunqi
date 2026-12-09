@@ -175,6 +175,8 @@ python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --devic
   --allow-pass --rollouts 256 --depth 16 --worlds 16 --network-kl 0.05 --output runs/search/report.json
 ```
 
+`--precision bf16` 让两队的行棋网络和信念网络都在 BF16 自动混合精度下前向，A100 上统一使用这一设置，默认仍为 `fp32`。它要求原生支持 BF16 的 CUDA GPU 和 Ataraxos 行棋权重，条件不满足时在载入阶段报错。权重本身保持 FP32，网络输出转回 FP32 后再做采样、归一化与估值换算，报告的 `precision` 字段记录所用精度。代码中对应 `CheckpointPolicy(..., precision="bf16")` 与 `BeliefSampler(..., precision="bf16")`，二者共用 `agent.inference_autocast`。
+
 ### 信念网络
 
 军棋的阵亡棋子不亮明身份，碰子只留下胜负关系。`AtaraxosBeliefNet` 因此预测其余三席共 75 枚初始棋子的棋种，阵亡子与活子一并建模，输出可直接交给 `replay_world`。
