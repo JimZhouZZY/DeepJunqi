@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -158,7 +159,13 @@ def test_belief_sampler_counts_learned_and_rule_worlds_separately(
   sampler = search.BeliefSampler(small_model())
 
   # 同一开局允许多组阵型。只给一次解码机会时，其余两个世界必须由规则补齐。
-  sample = sampler(state, 3, np.random.default_rng(5), max_attempts=network_attempts)
+  with (
+    patch.object(search, "build_constraints", wraps=search.build_constraints) as build,
+    patch.object(search, "_initial_assignment", wraps=search._initial_assignment) as initialize,
+  ):
+    sample = sampler(state, 3, np.random.default_rng(5), max_attempts=network_attempts)
+  build.assert_called_once_with(state)
+  initialize.assert_called_once()
   assert len(sample.games) == 3
   assert sample.fallback == expected_fallback
   assert sample.attempts == len(sample.games) + sample.rejected + sample.unsolved

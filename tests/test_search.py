@@ -1,3 +1,6 @@
+from copy import deepcopy
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
@@ -230,7 +233,17 @@ def test_workbench_analysis_uses_the_search_distribution_in_live_and_reported_ga
 
   session = FourDarkSession("l", live, "watch", 0, ("m", "m"), 0.0, rng)
   for current in (session, reported):
-    result = current.analysis(searcher)
+    view, model_actions, actions = four_dark_policy_inputs(current.game, searcher.history_length)
+    state = current._information_state(view, model_actions, actions)
+    expected, _ = searcher.distribution(state, deepcopy(current.rng))
+    with patch.object(searcher.policy, "predict", wraps=searcher.policy.predict) as predict:
+      result = current.analysis(searcher)
+    # rollout 都在强制首步之后；当前手数只应出现在网页读取胜率的那一次前向。
+    root_calls = sum(
+      np.any(call.args[0]["global"][..., 2] == current.game.ply) for call in predict.call_args_list
+    )
+    assert root_calls == 1
+    np.testing.assert_array_equal(current.decision.probabilities, expected)
     assert result["search"]["searched"] and result["search"]["rollouts"] == 8
     assert abs(sum(current.decision.probabilities) - 1) < 1e-9
     assert np.count_nonzero(current.decision.probabilities) <= 4

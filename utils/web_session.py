@@ -462,11 +462,11 @@ class FourDarkSession:
     value = expected_value = None
     # 搜索策略先由其行棋网络给出分布与价值，再在同一局面上做搜索更新。
     searcher = policy if isinstance(policy, SearchPolicy) else None
-    if searcher is not None:
-      policy = searcher.policy
     view, model_actions, actions = four_dark_policy_inputs(
       self.game, getattr(policy, "history_length", 0)
     )
+    if searcher is not None:
+      policy = searcher.policy
     if self.quiet_urgency_alpha != 1:
       phase = view["global"].astype(np.float32)
       phase[3] = _observed_quiet(int(phase[3]), self.quiet_urgency_alpha)
@@ -489,7 +489,7 @@ class FourDarkSession:
       actions, probabilities, sampling_probabilities, order, value, expected_value
     )
     if searcher is not None:
-      self.decision = self._searched(searcher, self.decision, view, model_actions)
+      self.decision = self._searched(searcher, self.decision, view, model_actions, logits)
     return self.decision
 
   def _information_state(self, view, model_actions, actions):
@@ -514,11 +514,11 @@ class FourDarkSession:
       trace.after(game, PASS_ACTION if isinstance(move, PassReport) else move.action)
     return trace.state(game, view, model_actions, actions)
 
-  def _searched(self, searcher, decision, view, model_actions):
+  def _searched(self, searcher, decision, view, model_actions, logits):
     """在网络分布上叠加一次搜索更新；无法搜索时保留网络分布并说明原因。"""
     try:
       state = self._information_state(view, model_actions, decision.actions)
-      probabilities, record = searcher.distribution(state, self.rng)
+      probabilities, record = searcher.distribution(state, self.rng, root_logits=logits)
     except (ValueError, RuntimeError) as error:
       return replace(decision, search={"searched": False, "reason": str(error)})
     summary = {

@@ -41,7 +41,7 @@ from .agent import (
   validate_inference_precision,
 )
 
-ALL_KINDS = (1 << KINDS) - 1
+DEFAULT_NODE_LIMIT = 4000
 IMMOBILE = (1 << Kind.MINE) | (1 << Kind.FLAG)
 PIECES = SEATS * LAYOUT_SIZE
 HIDDEN = PIECES - LAYOUT_SIZE
@@ -354,7 +354,7 @@ def _propagate(domains, remaining, assigned, neighbors, pending):
 
 
 def _initial_assignment(constraints):
-  """返回碰子邻接、候选、库存、已定棋种，以及本席阵型和单候选构成的待传播项。"""
+  """每手只传播一次已知身份；各采样分支共用邻接表，只复制可变的分配状态。"""
   neighbors = [[] for _ in range(PIECES)]
   for mover, defender, outcome in constraints.battles:
     neighbors[mover].append((defender, outcome, True))
@@ -369,21 +369,34 @@ def _initial_assignment(constraints):
     for piece, domain in enumerate(domains)
     if domain and domain & (domain - 1) == 0
   ]
-  return neighbors, domains, remaining, assigned, pending
+  try:
+    _propagate(domains, remaining, assigned, neighbors, pending)
+  except _DeadEnd:
+    return None
+  return neighbors, (domains, remaining, assigned)
 
 
-def sample_layouts(constraints, rng, *, node_limit=4000, prior=None):
+def _copy_assignment(domains, remaining, assigned):
+  return list(domains), [list(row) for row in remaining], list(assigned)
+
+
+def sample_layouts(constraints, rng, *, node_limit=DEFAULT_NODE_LIMIT, prior=None):
   """抽取一组满足全部约束的四席阵型；预算内无解时返回 None。
 
   `prior` 是 `[席位 * 25 + 阵型格序, 棋种]` 的正权重，乘在库存权重上，用来表达布阵偏好。
   """
-  count = PIECES
-  neighbors, domains, remaining, assigned, pending = _initial_assignment(constraints)
-  budget = [node_limit]
+  return _sample_layout(_initial_assignment(constraints), rng, prior, node_limit)
 
-  def search(domains, remaining, assigned, pending):
-    _propagate(domains, remaining, assigned, neighbors, pending)
-    free = [piece for piece in range(count) if assigned[piece] < 0]
+
+def _sample_layout(initial, rng, prior, node_limit=DEFAULT_NODE_LIMIT):
+  if initial is None:
+    return None
+  neighbors, root = initial
+  budget = node_limit
+
+  def search(domains, remaining, assigned):
+    nonlocal budget
+    free = [piece for piece in range(PIECES) if assigned[piece] < 0]
     if not free:
       return assigned
     sizes = np.array([domains[piece].bit_count() for piece in free])
@@ -397,21 +410,21 @@ def sample_layouts(constraints, rng, *, node_limit=4000, prior=None):
     # Gumbel 排序等价于按权重不放回抽样，依次作为回溯的尝试顺序。
     order = np.argsort(-(np.log(weights) + rng.gumbel(size=len(kinds))))
     for index in order:
-      if budget[0] <= 0:
+      if budget <= 0:
         return None
-      budget[0] -= 1
+      budget -= 1
+      trial = _copy_assignment(domains, remaining, assigned)
       try:
-        result = search(
-          list(domains), [list(row) for row in remaining], list(assigned), [(piece, kinds[index])]
-        )
+        _propagate(*trial, neighbors, [(piece, kinds[index])])
+        result = search(*trial)
       except _DeadEnd:
         continue
-      if result is not None or budget[0] <= 0:
+      if result is not None or budget <= 0:
         return result
     raise _DeadEnd
 
   try:
-    result = search(domains, remaining, assigned, pending)
+    result = search(*root)
   except _DeadEnd:
     return None
   if result is None:
@@ -450,24 +463,35 @@ class WorldSample:
   # 学习信念没能凑满时，由规则采样补上的世界数。
   fallback: int = 0
 
+  def record(self, state, layouts):
+    """两种采样使用相同的重放验收和尝试次数口径。"""
+    self.attempts += 1
+    if layouts is None:
+      self.unsolved += 1
+      return
+    game = replay_world(state, layouts)
+    if game is None:
+      self.rejected += 1
+    else:
+      self.games.append(game)
+
 
 def sample_worlds(state, count, rng, *, max_attempts=None, prior=None):
   """抽取至多 `count` 个与本席信息相容的完整棋局，并统计求解与校验的失败次数。"""
-  constraints = build_constraints(state)
-  limit = 4 * count if max_attempts is None else max_attempts
+  initial = _initial_assignment(build_constraints(state))
   result = WorldSample([], 0, 0, 0)
-  while len(result.games) < count and result.attempts < limit:
-    result.attempts += 1
-    layouts = sample_layouts(constraints, rng, prior=prior)
-    if layouts is None:
-      result.unsolved += 1
-      continue
-    game = replay_world(state, layouts)
-    if game is None:
-      result.rejected += 1
-      continue
-    result.games.append(game)
+  _fill_rule_worlds(state, initial, result, count, rng, max_attempts=max_attempts, prior=prior)
   return result
+
+
+def _fill_rule_worlds(state, initial, result, count, rng, *, max_attempts=None, prior=None):
+  """按剩余缺额分配规则采样预算，原地追加验收结果。"""
+  start = len(result.games)
+  limit = 4 * (count - start) if max_attempts is None else max_attempts
+  stop = result.attempts + limit
+  while len(result.games) < count and result.attempts < stop:
+    result.record(state, _sample_layout(initial, rng, prior))
+  return len(result.games) - start
 
 
 # 学习信念：把信息状态整理成信念网络的棋子输入，再按网络的条件分布逐枚确定暗子。
@@ -530,7 +554,7 @@ class BeliefSampler:
 
   每确定一枚就做一次约束传播，候选之外的棋种不参与归一化。网络概率与按剩余库存加权的
   分布以 `mix` 混合，任何相容世界都保留非零概率。走进死路时在当前棋子上换一个棋种
-  重试，仍无解的世界计入 `unsolved`。预算内凑不满的部分由 `sample_worlds` 补齐，计入 `fallback`。
+  重试，仍无解的世界计入 `unsolved`。规则采样复用初始约束补齐缺额，补入的世界计入 `fallback`。
   """
 
   def __init__(self, model, device="cpu", *, mix=0.05, temperature=1.0, precision="fp32"):
@@ -565,22 +589,17 @@ class BeliefSampler:
     }
     return self.model.encode(observation, pieces)
 
-  def _decode(self, constraints, encoded, size, rng):
+  def _decode(self, initial, order, encoded, size, rng):
     """并行解码 `size` 个世界，返回每个世界的四席阵型；无解的位置为 None。"""
     import torch
 
-    neighbors, *start, pending = _initial_assignment(constraints)
-    try:
-      _propagate(*start, neighbors, pending)
-    except _DeadEnd:
+    if initial is None:
       return [None] * size
-    worlds = [
-      [list(start[0]), [list(row) for row in start[1]], list(start[2])] for _ in range(size)
-    ]
+    neighbors, root = initial
+    worlds = [root] * size  # 每次试填前复制，初始状态始终只读。
     memory, tokens = (value.expand(size, -1, -1) for value in encoded)
     previous = torch.full((size,), KINDS, device=self.device)
     caches = [None] * len(self.model.blocks)
-    order, _ = belief_frame(constraints.seat, constraints.direction)
     for step, piece in enumerate(order):
       piece = int(piece)
       seat = piece // LAYOUT_SIZE
@@ -604,7 +623,7 @@ class BeliefSampler:
           attempts = np.argsort(-(np.log(weights) + rng.gumbel(size=len(kinds))))
         worlds[row] = None
         for attempt in attempts:
-          trial = [list(domains), [list(r) for r in remaining], list(assigned)]
+          trial = _copy_assignment(domains, remaining, assigned)
           try:
             _propagate(*trial, neighbors, [(piece, kinds[attempt])])
           except _DeadEnd:
@@ -622,6 +641,8 @@ class BeliefSampler:
     import torch
 
     constraints = build_constraints(state)
+    initial = _initial_assignment(constraints)
+    order, _ = belief_frame(constraints.seat, constraints.direction)
     limit = 4 * count if max_attempts is None else max_attempts
     result = WorldSample([], 0, 0, 0)
     # 编码与逐枚解码都在同一精度下前向，评分取出后按 float64 归一化。
@@ -629,26 +650,11 @@ class BeliefSampler:
       encoded = self._encode(state, constraints)
       while len(result.games) < count and result.attempts < limit:
         size = min(count - len(result.games), limit - result.attempts)
-        result.attempts += size
-        for layouts in self._decode(constraints, encoded, size, rng):
-          if layouts is None:
-            result.unsolved += 1
-            continue
-          game = replay_world(state, layouts)
-          if game is None:
-            result.rejected += 1
-            continue
-          result.games.append(game)
+        for layouts in self._decode(initial, order, encoded, size, rng):
+          result.record(state, layouts)
 
     # 网络把概率压在不相容的取值上时会凑不满，余下的世界交给规则采样，搜索不至于空手而回。
-    missing = count - len(result.games)
-    if missing:
-      extra = sample_worlds(state, missing, rng)
-      result.games += extra.games
-      result.attempts += extra.attempts
-      result.unsolved += extra.unsolved
-      result.rejected += extra.rejected
-      result.fallback = len(extra.games)
+    result.fallback = _fill_rule_worlds(state, initial, result, count, rng)
     return result
 
 
@@ -718,17 +724,21 @@ class SearchPolicy:
     self.belief = belief or sample_worlds
     self.statistics = []
 
-  def _root(self, state):
+  def _root(self, state, logits):
     """返回根局面各合法走法的网络对数概率与磁铁先验。"""
     import torch
 
     from .move_train import source_uniform_log_prior
 
     count = len(state.model_actions)
-    offsets = np.array([0, count])
-    batched = {key: value[None] for key, value in state.observation.items()}
-    _, logits, _ = self.policy.predict(batched, state.model_actions, offsets)
-    logits = logits[0, :count].astype(np.float64)
+    if logits is None:
+      offsets = np.array([0, count])
+      batched = {key: value[None] for key, value in state.observation.items()}
+      _, padded, _ = self.policy.predict(batched, state.model_actions, offsets)
+      logits = padded[0, :count]
+    logits = np.asarray(logits, dtype=np.float64)
+    if logits.shape != (count,):
+      raise ValueError("expected one root logit per legal action")
     log_prior = logits - logits.max()
     log_prior -= np.log(np.exp(log_prior).sum())
     legal = torch.as_tensor(state.model_actions[None].astype(np.int64))
@@ -776,14 +786,14 @@ class SearchPolicy:
     terminal = np.where(winner < 0, self.draw_value, np.where(winner == team, 1.0, -1.0))
     return np.where(result[:, 4] != 0, terminal, leaf)
 
-  def distribution(self, state, rng):
+  def distribution(self, state, rng, *, root_logits=None):
     """返回全部合法走法上的出手分布，以及这一步的搜索记录。
 
-    分布与 `state.model_actions` 逐项对应。只剩一个候选时全部概率落在该走法上，
+    可复用同一观测上按 `state.model_actions` 排列的原始 logits。只剩一个候选时全部概率落在该走法上，
     没有抽到相容世界时退回网络先验；未进入候选的走法概率为零。
     """
     started = perf_counter()
-    log_prior, log_magnet = self._root(state)
+    log_prior, log_magnet = self._root(state, root_logits)
     prior = np.exp(log_prior)
     order = np.argsort(-prior)[: self.max_candidates]
     candidates = np.sort(order[prior[order] >= min(self.prior_floor, prior[order[0]])])
