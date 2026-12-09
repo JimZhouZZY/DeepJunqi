@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from junqi import INVENTORY, KINDS, LAYOUT_SIZE, SEATS, judge, search
-from junqi.agent import load_belief_model, pad_legal, tensor_observation
+from junqi.agent import inference_autocast, load_belief_model, pad_legal, tensor_observation
 from junqi.arena import play_game
 from junqi.belief_train import collect_four_dark, main, score_four_dark
 from junqi.heuristics import HeuristicPolicy
@@ -173,6 +173,44 @@ def test_inference_precision_is_validated_before_any_forward_pass():
     search.BeliefSampler(small_model(), precision="fp16")
   with pytest.raises(ValueError, match="bf16"):
     search.BeliefSampler(small_model(), "cpu", precision="bf16")
+
+
+def test_bf16_checks_and_enters_the_selected_cuda_device(monkeypatch):
+  # 模拟 0 号卡不支持 BF16、1 号卡支持，避免测试依赖异构双卡机器。
+  current = 0
+  checked = []
+
+  @contextlib.contextmanager
+  def select_device(device):
+    nonlocal current
+    previous, current = current, torch.device(device).index
+    try:
+      yield
+    finally:
+      current = previous
+
+  def supported(*, including_emulation):
+    assert not including_emulation
+    checked.append(current)
+    return current == 1
+
+  def autocast(device_type, *, dtype, enabled):
+    assert current == 1 and device_type == "cuda" and dtype == torch.bfloat16 and enabled
+    return contextlib.nullcontext()
+
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "device", select_device)
+  monkeypatch.setattr(torch.cuda, "is_bf16_supported", supported)
+  monkeypatch.setattr(torch, "autocast", autocast)
+  sampler = search.BeliefSampler(small_model(), "cuda:1", precision="bf16")
+  assert current == 0
+  for _ in range(2):
+    with inference_autocast(sampler.device, sampler.precision):
+      assert current == 1
+    assert current == 0
+  with pytest.raises(ValueError, match="bf16"):
+    search.BeliefSampler(small_model(), "cuda:0", precision="bf16")
+  assert checked == [1, 0]
 
 
 def test_collected_labels_agree_with_masks_and_the_entry_trains_a_loadable_model(tmp_path):

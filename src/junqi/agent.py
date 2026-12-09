@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -254,21 +255,30 @@ def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   raise ValueError(f"unsupported move architecture {architecture!r} for {ruleset!r}")
 
 
-def inference_autocast(device, precision):
-  """返回一次前向使用的自动混合精度上下文，`fp32` 时不改变计算。
-
-  `bf16` 只在原生支持 BF16 的 CUDA 设备上可用；调用方把输出转回 float32 再做后续计算。
-  """
+def validate_inference_precision(device, precision):
+  """载入策略时检查目标卡的原生 BF16 能力。"""
   import torch
 
   device = torch.device(device)
   if precision not in ("fp32", "bf16"):
     raise ValueError("precision must be fp32 or bf16")
-  if precision == "bf16" and (
-    device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
-  ):
+  if precision == "bf16":
+    if device.type == "cuda" and torch.cuda.is_available():
+      with torch.cuda.device(device):
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+          return
     raise ValueError("bf16 requires a CUDA GPU with native BF16 support")
-  return torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16")
+
+
+@contextmanager
+def inference_autocast(device, precision):
+  """PyTorch 创建 BF16 上下文时也查询当前卡，前向结束后恢复原设备。"""
+  import torch
+
+  bf16 = precision == "bf16"
+  with torch.cuda.device(device) if bf16 else nullcontext():
+    with torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=bf16):
+      yield
 
 
 class CheckpointPolicy:
@@ -295,9 +305,9 @@ class CheckpointPolicy:
     self.greedy = self.temperature == 0
     self.reversal_penalty = float(reversal_penalty)
     self.take_last_flag = take_last_flag
+    validate_inference_precision(self.device, precision)
     self.model, checkpoint, _ = load_move_model(path, self.device)
     self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
-    inference_autocast(self.device, precision)
     if precision == "bf16" and not self.requires_piece_support:
       raise ValueError("bf16 inference requires an Ataraxos checkpoint")
     self.precision = precision
