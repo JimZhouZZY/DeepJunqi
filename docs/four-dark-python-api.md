@@ -168,7 +168,7 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 - `InformationTrace` 随对局逐步累积同样的观测，实战录入用它从本席的录入记录构建信息状态。
 - `SearchPolicy.distribution(state, rng)` 返回全部合法走法上的出手分布和这一步的搜索记录，`choose` 从中取动作。搜索取先验概率不低于 `prior_floor` 的至多 `max_candidates` 个走法，在同一批世界上各强制走一步，其后四席都按行棋网络采样到 `depth` 步，用末端行棋席位的胜负概率差估值并换算到本席队伍，终局取真实结果。最终分布为 `exp((q + α·log ρ + β·log π) / (α + β))`，`ρ` 是训练所用的合法走法先验。只剩一个候选或没有抽到相容世界时直接按网络出手。
 
-`arena.play_game` 对声明 `needs_information_state` 的策略传入信息状态。下面的命令让同一权重的搜索队与直接采样队在每组阵型上换边各下一局，输出胜和负、配对得分与标准误、每次搜索耗时、采样求解失败率和重放拒绝率。
+`arena.play_game` 对声明 `needs_information_state` 的策略传入信息状态。每组两局固定四席的阵型、先手和行棋方向，搜索队与直接采样队交换席位。下面的命令使用同一行棋权重，输出胜和负、配对得分与标准误、每次搜索耗时、采样求解失败率和重放拒绝率。
 
 ```sh
 python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --device cuda \

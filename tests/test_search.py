@@ -33,6 +33,24 @@ def random_positions(seeds, rate=0.04):
       game.step(int(rng.choice(game.legal_actions())))
 
 
+def test_evaluation_swaps_policies_on_the_same_opening(monkeypatch):
+  candidate = search.SearchPolicy(UniformPolicy())
+  direct = UniformPolicy()
+  legs = []
+
+  def first_team_wins(north_south, east_west, *, layouts, first, **options):
+    legs.append((north_south, east_west, layouts.copy(), first))
+    return first % 2, {"actions": []}
+
+  monkeypatch.setattr("junqi.arena.play_game", first_team_wins)
+  report = search.evaluate_search(candidate, direct, pairs=4, seed=7)
+  assert (report["win"], report["loss"], report["score"]) == (4, 4, 0.5)
+  for first, (a, b) in enumerate(zip(legs[::2], legs[1::2], strict=True)):
+    assert a[:2] == (candidate, direct) and b[:2] == (direct, candidate)
+    assert a[3] == b[3] == first
+    np.testing.assert_array_equal(a[2], b[2])
+
+
 def test_constraints_keep_the_true_layouts_and_samples_replay_to_the_same_view():
   accepted = 0
   for game, rng in random_positions(range(6)):
