@@ -4,8 +4,12 @@
 
 #include "../../engine/four_dark/support_rules.hpp"
 namespace legal_detail {
-__device__ constexpr bool restricts_source(const DeviceGame &, int, int) { return false; }
-__device__ constexpr bool blocks_destination(const DeviceGame &, int, int, int) { return false; }
+__device__ constexpr bool restricts_source(const DeviceGame &, int, int) {
+  return false;
+}
+__device__ constexpr bool blocks_destination(const DeviceGame &, int, int, int) {
+  return false;
+}
 } // namespace legal_detail
 
 #include "../legal.cuh"
@@ -19,7 +23,8 @@ inline constexpr int bomb = 10;
 inline constexpr int flag = 11;
 inline constexpr int unknown = 12;
 inline constexpr int headquarters = 2;
-inline constexpr int quiet_limit = 70;
+// 连续第 71 手无碰撞走子后判和；跳过不计数。
+inline constexpr int quiet_limit = 71;
 static_assert(kind_count == unknown && kind_count == junqi::support_rules::kind_count);
 
 enum Result { quiet, attacker_wins, defender_wins, both_removed };
@@ -132,7 +137,7 @@ __device__ inline bool has_move_from(const DeviceGame &game, const DeviceBoard &
   if (!legal_detail::movable_source(game, board, seat, source)) {
     return false;
   }
-  // 退场检查中只把队友占据的相邻格视为空位，合法走法仍按实际盘面生成。
+  // 启用跳过时按平台的退场口径检查相邻格，合法走法仍按实际盘面生成。
   return legal_detail::has_open_neighbor(game, board, seat, source, game.allow_pass);
 }
 
@@ -160,23 +165,25 @@ __device__ inline void eliminate_no_legal_moves(DeviceGame &game, const DeviceBo
   }
 }
 
-// 末旗退场后在清场盘面判定夺旗方两席是否仍有合法走法。
-__device__ __noinline__ bool team_has_move(const DeviceGame &game, const DeviceBoard &board,
-                                           int team) {
-  for (int seat = team; seat < seats; seat += 2) {
-    const int witness = game.movable_witness[seat];
-    if (game.alive[seat] && witness < cells && has_move_from(game, board, seat, witness)) {
-      return true;
+// 无棋可走判定：每手走子后只检查被攻击的一席和出手席，先守方后攻方，胜负已定
+// 即停。被别人的静默走子堵住的席位留在局内，轮到时只能跳过。
+__device__ __noinline__ void eliminate_blocked_fighters(DeviceGame &game, const DeviceBoard &board,
+                                                        int attacker_seat, int defender_seat,
+                                                        DeviceEvent &event) {
+  const int fighters[2]{defender_seat, attacker_seat};
+  for (const int seat : fighters) {
+    const bool decided = !(game.alive[0] || game.alive[2]) || !(game.alive[1] || game.alive[3]);
+    if (decided || seat >= seats || !game.alive[seat]) {
+      continue;
+    }
+    bool blocked = true;
+    for (int source = 0; source < cells && blocked; ++source) {
+      blocked = !has_move_from(game, board, seat, source);
+    }
+    if (blocked) {
+      eliminate(game, seat, event);
     }
   }
-  for (int source = 0; source < cells; ++source) {
-    const int owner = game.owner[source];
-    if (owner < seats && owner % 2 == team && game.alive[owner] &&
-        has_move_from(game, board, owner, source)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 __device__ inline void reveal_flag(DeviceGame &game, int seat, DeviceEvent &event) {
@@ -386,9 +393,11 @@ __device__ inline bool settle_turn(DeviceGame &game, const DeviceBoard &board, i
   if (step_detail::finish_if_eliminated(game)) {
     return true;
   }
-  step_detail::eliminate_no_legal_moves(game, board, event);
-  if (step_detail::finish_if_eliminated(game)) {
-    return true;
+  if (!game.allow_pass) {
+    step_detail::eliminate_no_legal_moves(game, board, event);
+    if (step_detail::finish_if_eliminated(game)) {
+      return true;
+    }
   }
   if (game.quiet_plies == step_detail::quiet_limit) {
     game.done = 1;
@@ -416,7 +425,6 @@ __device__ inline void apply_pass(DeviceGame &game, const DeviceBoard &board) {
   const int actor = game.turn;
   auto &event = begin_event(game, actor, no_cell, no_cell, quiet);
   ++game.ply;
-  ++game.quiet_plies;
   if (++game.passes[actor] == DeviceGame::pass_limit) {
     eliminate(game, actor, event);
   }
@@ -470,13 +478,8 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
 
   ++game.ply;
   game.quiet_plies = result == quiet ? game.quiet_plies + 1 : 0;
-  if (flag_captured && !game.alive[(defender_seat + seats / 2) % seats] &&
-      !team_has_move(game, board, attacker_seat % 2)) {
-    for (int seat = attacker_seat % 2; seat < seats; seat += 2) {
-      if (game.alive[seat]) {
-        eliminate(game, seat, event);
-      }
-    }
+  if (game.allow_pass) {
+    eliminate_blocked_fighters(game, board, attacker_seat, defender_seat, event);
   }
   if (!settle_turn(game, board, (attacker_seat + 1) % seats, event)) {
     return false;

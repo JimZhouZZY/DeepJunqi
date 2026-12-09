@@ -22,6 +22,7 @@ from . import (
   NO_ACTION,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
   SEATS,
   Batch,
   judge,
@@ -60,8 +61,6 @@ from .checkpoint import (
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
 from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
-
-QUIET_LIMIT = 70
 
 
 @dataclass(frozen=True)
@@ -362,7 +361,7 @@ def training_forward(model, observation, legal, config, **kwargs):
 
 
 def _quiet_draw_mask(state):
-  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为 70，也属于退场和棋。
+  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为上限，也属于退场和棋。
   return (
     (state[:, 4] != 0)
     & (state[:, 5] < 0)
