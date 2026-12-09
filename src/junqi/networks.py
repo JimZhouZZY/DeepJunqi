@@ -1,4 +1,4 @@
-"""图网络、Ataraxos 行棋网络和因果布阵网络的完整定义。"""
+"""图网络、Ataraxos 行棋网络、因果布阵网络和信念网络的完整定义。"""
 
 import math
 
@@ -541,3 +541,136 @@ class TwoDarkBeliefNet(nn.Module):
     return self.head(
       self.layers(torch.cat((board, tokens), dim=1))[:, -self.token_position.size(0) :]
     )
+
+
+# 自回归信念：编码行棋席的可见局面，按固定顺序解码其余三席的初始棋种。
+BELIEF_PIECES = (SEATS - 1) * LAYOUT_SIZE
+# 每枚棋子保留最近几次碰子。编码为「角色与战果 × 对方棋子」，对方先排 75 枚暗子，
+# 再排本席 25 枚；末项是填充。
+BELIEF_BATTLES = 4
+BELIEF_BATTLE_CODES = 6 * SEATS * LAYOUT_SIZE
+
+
+class _BeliefBlock(nn.Module):
+  """因果自注意力、对局面编码的交叉注意力和前馈层；自注意力可用 K/V 缓存逐枚解码。"""
+
+  def __init__(self, width, heads, dropout):
+    super().__init__()
+    self.heads = heads
+    self.attention_norm = nn.LayerNorm(width)
+    self.qkv = nn.Linear(width, 3 * width)
+    self.attention_out = nn.Linear(width, width)
+    self.cross_norm = nn.LayerNorm(width)
+    self.cross = nn.MultiheadAttention(width, heads, dropout=dropout, batch_first=True)
+    self.ffn = nn.Sequential(
+      nn.LayerNorm(width),
+      nn.Linear(width, 4 * width),
+      nn.ReLU(),
+      nn.Dropout(dropout),
+      nn.Linear(4 * width, width),
+    )
+    self.dropout = nn.Dropout(dropout)
+
+  def forward(self, inputs, memory, cache=None):
+    batch, length, width = inputs.shape
+    qkv = self.qkv(self.attention_norm(inputs))
+    query, key, value = (
+      qkv.reshape(batch, length, 3, self.heads, width // self.heads)
+      .permute(2, 0, 3, 1, 4)
+      .unbind(0)
+    )
+    if cache is not None:
+      key = torch.cat((cache[0], key), dim=2)
+      value = torch.cat((cache[1], value), dim=2)
+    attended = F.scaled_dot_product_attention(query, key, value, is_causal=cache is None)
+    attended = self.attention_out(attended.transpose(1, 2).reshape(batch, length, width))
+    inputs = inputs + self.dropout(attended)
+    context = self.cross_norm(inputs)
+    inputs = inputs + self.dropout(self.cross(context, memory, memory, need_weights=False)[0])
+    return inputs + self.dropout(self.ffn(inputs)), (key, value)
+
+
+class AtaraxosBeliefNet(nn.Module):
+  """四暗信念网络：以行棋席的模型观测为条件，逐枚给出其余三席初始棋种的评分。
+
+  `pieces` 的三项都按解码顺序排列，每局 75 枚：`cells` 是棋子当前所在的模型格点，
+  阵亡为 -1；`domains` 是候选棋种位图；`battles` 是最近几次碰子的编码。
+  输出未做候选或库存掩码，由调用方按规则屏蔽。
+  """
+
+  def __init__(
+    self,
+    *,
+    width=384,
+    history_length=DEFAULT_ATARAXOS_HISTORY,
+    depth=6,
+    decoder_depth=4,
+    heads=8,
+    dropout=0.2,
+    use_capture_counts=True,
+  ):
+    super().__init__()
+    if decoder_depth < 1 or not 0 <= dropout < 1:
+      raise ValueError("require decoder depth >= 1 and dropout in [0, 1)")
+    self.config = dict(
+      width=width,
+      history_length=history_length,
+      depth=depth,
+      decoder_depth=decoder_depth,
+      heads=heads,
+      dropout=dropout,
+      use_capture_counts=use_capture_counts,
+    )
+    self.history_length = history_length
+    # 编码器与行棋网络同构，行棋权重可以直接载入做热启动；它的动作头和价值头不参与信念。
+    self.encoder = AtaraxosMoveNet(
+      width=width,
+      history_length=history_length,
+      depth=depth,
+      heads=heads,
+      use_capture_counts=use_capture_counts,
+    )
+    for module in self.encoder.modules():
+      if isinstance(module, nn.Dropout):
+        module.p = dropout
+    self.register_buffer("kind_bits", 1 << torch.arange(KINDS), persistent=False)
+    self.piece = nn.Parameter(torch.empty(BELIEF_PIECES, width))
+    nn.init.trunc_normal_(self.piece, std=0.1)
+    self.dead = nn.Parameter(torch.zeros(width))
+    self.domain = nn.Linear(KINDS, width)
+    self.previous = nn.Linear(KINDS, width, bias=False)
+    self.battle = nn.Embedding(BELIEF_BATTLE_CODES + 1, width, padding_idx=BELIEF_BATTLE_CODES)
+    self.blocks = nn.ModuleList(_BeliefBlock(width, heads, dropout) for _ in range(decoder_depth))
+    self.output_norm = nn.LayerNorm(width)
+    self.head = nn.Linear(width, KINDS)
+
+  def encode(self, observation, pieces):
+    """返回局面编码，以及尚未加入前一枚棋种的 75 个棋子 token。"""
+    memory = self.encoder._encode(observation)
+    board = memory[:, 1:]
+    cells = pieces["cells"].long()
+    seen = board.gather(1, cells.clamp_min(0)[..., None].expand(-1, -1, board.shape[-1]))
+    seen = torch.where(cells[..., None] >= 0, seen, self.dead.to(seen.dtype))
+    candidates = (pieces["domains"].long()[..., None] & self.kind_bits) != 0
+    tokens = seen + self.piece + self.domain(candidates.to(seen.dtype))
+    return memory, tokens + self.battle(pieces["battles"].long()).sum(dim=2)
+
+  def _previous(self, kinds):
+    # 首枚没有前一枚棋种，独热编码为全零。
+    one_hot = F.one_hot(kinds.long(), KINDS + 1)[..., :KINDS]
+    return self.previous(one_hot.to(self.previous.weight.dtype))
+
+  def forward(self, observation, pieces, kinds):
+    """教师强制：`kinds` 是解码顺序上的真实棋种，返回每一枚的棋种评分。"""
+    memory, tokens = self.encode(observation, pieces)
+    features = tokens + self._previous(F.pad(kinds[:, :-1], (1, 0), value=KINDS))
+    for block in self.blocks:
+      features, _ = block(features, memory)
+    return self.head(self.output_norm(features))
+
+  def next_logits(self, memory, tokens, previous, index, caches):
+    """逐枚解码：`previous` 是上一枚已定的棋种，首枚传 `KINDS`；`caches` 原地更新。"""
+    features = tokens[:, index : index + 1] + self._previous(previous[:, None])
+    for i, block in enumerate(self.blocks):
+      features, caches[i] = block(features, memory, caches[i])
+    return self.head(self.output_norm(features[:, 0]))

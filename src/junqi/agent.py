@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
 HUMAN_LAYOUT_FORMAT = "junqi-human-layouts-v2"
+FOUR_DARK_BELIEF_FORMAT = "four-dark-belief-v1"
 
 
 # 观测与合法动作打包：保留行顺序、原始 dtype 和终局占位动作。
@@ -207,6 +208,40 @@ def four_dark_batch_policy_inputs(observation, ids, direction):
   )
 
 
+def fit_history(observation, length):
+  """把批量观测的历史窗口裁剪或左填充到 `length`，时间顺序与真实事件计数保持一致。"""
+  history = observation["history"]
+  available = history.shape[1]
+  if available == length:
+    return observation
+  fitted = dict(observation)
+  if available > length:
+    # Preserve the engine's unpadded event count when cropping.
+    fitted["history"] = history[:, available - length :]
+    if "pass_history" in observation:
+      fitted["pass_history"] = observation["pass_history"][:, available - length :]
+    global_features = observation["global"].copy()
+    global_features[:, 10] = np.minimum(global_features[:, 10], length)
+    fitted["global"] = global_features
+  else:
+    fitted["history"] = np.pad(
+      history, ((0, 0), (length - available, 0), (0, 0)), constant_values=-1
+    )
+    if "pass_history" in observation:
+      fitted["pass_history"] = np.pad(
+        observation["pass_history"], ((0, 0), (length - available, 0)), constant_values=-1
+      )
+  return fitted
+
+
+def four_dark_model_cells(seat, direction):
+  """返回绝对格点到该席模型观测格点的映射，与 `four_dark_policy_inputs` 的视角一致。"""
+  cells = np.argsort(np.asarray(board()["rotations"])[seat])
+  if direction != 1:
+    cells = _four_dark_mirror()[0][cells]
+  return cells.astype(np.int64)
+
+
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet
@@ -259,35 +294,7 @@ class CheckpointPolicy:
       raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
     if self.requires_capture_counts and "capture_counts" not in observation:
       raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with capture_counts")
-    history = observation["history"]
-    # 输入窗口按权重配置裁剪或左填充，时间顺序与真实事件计数保持一致。
-    available = history.shape[1]
-    model_history = self.model.history_length
-    policy_observation = observation
-    if available != model_history:
-      policy_observation = dict(observation)
-      if available > model_history:
-        # Preserve the engine's unpadded event count when cropping.
-        policy_observation["history"] = history[:, available - model_history :]
-        if "pass_history" in observation:
-          policy_observation["pass_history"] = observation["pass_history"][
-            :, available - model_history :
-          ]
-        global_features = observation["global"].copy()
-        global_features[:, 10] = np.minimum(global_features[:, 10], model_history)
-        policy_observation["global"] = global_features
-      else:
-        policy_observation["history"] = np.pad(
-          history,
-          ((0, 0), (model_history - available, 0), (0, 0)),
-          constant_values=-1,
-        )
-        if "pass_history" in observation:
-          policy_observation["pass_history"] = np.pad(
-            observation["pass_history"],
-            ((0, 0), (model_history - available, 0)),
-            constant_values=-1,
-          )
+    policy_observation = fit_history(observation, self.model.history_length)
     padded = pad_legal(ids, offsets)
     legal = torch.as_tensor(padded, device=self.device)
     inputs = tensor_observation(
@@ -799,6 +806,20 @@ def load_move_model(path, device, *, ruleset=RULESET, use_ema=False, coordinate_
     checkpoint, device, ruleset=ruleset, use_ema=use_ema, coordinate_format=coordinate_format
   )
   return model, checkpoint, key
+
+
+def load_belief_model(path, device="cpu"):
+  """读取四暗自回归信念网络，返回推理模式的模型和原检查点。"""
+  import torch
+
+  from .networks import AtaraxosBeliefNet
+
+  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+  if checkpoint.get("format") != FOUR_DARK_BELIEF_FORMAT:
+    raise ValueError(f"unsupported belief checkpoint: {path}")
+  model = AtaraxosBeliefNet(**checkpoint["config"]).to(device)
+  model.load_state_dict(checkpoint["model"])
+  return model.eval().requires_grad_(False), checkpoint
 
 
 def masked_action_logits(logits, counts):

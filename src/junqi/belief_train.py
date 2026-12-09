@@ -1,4 +1,4 @@
-"""Train a two-dark model to predict the identities of surviving enemy pieces."""
+"""训练信念模型：双暗预测存活敌子的身份，四暗自回归预测其余三席的初始阵型。"""
 
 from __future__ import annotations
 
@@ -10,19 +10,38 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from . import judge
-from .agent import load_move_model, select_actions
+from . import INVENTORY, KINDS, LAYOUT_SIZE, NO_ACTION, SEATS, Batch, judge
+from .agent import (
+  FOUR_DARK_BELIEF_FORMAT,
+  load_belief_model,
+  load_move_model,
+  load_setup_policy,
+  make_policy,
+  select_actions,
+  select_rows,
+  tensor_observation,
+)
 from .arena import checkpoint_setups
 from .checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save
-from .networks import TwoDarkBeliefNet
+from .networks import AtaraxosBeliefNet, AtaraxosMoveNet, TwoDarkBeliefNet
+from .search import belief_frame, belief_inputs, build_constraints, information_states
 
 TWO = judge.two_dark
 CELLS, PIECE_KINDS = TWO.CELLS, TWO.PIECE_KINDS
 PIECES = len(TWO.DEPLOYMENT_CELLS)
+OBSERVATION_KEYS = ("cells", "history", "global", "piece_support", "capture_counts")
+PIECE_KEYS = ("cells", "domains", "battles")
 
 
+def _average(values):
+  """按样本数加权汇总各批的指标，最后一列是样本数。"""
+  metrics = np.asarray(values)
+  return np.average(metrics[:, :-1], weights=metrics[:, -1], axis=0), int(metrics[:, -1].sum())
+
+
+# 双暗：固定行棋策略在 CUDA 裁判上自博弈，逐子预测存活敌子。
 @torch.no_grad()
-def collect(model, checkpoint, args, device):
+def collect_two_dark(model, checkpoint, args, device):
   """Labels come from the sampled layout; network inputs use only the active seat's view."""
   setups = checkpoint_setups(checkpoint, 2 * args.envs, device, args.seed, args.layout_library)
   layouts = judge.two_dark_setup_layouts(setups.reshape(args.envs, 2, PIECES))
@@ -88,7 +107,7 @@ def collect(model, checkpoint, args, device):
   return {key: torch.cat([frame[key] for frame in frames]) for key in frames[0]}
 
 
-def score(model, data, rows, device):
+def score_two_dark(model, data, rows, device):
   def take(key):
     return data[key][rows].to(device)
 
@@ -115,7 +134,7 @@ def score(model, data, rows, device):
   )
 
 
-def train(args):
+def train_two_dark(args):
   device = torch.device(args.device)
   torch.manual_seed(args.seed)
   move, checkpoint, weights = load_move_model(
@@ -125,7 +144,7 @@ def train(args):
     use_ema=True,
     coordinate_format=args.coordinate_format,
   )
-  data = collect(move, checkpoint, args, device)
+  data = collect_two_dark(move, checkpoint, args, device)
   config = dict(history=move.history_length, width=args.width)
   del move
   model = TwoDarkBeliefNet(**config).to(device)
@@ -138,7 +157,7 @@ def train(args):
   for epoch in range(1, args.epochs + 1):
     model.train()
     for rows in train_rows[torch.randperm(len(train_rows))].split(args.batch_size):
-      stats = score(model, data, rows, device)
+      stats = score_two_dark(model, data, rows, device)
       if stats is not None:
         optimizer.zero_grad(set_to_none=True)
         stats[0].backward()
@@ -148,13 +167,12 @@ def train(args):
     with torch.no_grad():
       values = []
       for rows in valid_rows.split(args.batch_size):
-        stats = score(model, data, rows, device)
+        stats = score_two_dark(model, data, rows, device)
         if stats is not None:
           values.append([float(value) for value in stats])
     if not values:
       raise ValueError("validation games contained no ambiguous surviving pieces")
-    metrics = np.asarray(values)
-    nll, uniform, accuracy = np.average(metrics[:, :3], weights=metrics[:, 3], axis=0)
+    (nll, uniform, accuracy), labels = _average(values)
     print(
       json.dumps(
         {
@@ -162,7 +180,7 @@ def train(args):
           "nll": nll,
           "mask_uniform_nll": uniform,
           "accuracy": accuracy,
-          "ambiguous_labels": int(metrics[:, 3].sum()),
+          "ambiguous_labels": labels,
         }
       ),
       flush=True,
@@ -179,8 +197,202 @@ def train(args):
   )
 
 
-def main():
-  parser = argparse.ArgumentParser(description=__doc__)
+# 四暗：完整对局后重放棋谱取样，教师强制训练自回归信念网络。
+def collect_four_dark(policy, setup, history_length, *, games, sample_every, seed, allow_pass):
+  """用同一行棋策略下完整对局，再从每局随机一席的决策点取样。
+
+  网络输入只含该席可见的信息；标签是其余三席的真实初始阵型，按解码顺序排列。
+  """
+  rng = np.random.default_rng(seed)
+  if setup is None:
+    layouts = np.stack([judge.random_layouts(int(s)) for s in rng.integers(2**31, size=games)])
+  else:
+    layouts = np.stack([np.asarray(setup.sample(rng, SEATS), dtype=np.uint8) for _ in range(games)])
+  batch = Batch(games, allow_pass=allow_pass)
+  judge.reset_layouts(batch, layouts)
+  while True:
+    observation = batch.observe(history_limit=policy.history_length, canonical=True)
+    rows = np.flatnonzero(observation["global"][:, 4] == 0)
+    if not rows.size:
+      break
+    ids, offsets = batch.legal_actions(canonical=True)
+    actions = np.full(games, NO_ACTION, dtype=np.int32)
+    actions[rows] = policy(*select_rows(observation, ids, offsets, rows), rng)
+    batch.step(actions, canonical=True)
+
+  frames = []
+  for game in range(games):
+    record = judge.record_at(batch, game)
+    seat = int(rng.integers(SEATS))
+    order, _ = belief_frame(seat, record.get("direction", 1))
+    labels = np.asarray(record["layouts"], dtype=np.uint8).reshape(-1)[order]
+    phase = int(rng.integers(sample_every))
+    for turn, state in enumerate(information_states(record, seat, history_length)):
+      if turn % sample_every != phase:
+        continue
+      pieces = belief_inputs(state, build_constraints(state))
+      frames.append(
+        {
+          **{key: state.observation[key] for key in OBSERVATION_KEYS},
+          **{f"piece_{key}": pieces[key] for key in PIECE_KEYS},
+          "labels": labels,
+          "game": np.int64(game),
+        }
+      )
+  if not frames:
+    raise ValueError("self-play yielded no belief samples")
+  return {key: np.stack([frame[key] for frame in frames]) for key in frames[0]}
+
+
+def score_four_dark(model, data, rows, device):
+  """返回交叉熵、按剩余库存猜测的基线、准确率和参与统计的棋子数。
+
+  候选集与同席已用尽的库存先屏蔽，只统计仍有多个可选棋种的棋子。
+  """
+  observation = tensor_observation({key: data[key][rows] for key in OBSERVATION_KEYS}, device)
+  pieces = {
+    key: torch.as_tensor(data[f"piece_{key}"][rows].astype(np.int64), device=device)
+    for key in PIECE_KEYS
+  }
+  labels = torch.as_tensor(data["labels"][rows].astype(np.int64), device=device)
+  logits = model(observation, pieces, labels)
+
+  # 解码顺序上每席 25 枚相连，排在前面的同席棋子占用的库存不再可选。
+  placed = F.one_hot(labels, KINDS).reshape(len(rows), SEATS - 1, LAYOUT_SIZE, KINDS)
+  stock = torch.as_tensor(INVENTORY, device=device) - (placed.cumsum(dim=2) - placed)
+  stock = stock.reshape(len(rows), -1, KINDS)
+  bits = 1 << torch.arange(KINDS, device=device)
+  allowed = ((pieces["domains"][..., None] & bits) != 0) & (stock > 0)
+  if not bool(allowed.gather(-1, labels[..., None]).all()):
+    raise ValueError("a true kind conflicts with the candidate set or the remaining inventory")
+  ambiguous = allowed.sum(dim=-1) > 1
+  if not bool(ambiguous.any()):
+    return None
+
+  filtered = logits.masked_fill(~allowed, -torch.inf)[ambiguous]
+  target = labels[ambiguous]
+  weights = (stock * allowed)[ambiguous].float()
+  guess = weights.gather(1, target[:, None]).squeeze(1) / weights.sum(dim=1)
+  return (
+    F.cross_entropy(filtered.float(), target),
+    -guess.log().mean(),
+    (filtered.argmax(-1) == target).float().mean(),
+    len(target),
+  )
+
+
+def _warm_start_encoder(model, source):
+  """把同构行棋网络的权重载入信念编码器；行棋网络多出的辅助头不参与。"""
+  expected = model.encoder.state_dict()
+  weights = {key: value for key, value in source.state_dict().items() if key in expected}
+  missing = sorted(set(expected) - set(weights))
+  if missing:
+    raise ValueError(f"move checkpoint lacks encoder weights: {missing[:3]}")
+  model.encoder.load_state_dict(weights)
+
+
+def train_four_dark(args):
+  device = torch.device(args.device)
+  torch.manual_seed(args.seed)
+  policy = make_policy(args.checkpoint, device, temperature=args.temperature)
+  setup = None if args.setup is None else load_setup_policy(args.setup, device)
+  config = dict(
+    width=args.width,
+    history_length=args.history,
+    depth=args.depth,
+    decoder_depth=args.decoder_depth,
+    heads=args.heads,
+    dropout=args.dropout,
+  )
+  if args.initial is not None:
+    model, initial = load_belief_model(args.initial, device)
+    model.requires_grad_(True)
+    config = initial["config"]
+  elif args.warm_start_encoder:
+    source = getattr(policy, "model", None)
+    if not isinstance(source, AtaraxosMoveNet):
+      raise ValueError("--warm-start-encoder requires an Ataraxos move checkpoint")
+    config.update(
+      width=source.width,
+      depth=source.depth,
+      heads=source.heads,
+      history_length=source.history_length,
+      use_capture_counts=source.use_capture_counts,
+    )
+    model = AtaraxosBeliefNet(**config).to(device)
+    _warm_start_encoder(model, source)
+  else:
+    model = AtaraxosBeliefNet(**config).to(device)
+  optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+
+  def collect(games, seed):
+    return collect_four_dark(
+      policy,
+      setup,
+      model.history_length,
+      games=games,
+      sample_every=args.sample_every,
+      seed=seed,
+      allow_pass=args.allow_pass,
+    )
+
+  def evaluate(data):
+    values = []
+    rows = np.arange(len(data["labels"]))
+    with torch.no_grad():
+      for begin in range(0, len(rows), args.batch_size):
+        stats = score_four_dark(model, data, rows[begin : begin + args.batch_size], device)
+        if stats is not None:
+          values.append([float(value) for value in stats])
+    if not values:
+      raise ValueError("validation games contained no ambiguous pieces")
+    return _average(values)
+
+  # 验证局与训练局用不同的种子生成，每轮训练局都是新下的。
+  validation = collect(args.validation_games, args.seed)
+  rng = np.random.default_rng(args.seed)
+  for round_index in range(1, args.rounds + 1):
+    data = collect(args.games, args.seed + round_index)
+    model.train()
+    losses = []
+    for _ in range(args.epochs):
+      order = rng.permutation(len(data["labels"]))
+      for begin in range(0, len(order), args.batch_size):
+        stats = score_four_dark(model, data, order[begin : begin + args.batch_size], device)
+        if stats is None:
+          continue
+        optimizer.zero_grad(set_to_none=True)
+        stats[0].backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+        optimizer.step()
+        losses.append([stats[0].item(), stats[3]])
+    model.eval()
+    (nll, inventory, accuracy), labels = evaluate(validation)
+    report = {
+      "round": round_index,
+      "samples": len(data["labels"]),
+      "train_nll": float(_average(losses)[0][0]) if losses else None,
+      "nll": float(nll),
+      "inventory_nll": float(inventory),
+      "accuracy": float(accuracy),
+      "ambiguous_labels": labels,
+    }
+    print(json.dumps(report), flush=True)
+    atomic_save(
+      {
+        "format": FOUR_DARK_BELIEF_FORMAT,
+        "config": config,
+        "model": model.state_dict(),
+        "move_checkpoint": str(args.checkpoint),
+        "setup": None if args.setup is None else str(args.setup),
+        "validation": report,
+      },
+      args.output,
+    )
+
+
+def _two_dark_main(argv):
+  parser = argparse.ArgumentParser(description="训练双暗信念模型，预测存活敌子的身份。")
   parser.add_argument("--checkpoint", type=Path, required=True)
   parser.add_argument("--output", type=Path, required=True)
   parser.add_argument("--layout-library", type=Path)
@@ -193,12 +405,69 @@ def main():
   parser.add_argument("--batch-size", type=int, default=128)
   parser.add_argument("--width", type=int, default=96)
   parser.add_argument("--seed", type=int, default=1729)
-  args = parser.parse_args()
+  args = parser.parse_args(argv)
   if min(args.plies, args.sample_every, args.epochs, args.batch_size) < 1 or args.envs < 2:
     parser.error("require at least two environments and positive training dimensions")
   if args.output.exists():
     parser.error("--output would overwrite an existing file")
-  train(args)
+  train_two_dark(args)
+
+
+def _four_dark_main(argv):
+  parser = argparse.ArgumentParser(
+    description="训练四暗自回归信念模型，预测其余三席的初始阵型。", allow_abbrev=False
+  )
+  parser.add_argument("--checkpoint", required=True, help="生成对局的行棋权重或内置策略名")
+  parser.add_argument("--output", type=Path, required=True)
+  parser.add_argument("--setup", type=Path, help="四席共用的布阵策略或阵型池，默认随机合法阵型")
+  parser.add_argument("--initial", type=Path, help="从已有信念权重继续训练，沿用其网络配置")
+  parser.add_argument(
+    "--warm-start-encoder", action="store_true", help="编码器沿用行棋网络的结构与权重"
+  )
+  parser.add_argument("--device", default="cpu")
+  parser.add_argument("--temperature", type=float, default=1.0, help="对局中行棋采样的温度")
+  parser.add_argument("--allow-pass", action="store_true")
+  parser.add_argument("--rounds", type=int, default=1, help="每轮重新下一批对局再训练")
+  parser.add_argument("--games", type=int, default=64, help="每轮的对局数")
+  parser.add_argument("--validation-games", type=int, default=16)
+  parser.add_argument("--sample-every", type=int, default=4, help="取样席每隔几次决策取一个样本")
+  parser.add_argument("--epochs", type=int, default=1)
+  parser.add_argument("--batch-size", type=int, default=64)
+  parser.add_argument("--lr", type=float, default=1e-4)
+  parser.add_argument("--width", type=int, default=384)
+  parser.add_argument("--depth", type=int, default=6)
+  parser.add_argument("--decoder-depth", type=int, default=4)
+  parser.add_argument("--heads", type=int, default=8)
+  parser.add_argument("--dropout", type=float, default=0.2)
+  parser.add_argument("--history", type=int, default=64)
+  parser.add_argument("--seed", type=int, default=1729)
+  args = parser.parse_args(argv)
+  positive = (
+    args.rounds,
+    args.games,
+    args.validation_games,
+    args.sample_every,
+    args.epochs,
+    args.batch_size,
+  )
+  if min(positive) < 1 or args.lr <= 0:
+    parser.error("require positive rounds, games, sampling stride, epochs, batch size and lr")
+  if args.initial is not None and args.warm_start_encoder:
+    parser.error("--initial already fixes the encoder; drop --warm-start-encoder")
+  if args.output.exists():
+    parser.error("--output would overwrite an existing file")
+  try:
+    train_four_dark(args)
+  except (ValueError, OSError) as error:
+    parser.error(str(error))
+
+
+def main(argv=None):
+  ruleset, argv = judge.split_ruleset_args(argv)
+  if judge.is_two_dark(ruleset):
+    _two_dark_main(argv)
+  else:
+    _four_dark_main(argv)
 
 
 if __name__ == "__main__":

@@ -158,8 +158,9 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 
 ## 推理时搜索
 
-`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索的规则采样基线。学习信念网络尚未接入，`SearchPolicy(belief=...)` 是它的接入点，签名与 `sample_worlds(state, count, rng)` 相同。
+`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索。隐藏阵型默认按规则相容的近似均匀分布采样，也可由信念网络采样。`SearchPolicy(belief=...)` 接受签名与 `sample_worlds(state, count, rng)` 相同的采样器。
 
+- `information_states(record, seat, history_length, plies=None)` 重放一份棋谱，依次给出该席各决策点的信息状态，信念训练用它取样。
 - `information_state(game, history_length)` 由可信驱动调用，返回当前行棋席位的 `InformationState`：本席阵型、公开走法、逐步公开事件，以及本席在每一步之前看到的占位和身份候选。候选已并入公开的工兵标记、亮明棋种和阵亡出手子的工兵判定。真实棋局只在这里读取。
 - `build_constraints(state)` 跟踪四席各 25 枚初始棋子。存活子取当前候选，阵亡子取阵亡前的候选，再加上出手子可移动、未亮旗的阵亡子不是司令、所属席位未退场的被吃子不是军旗、无棋可走退场时仍能走动的位置只能是地雷或军旗等一元约束。两枚暗子之间的每次碰子按战果表成为二元约束。
 - `sample_layouts(constraints, rng)` 按最少候选优先回溯，取值按该席剩余库存加权，输出四席完整阵型。无约束时这等价于在阵型上均匀抽样，有约束时是近似。
@@ -173,5 +174,22 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --device cuda \
   --allow-pass --rollouts 256 --depth 16 --worlds 16 --network-kl 0.05 --output runs/search/report.json
 ```
+
+### 信念网络
+
+军棋的阵亡棋子不亮明身份，碰子只留下胜负关系。`AtaraxosBeliefNet` 因此预测其余三席共 75 枚初始棋子的棋种，阵亡子与活子一并建模，输出可直接交给 `replay_world`。
+
+| 部分 | 内容 |
+| --- | --- |
+| 编码器 | 与 `AtaraxosMoveNet` 同构，读取行棋席的模型观测。`--warm-start-encoder` 直接载入行棋权重。 |
+| 棋子 token | 活子取所在格的编码，阵亡子用共享的阵亡向量；再加阵位嵌入、`build_constraints` 给出的候选位图和最近 4 次碰子的编码。碰子编码记录攻守角色、战果和对方是哪一枚棋子。 |
+| 解码器 | 因果自注意力加对局面编码的交叉注意力，默认 4 层。每一枚的输入含上一枚已定的棋种。 |
+| 解码顺序 | `belief_frame(seat, direction)` 给出。席位按模型视角从下一席到上一席，席内从大本营一排向前。逆时针对局与观测一起镜像。 |
+
+训练用教师强制的交叉熵。候选位图之外和同席已用尽库存的棋种先屏蔽，只统计仍有多个可选棋种的棋子，并与按剩余库存猜测的基线对照。碰子的二元约束在训练时只作为输入特征。
+
+`BeliefSampler(model, device, mix=0.05)` 按解码顺序并行生成一批世界。每确定一枚就调用与规则采样相同的约束传播，所以库存和碰子关系始终成立。网络概率与按剩余库存加权的分布以 `mix` 混合，任何相容世界都保留非零概率。某一枚的所有取值都走进死路时放弃该世界，计入 `unsolved`。预算内凑不满的部分由 `sample_worlds` 补齐，计入搜索记录的 `fallback`。信念网络的历史窗口可以比行棋网络长，`SearchPolicy` 按两者中较长的一个向驱动要观测。
+
+信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 
 顺时针与逆时针对局都可搜索，逆时针的模拟输入由 `agent.four_dark_batch_policy_inputs` 按模型约定镜像。当前限制：对局逐盘串行，搜索内部按 `batch_size` 批量推理；信息状态每步从头重放；`--draw-value` 默认 0，未计入训练使用的和棋与长度罚分。随机走子的对局中约 4% 的采样被重放拒绝。
