@@ -531,11 +531,15 @@ class BeliefSampler:
   重试，仍无解的世界计入 `unsolved`。预算内凑不满的部分由 `sample_worlds` 补齐，计入 `fallback`。
   """
 
-  def __init__(self, model, device="cpu", *, mix=0.05, temperature=1.0):
+  def __init__(self, model, device="cpu", *, mix=0.05, temperature=1.0, precision="fp32"):
+    from .agent import inference_autocast
+
     if not 0 <= mix <= 1 or temperature <= 0:
       raise ValueError("require mix in [0, 1] and a positive temperature")
+    inference_autocast(device, precision)
     self.model = model
     self.device = device
+    self.precision = precision
     self.mix = mix
     self.temperature = temperature
     self.history_length = model.history_length
@@ -617,10 +621,13 @@ class BeliefSampler:
   def __call__(self, state, count, rng, *, max_attempts=None):
     import torch
 
+    from .agent import inference_autocast
+
     constraints = build_constraints(state)
     limit = 4 * count if max_attempts is None else max_attempts
     result = WorldSample([], 0, 0, 0)
-    with torch.inference_mode():
+    # 编码与逐枚解码都在同一精度下前向，评分取出后按 float64 归一化。
+    with torch.inference_mode(), inference_autocast(self.device, self.precision):
       encoded = self._encode(state, constraints)
       while len(result.games) < count and result.attempts < limit:
         size = min(count - len(result.games), limit - result.attempts)
@@ -926,6 +933,12 @@ def main(argv=None):
   parser.add_argument("--pairs", type=int, default=16)
   parser.add_argument("--seed", type=int, default=420142)
   parser.add_argument("--device", default="cpu")
+  parser.add_argument(
+    "--precision",
+    choices=("fp32", "bf16"),
+    default="fp32",
+    help="两队的行棋网络与信念网络共用的推理精度",
+  )
   parser.add_argument("--allow-pass", action="store_true")
   parser.add_argument("--direction", type=int, choices=(1, -1), default=1, help="行棋方向")
   parser.add_argument("--direct-temperature", type=float, default=1.0)
@@ -960,11 +973,22 @@ def main(argv=None):
     )
   }
   try:
-    direct = CheckpointPolicy(args.checkpoint, args.device, temperature=args.direct_temperature)
+    direct = CheckpointPolicy(
+      args.checkpoint,
+      args.device,
+      temperature=args.direct_temperature,
+      precision=args.precision,
+    )
     belief = None
     if args.belief is not None:
-      belief = BeliefSampler.load(args.belief, args.device, mix=args.belief_mix)
-    search = SearchPolicy(CheckpointPolicy(args.checkpoint, args.device), belief=belief, **options)
+      belief = BeliefSampler.load(
+        args.belief, args.device, mix=args.belief_mix, precision=args.precision
+      )
+    search = SearchPolicy(
+      CheckpointPolicy(args.checkpoint, args.device, precision=args.precision),
+      belief=belief,
+      **options,
+    )
     setup = None if args.setup is None else load_setup_policy(args.setup, args.device)
     report = evaluate_search(
       search,
@@ -984,6 +1008,7 @@ def main(argv=None):
     "belief_mix": args.belief_mix,
     "setup": None if args.setup is None else str(args.setup),
     "seed": args.seed,
+    "precision": args.precision,
     "allow_pass": args.allow_pass,
     "direction": args.direction,
     "direct_temperature": args.direct_temperature,

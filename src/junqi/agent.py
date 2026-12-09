@@ -254,6 +254,23 @@ def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   raise ValueError(f"unsupported move architecture {architecture!r} for {ruleset!r}")
 
 
+def inference_autocast(device, precision):
+  """返回一次前向使用的自动混合精度上下文，`fp32` 时不改变计算。
+
+  `bf16` 只在原生支持 BF16 的 CUDA 设备上可用；调用方把输出转回 float32 再做后续计算。
+  """
+  import torch
+
+  device = torch.device(device)
+  if precision not in ("fp32", "bf16"):
+    raise ValueError("precision must be fp32 or bf16")
+  if precision == "bf16" and (
+    device.type != "cuda" or not torch.cuda.is_bf16_supported(including_emulation=False)
+  ):
+    raise ValueError("bf16 requires a CUDA GPU with native BF16 support")
+  return torch.autocast(device.type, dtype=torch.bfloat16, enabled=precision == "bf16")
+
+
 class CheckpointPolicy:
   def __init__(
     self,
@@ -264,6 +281,7 @@ class CheckpointPolicy:
     temperature=1.0,
     reversal_penalty=0.0,
     take_last_flag=False,
+    precision="fp32",
   ):
     import torch
 
@@ -279,6 +297,10 @@ class CheckpointPolicy:
     self.take_last_flag = take_last_flag
     self.model, checkpoint, _ = load_move_model(path, self.device)
     self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
+    inference_autocast(self.device, precision)
+    if precision == "bf16" and not self.requires_piece_support:
+      raise ValueError("bf16 inference requires an Ataraxos checkpoint")
+    self.precision = precision
     self.model.requires_grad_(False)
     self.requires_capture_counts = getattr(self.model, "use_capture_counts", False)
     self.generator = None if self.greedy else torch.Generator(device=self.device)
@@ -300,11 +322,12 @@ class CheckpointPolicy:
     inputs = tensor_observation(
       policy_observation, self.device, include_capture_counts=self.requires_capture_counts
     )
-    if distribution and self.requires_piece_support:
-      logits, value = self.model(inputs, legal, return_outcome_logits=True)
-    else:
-      logits, value = self.model(inputs, legal)
-    return padded, legal, logits, value
+    with inference_autocast(self.device, self.precision):
+      if distribution and self.requires_piece_support:
+        logits, value = self.model(inputs, legal, return_outcome_logits=True)
+      else:
+        logits, value = self.model(inputs, legal)
+    return padded, legal, logits.float(), value.float()
 
   def predict(self, observation, ids, offsets):
     """Return NumPy arrays for padded legal IDs, raw logits, and value.
