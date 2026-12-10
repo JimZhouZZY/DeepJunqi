@@ -261,3 +261,21 @@ def test_pass_policy_sidecar_survives_numbered_checkpoint_without_changing_base(
     new_policy.predict(long_view, actions, offsets), learned, strict=True
   ):
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_a_pass_advances_the_ply_but_not_the_quiet_counter():
+  """跳过不是走子，不计入连续无碰撞步数。
+
+  旧版引擎在 apply_pass 里对两个计数器都加一，于是静默判和会被跳过推着走。
+  这条规则升级改掉了它，而观测里 global[2] 是手数、global[3] 是静默手数——
+  两者在旧规则下恰好相等，所以读错下标也看不出来。
+  """
+  game = judge.game_from_layouts(judge.random_layouts(0), first=0, allow_pass=True)
+  before = game.observe(history_limit=16, canonical=True)["global"]
+  assert (before[2], before[3]) == (0, 0)
+  for ply in range(1, SEATS + 1):
+    game.step(PASS_ACTION, canonical=True)
+    observed = game.observe(history_limit=16, canonical=True)["global"]
+    assert observed[2] == ply, "手数应当每跳过一次就加一"
+    assert observed[3] == 0, "跳过不该推进静默手数"
+    assert not game.done
