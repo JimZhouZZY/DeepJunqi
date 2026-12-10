@@ -11,7 +11,7 @@ from . import RULESET
 
 CHECKPOINT_VERSION = 1
 SETUP_FORMAT = "junqi-ataraxos-setup-v1"
-_PASS_POLICY_PREFIX = "pass_policy."
+PASS_POLICY_PREFIX = "pass_policy."
 
 
 def atomic_write(path, writer, *, binary=False):
@@ -256,7 +256,7 @@ def move_checkpoint_weights(checkpoint):
     not isinstance(pass_policy, dict)
     or not pass_policy
     or any(
-      not isinstance(key, str) or not key.startswith(_PASS_POLICY_PREFIX) or key in base
+      not isinstance(key, str) or not key.startswith(PASS_POLICY_PREFIX) or key in base
       for key in pass_policy
     )
   ):
@@ -303,7 +303,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
       {
         key: value
         for key, value in weights.items()
-        if not key.startswith(("quiet_draw_value.", _PASS_POLICY_PREFIX))
+        if not key.startswith(("quiet_draw_value.", PASS_POLICY_PREFIX))
       }
       if quiet_head is not None or pass_policy is not None
       else weights
@@ -316,7 +316,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
     state["quiet_draw_value"] = quiet_head.state_dict()
   if pass_policy is not None:
     state["pass_policy"] = {
-      key: value for key, value in weights.items() if key.startswith(_PASS_POLICY_PREFIX)
+      key: value for key, value in weights.items() if key.startswith(PASS_POLICY_PREFIX)
     }
   return state
 

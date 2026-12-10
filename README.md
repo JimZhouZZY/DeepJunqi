@@ -296,3 +296,4 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 四暗 | [Titan 训练基线](docs/four-dark-titan-baseline.md) | 环境、短跑与断点恢复 |
 | 四暗 | [Titan 四卡图网络训练](docs/four-dark-titan-graph-policy.md) | 自博弈、布阵与推理实验 |
 | 四暗 | [Titan Ataraxos 训练](docs/four-dark-titan-ataraxos.md) | Transformer、人类阵型、持续训练与评测交接 |
+| 四暗 | [复盘策略监督实验](docs/four-dark-replay-supervision.md) | 对局切分、监督强度扫描、吻合率与实战强度对照 |
