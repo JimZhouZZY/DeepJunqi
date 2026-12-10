@@ -231,3 +231,20 @@ def test_draining_takes_every_checkpoint_past_the_last_report(tmp_path):
     adaptive_eval._snapshot_update(path)
     for path in adaptive_eval.pending_snapshots(run, [], drain=True)
   ) == [4, 6, 8]
+
+
+def test_revision_json_can_seal_a_panel_against_another_judge(tmp_path):
+  # 旧面板的协议里没有指纹，不该因此被新裁判顺手认领：换代时在 revision.json
+  # 里记下旧指纹，这一次补写就该被拦住。
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  del stored["judge_fingerprint"]
+  adaptive_eval.write_json(path, stored)
+  adaptive_eval.write_json(
+    args.report_dir / "revision.json", {"judge_fingerprint": "0123456789abcdef"}
+  )
+  with pytest.raises(ValueError, match="the rules differ"):
+    adaptive_eval._validate_protocol(args)
+  assert "judge_fingerprint" not in adaptive_eval._read(path)

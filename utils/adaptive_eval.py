@@ -297,7 +297,17 @@ def _validate_protocol(args):
       )
     if recorded is None:
       # 指纹是后加的，先前写下的面板里没有。首次见到就按当前裁判补上：这些报告
-      # 本来就是用它打出来的。真正要防的是之后换了裁判还往这里追加，上面那条拦得住。
+      # 本来就是用它打出来的。但“本来就是用它打出来的”只在裁判没换时成立，所以
+      # 先问手工维护的 revision.json——换代时在那里记下旧指纹，就能拦住这一次补写。
+      revision = args.report_dir / "revision.json"
+      if revision.is_file():
+        declared = _read(revision).get("judge_fingerprint")
+        if declared is not None and declared != protocol["judge_fingerprint"]:
+          raise ValueError(
+            f"{revision} declares judge fingerprint {declared}, and this one is "
+            f"{protocol['judge_fingerprint']}: the rules differ, so these reports are not "
+            "comparable with the ones this judge would produce. Point it at a new panel."
+          )
       previous = dict(previous, judge_fingerprint=protocol["judge_fingerprint"])
       legacy = dict(legacy, judge_fingerprint=protocol["judge_fingerprint"])
       print(f"{_now()} adopting judge fingerprint {protocol['judge_fingerprint']}", flush=True)
