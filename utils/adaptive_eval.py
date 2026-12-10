@@ -346,7 +346,14 @@ def _run(args):
   else:
     snapshots = pending_snapshots(args.run_dir, reports, args.drain)
     if not snapshots:
-      print(f"{_now()} no numbered checkpoint yet", flush=True)
+      # 排空时这条路也走“已经全部评完”，别报成“一个都还没有”。
+      done = reports[-1]["candidate_update"] if reports else None
+      print(
+        f"{_now()} no numbered checkpoint yet"
+        if done is None
+        else f"{_now()} no numbered checkpoint past {done}",
+        flush=True,
+      )
       return
     checkpoint = snapshots[0]
     update = _snapshot_update(checkpoint)

@@ -163,7 +163,7 @@ def _protocol_args(tmp_path, **overrides):
   setup.write_text("test fixture", encoding="utf-8")
   report_dir = tmp_path / "panel"
   report_dir.mkdir(exist_ok=True)
-  return Namespace(
+  defaults = dict(
     run_dir=tmp_path / "trainer",
     report_dir=report_dir,
     setup=setup,
@@ -173,8 +173,8 @@ def _protocol_args(tmp_path, **overrides):
     history_length=64,
     devices=["cpu"],
     drain=False,
-    **overrides,
   )
+  return Namespace(**{**defaults, **overrides})
 
 
 def test_the_judge_fingerprint_is_stable_across_calls():
@@ -248,3 +248,23 @@ def test_revision_json_can_seal_a_panel_against_another_judge(tmp_path):
   with pytest.raises(ValueError, match="the rules differ"):
     adaptive_eval._validate_protocol(args)
   assert "judge_fingerprint" not in adaptive_eval._read(path)
+
+
+def test_an_empty_inbox_and_a_drained_one_read_differently(tmp_path, capsys, monkeypatch):
+  # 排空到头时 inbox 里还有上百个检查点，报成“一个都还没有”会让人以为同步断了。
+  monkeypatch.setattr(
+    adaptive_eval, "_freeze_opponent", lambda *_: (adaptive_eval.STRONG, None, None)
+  )
+  args = _protocol_args(tmp_path)
+  args.run_dir.mkdir()
+  adaptive_eval._run(args)
+  assert "no numbered checkpoint yet" in capsys.readouterr().out
+
+  args.drain = True
+  (args.run_dir / "checkpoint_000008.pt").write_bytes(b"8")
+  adaptive_eval.write_json(
+    args.report_dir / "checkpoint_000008.json",
+    [{"candidate_update": 8, "candidate_sha256": "x", "evaluation_completed_at": "now"}],
+  )
+  adaptive_eval._run(args)
+  assert "no numbered checkpoint past 8" in capsys.readouterr().out
