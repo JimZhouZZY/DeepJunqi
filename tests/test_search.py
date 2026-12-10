@@ -1,10 +1,26 @@
 from copy import deepcopy
+from dataclasses import replace
+from itertools import permutations
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-from junqi import INVENTORY, KINDS, LAYOUT_SIZE, SEATS, Kind, judge, search
+from junqi import (
+  CELLS,
+  INVENTORY,
+  KINDS,
+  LAYOUT_SIZE,
+  PASS_ACTION,
+  RESIGN_ACTION,
+  SEATS,
+  Kind,
+  Terrain,
+  board,
+  board_adjacency,
+  judge,
+  search,
+)
 from junqi.agent import four_dark_batch_policy_inputs, four_dark_policy_inputs, pad_legal
 from junqi.arena import play_game
 
@@ -34,6 +50,171 @@ def random_positions(seeds, rate=0.04):
       if rng.random() < rate:
         yield game, rng
       game.step(int(rng.choice(game.legal_actions())))
+
+
+def public_path(layouts, actions, seat, options):
+  """独立验收口径：从开局起逐手读取完整本席观测、公开状态与轮到本席的合法动作。"""
+  game = judge.game_from_layouts(layouts, **options)
+
+  def snapshot():
+    view = judge.observe_for(game, seat, history_limit=1)
+    status = game.status()
+    moves = tuple(game.legal_actions()) if game.turn == seat and not game.done else ()
+    return tuple(field.tobytes() for field in view.values()), status, moves
+
+  yield snapshot()
+  for action in actions:
+    game.step(int(action))
+    yield snapshot()
+
+
+def same_public_path(layouts, actions, seat, options, expected):
+  try:
+    return all(
+      a == b for a, b in zip(public_path(layouts, actions, seat, options), expected, strict=True)
+    )
+  except ValueError:
+    return False
+
+
+def test_world_validation_keeps_the_initial_private_layout_after_own_casualties():
+  # 两枚己子（排长、营长）在这段交战中都已阵亡，对调它们不改变末帧或公开战果。
+  actions = [
+    546,
+    4061,
+    7830,
+    12128,
+    1195,
+    4451,
+    8346,
+    11679,
+    69,
+    5096,
+    9615,
+    12776,
+    1841,
+    5746,
+    10260,
+    13451,
+    4555,
+    6340,
+    9729,
+    8985,
+    5269,
+    5824,
+    8705,
+    14769,
+    3115,
+    2531,
+    7929,
+    729,
+  ]
+  layouts = np.asarray(judge.random_layouts(0))
+  other = layouts.copy()
+  other[0, [0, 5]] = other[0, [5, 0]]
+  original = judge.game_from_layouts(layouts)
+  swapped = judge.game_from_layouts(other)
+  for action in actions:
+    original.step(action)
+    swapped.step(action)
+  state = search.information_state(original, 8)
+  assert state.seat == 0 and not np.array_equal(other[0], state.layout)
+  view = judge.observe_for(swapped, 0, history_limit=search.MAX_HISTORY)
+  assert all(np.array_equal(value, view[k]) for k, value in state.final.items())
+  assert search.replay_world(state, layouts) is not None
+  assert search.replay_world(state, other) is None
+
+  # 即使提议阶段连续给出错误世界，也只能返回空样本。
+  with patch.object(search, "_sample_layout", return_value=other):
+    sample = search.sample_worlds(state, 8, np.random.default_rng(17))
+  assert not sample.games and sample.rejected == sample.attempts == 32
+
+
+@pytest.mark.parametrize("direction, allow_pass", [(1, False), (-1, True)])
+def test_eight_worlds_match_every_private_view_and_legal_move(direction, allow_pass):
+  layouts = judge.random_layouts(19)
+  options = dict(first=3, direction=direction, allow_pass=allow_pass, last_flag_draw=True)
+  game = judge.game_from_layouts(layouts, **options)
+  rng = np.random.default_rng(97)
+  for ply in range(90):
+    moves = game.legal_actions()
+    if ply == 12:
+      action = RESIGN_ACTION + (game.turn + 1) % SEATS
+    elif allow_pass and ply in (0, 5):
+      action = PASS_ACTION
+    else:
+      action = rng.choice(moves)
+    game.step(int(action))
+  state = search.information_state(game, 8)
+  expected = list(public_path(layouts, state.actions, state.seat, options))
+  sample = search.sample_worlds(state, 8, rng)
+  assert 0 < len(sample.games) <= 8
+  assert sample.attempts == len(sample.games) + sample.rejected + sample.unsolved
+  for world in sample.games:
+    candidate = judge.record(world)["layouts"]
+    assert same_public_path(candidate, state.actions, state.seat, options, expected)
+
+
+def test_acceptance_matches_exhaustive_permutations_after_combat():
+  rng = np.random.default_rng(0)
+  layouts = np.asarray(judge.random_layouts(0))
+  game = judge.game_from_layouts(layouts)
+  for _ in range(24):
+    moves = game.legal_actions()
+    fights = judge.snapshot(game)["board"][moves % CELLS, 0] >= 0
+    game.step(int(rng.choice(moves[fights] if fights.any() else moves)))
+  state = search.information_state(game, 8)
+  expected = list(public_path(layouts, state.actions, state.seat, {}))
+  seat = (state.seat + 1) % SEATS
+  slots = [
+    int(np.flatnonzero(layouts[seat] == k)[0])
+    for k in (Kind.MARSHAL, Kind.FLAG, Kind.BOMB, Kind.ENGINEER, Kind.MINE)
+  ]
+  accepted = 0
+  for kinds in permutations(layouts[seat, slots]):
+    candidate = layouts.copy()
+    candidate[seat, slots] = kinds
+    possible = same_public_path(candidate, state.actions, state.seat, {}, expected)
+    assert (search.replay_world(state, candidate) is not None) == possible
+    accepted += possible
+  assert 0 < accepted < 120
+
+
+def test_hidden_combat_rejects_a_jointly_impossible_pair():
+  layouts = judge.random_layouts(0)
+  swapped = layouts.copy()
+  swapped[0, [0, 4]] = swapped[0, [4, 0]]
+  game = judge.game_from_layouts(layouts)
+  other = judge.game_from_layouts(swapped)
+  game.step(546)
+  other.step(546)
+  game.step(4061)
+  state = search.information_state(game, 8)
+  assert state.seat == 2
+
+  # 每枚暗子的身份单看都容许，交换两枚同席棋子也保留库存，但第一手的碰子结果变了。
+  domains = search.build_constraints(state).domains
+  assert all(mask >> int(kind) & 1 for mask, kind in zip(domains, swapped.flat, strict=True))
+  outcome = judge.observe_for(other, state.seat, history_limit=1)["history"][-1, 3]
+  assert outcome != state.events[0, 3]
+  assert search.replay_world(state, swapped) is None
+
+
+@pytest.mark.parametrize("allow_pass", [False, True])
+def test_no_move_constraints_respect_all_neighbor_owners_and_occupied_camps(allow_pass):
+  terrain = board()["terrain"]
+  adjacent = board_adjacency()
+  # 全盘封死，只更换一个目标格的占位，分别验证每个起点是否真的有出口。
+  for owner in (-1, 0, 1, 2, 3):
+    owners = np.zeros(CELLS, dtype=np.int16)
+    for cell in range(CELLS):
+      owners[cell] = owner
+      open_cells = (owners == -1) | ((owners % 2 == 1) & (terrain != Terrain.CAMP))
+      if allow_pass:
+        open_cells |= terrain == Terrain.CAMP
+      expected = adjacent[:, open_cells].any(axis=1) & (terrain != Terrain.HEADQUARTERS)
+      np.testing.assert_array_equal(search._mobile_if_movable(owners, 0, allow_pass), expected)
+      owners[cell] = 0
 
 
 def test_evaluation_swaps_policies_on_the_same_opening(monkeypatch):
@@ -131,6 +312,115 @@ def test_updated_policy_matches_the_regularized_objective():
   assert np.allclose(frozen, prior, atol=1e-4)
   with pytest.raises(ValueError):
     search.updated_policy(values, np.log(prior), np.log(magnet), network_kl=0, magnet_kl=0)
+
+
+def test_search_weight_uses_dispersion_between_candidate_means():
+  q = np.array([-0.02, 0.02])
+  assert search._search_weight(q, 1, 0) == 1
+  assert search._search_weight(np.zeros(3), 1, 0.0004) == 0.5
+  assert search._search_weight(q, 1, 0.0004) == pytest.approx(1)
+  assert 1 < search._search_weight(4 * q, 1, 0.0004) < 2
+  assert search._search_weight(1 + q, 1, 0.0004) == pytest.approx(1)
+
+
+def test_rule_sampler_reaches_every_completion_of_a_small_inventory_problem():
+  layouts = np.asarray(judge.random_layouts(73))
+  slots = [np.flatnonzero(layouts[1] == k)[0] for k in range(1, 5)]
+  domains = [1 << int(k) for k in layouts.flat]
+  allowed = [(1, 2), (2, 3, 4), (2, 3, 4), (1, 3, 4)]
+  for slot, kinds in zip(slots, allowed):
+    domains[LAYOUT_SIZE + slot] = sum(1 << k for k in kinds)
+  initial = search._initial_assignment(search.Constraints(0, layouts[0], domains))
+  expected = {s for s in permutations(range(1, 5)) if all(k in d for k, d in zip(s, allowed))}
+  rng = np.random.default_rng(121024)
+  observed = {tuple(search._sample_layout(initial, rng, None)[1, slots]) for _ in range(128)}
+  assert len(expected) == 6
+  assert observed == expected
+
+
+@pytest.mark.parametrize("length", [0, 1, search.MAX_HISTORY, search.MAX_HISTORY + 1])
+def test_replay_checks_each_history_chunk_and_final_view(length):
+  rng = np.random.default_rng(40)
+  game = judge.game_from_layouts(judge.random_layouts(8), direction=-1, allow_pass=True)
+  for _ in range(length):
+    game.step(int(rng.choice(game.legal_actions())))
+  state = search.information_state(game, 8)
+  truth = judge.record(game)["layouts"]
+  with patch.object(judge, "observe_for", wraps=judge.observe_for) as observe:
+    assert search.replay_world(state, truth) is not None
+    assert observe.call_count == max(1, (length + search.MAX_HISTORY - 1) // search.MAX_HISTORY)
+  for index in {0, length - 1} if length else []:
+    events = state.events.copy()
+    events[index, 3] += 1
+    assert search.replay_world(replace(state, events=events), truth) is None
+  final = deepcopy(state.final)
+  final["capture_counts"][0] += 1
+  assert search.replay_world(replace(state, final=final), truth) is None
+
+
+def test_exchange_trigger_uses_recent_battles_and_legal_recapture():
+  events = np.zeros((5, 4, 10), dtype=int)
+  events[:, -1, 2] = 5
+  events[:3, -1, 3] = 1
+  events[3:, -3:-1, 3] = 1
+  cells = np.zeros((5, search.CELLS, 8), dtype=int)
+  cells[:, 5, 1] = [1, 2, -1, 0, 0]
+  info = np.zeros((5, 12), dtype=int)
+  info[:, 3] = [0, 0, 0, 1, 2]
+  rows = dict(history=events, cells=cells, **{"global": info})
+  ids = np.array([2 * search.CELLS + 5, 5, 5, 6, 7])
+  np.testing.assert_array_equal(
+    search._ongoing_exchanges(rows, ids, np.arange(6)), [True, False, False, True, False]
+  )
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_only_selected_rollout_gets_extra_plies(monkeypatch, direction):
+  class PlyValue(UniformPolicy):
+    history_length = 1
+
+    def predict(self, observation, ids, offsets):
+      assert observation["history"].shape[1] == 1
+      padded, logits, _ = super().predict(observation, ids, offsets)
+      return padded, logits, observation["global"][:, 2].astype(float) / 100
+
+  game = judge.game_from_layouts(judge.random_layouts(8), direction=direction)
+  state = search.information_state(game, 8)
+  kwargs = dict(rollout_temperature=0.0)
+  rng = np.random.default_rng(12)
+  forced = state.step_actions[:2]
+
+  def values(depth, extension):
+    p = search.SearchPolicy(PlyValue(), depth=depth, exchange_extension=extension, **kwargs)
+    return p._rollout(state, [game, game], forced, rng)
+
+  shallow, deep = values(2, 0), values(6, 0)
+
+  def select_second(rows, ids, offsets):
+    assert rows["history"].shape[1] == SEATS
+    return np.array([False, True])
+
+  monkeypatch.setattr(search, "_ongoing_exchanges", select_second)
+  np.testing.assert_allclose(values(2, 4), [shallow[0], deep[1]])
+  assert abs(deep[1]) > abs(shallow[1])
+
+
+def test_quiet_skip_keeps_the_prior_and_active_combat_still_searches():
+  game = judge.game_from_layouts(judge.random_layouts(7), direction=-1)
+  state = search.information_state(game, 8)
+  moves = state.model_actions
+  empty = np.flatnonzero(state.observation["cells"][moves % search.CELLS, 1] < 0)
+  logits = np.full(len(moves), -25.0)
+  logits[empty[:2]] = [2.0, 0.0]
+  p = search.SearchPolicy(UniformPolicy(), depth=1, worlds=1, rollouts=2, quiet_prior_threshold=0.7)
+  rng = np.random.default_rng(7)
+  probs, row = p.distribution(state, rng, root_logits=logits)
+  assert row["quiet_skip"] and not row["searched"]
+  np.testing.assert_allclose(probs, np.exp(logits) / np.exp(logits).sum())
+  # 保持走法和可见盘面不变，仅把近一轮改成刚有交战，用空世界检测是否进入采样。
+  p.belief = lambda *args: search.WorldSample([], 1, 0, 1)
+  _, row = p.distribution(replace(state, actions=np.zeros(4)), rng, root_logits=logits)
+  assert row["worlds"] == 0 and "quiet_skip" not in row
 
 
 def test_batch_from_games_copies_arbitrary_positions():

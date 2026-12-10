@@ -289,6 +289,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [开发交接记录](docs/two-dark-handoff.md) | 构建、验证、评测与文件来源 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
+| 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 搜索预算、分数权重与选择性续走的配对评测 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |

@@ -25,6 +25,7 @@ from . import (
   SEATS,
   Kind,
   Outcome,
+  Terrain,
   board,
   combat_outcomes,
   judge,
@@ -209,6 +210,14 @@ class Constraints:
   direction: int = 1
 
 
+def _mobile_if_movable(owners, seat, allow_pass):
+  """计算可动棋种有出路的起点，供无棋可走退场反推身份。"""
+  if allow_pass:
+    # 退场判定中，任何相邻行营都是出路；队友占据的兵站仍然阻挡。
+    owners = np.where(board()["terrain"] == Terrain.CAMP, -1, owners)
+  return position_moves(owners, seat)[0].any(axis=1)
+
+
 def build_constraints(state):
   deployment = np.asarray(board()["deployment_cells"])
   defenders, attackers = _combat_masks()
@@ -270,10 +279,7 @@ def build_constraints(state):
         if not eliminated >> seat & 1 or lost_piece:
           continue
         occupancy = np.where(piece_at >= 0, piece_at // LAYOUT_SIZE, -1).astype(np.int16)
-        if state.rules["allow_pass"]:
-          # 启用跳过时裁判把队友占据的格点视为空位再检查可动性。
-          occupancy[occupancy == (seat + 2) % SEATS] = -1
-        mobile = position_moves(occupancy, seat)[0].any(axis=1)
+        mobile = _mobile_if_movable(occupancy, seat, state.rules["allow_pass"])
         for cell in np.flatnonzero((occupancy == seat) & mobile):
           restrict(int(piece_at[cell]), IMMOBILE)
 
@@ -399,9 +405,10 @@ def _sample_layout(initial, rng, prior, node_limit=DEFAULT_NODE_LIMIT):
     free = [piece for piece in range(PIECES) if assigned[piece] < 0]
     if not free:
       return assigned
-    sizes = np.array([domains[piece].bit_count() for piece in free])
-    tied = np.flatnonzero(sizes == sizes.min())
-    piece = free[int(tied[rng.integers(len(tied))])]
+    # 阵型最多一百枚棋，直接保留最小域的棋子，避免每个回溯节点创建 NumPy 数组。
+    smallest = min(domains[piece].bit_count() for piece in free)
+    tied = [piece for piece in free if domains[piece].bit_count() == smallest]
+    piece = tied[rng.integers(len(tied))]
     seat = piece // LAYOUT_SIZE
     kinds = [kind for kind in range(KINDS) if domains[piece] >> kind & 1]
     weights = np.array([remaining[seat][kind] for kind in kinds], dtype=np.float64)
@@ -437,16 +444,24 @@ def replay_world(state, layouts):
   """在采样阵型上重放公开棋谱。与本席观测一致时返回该世界的棋局，否则返回 None。"""
   try:
     game = _new_game(layouts, state.first, state.direction, state.rules)
+    # 即使两枚己子都已阵亡，本席仍然知道它们在初始阵型中的身份。
+    if not np.array_equal(layouts[state.seat], state.layout):
+      return None
     for begin in range(0, len(state.actions), MAX_HISTORY):
       chunk = state.actions[begin : begin + MAX_HISTORY]
       for action in chunk:
         game.step(int(action))
-      view = judge.observe_for(game, state.seat, history_limit=len(chunk))
-      if not np.array_equal(view["history"], state.events[begin : begin + len(chunk)]):
-        return None
+      # 最后一段由下方完整观测一并验收，前面的整段历史仍逐段比对。
+      if begin + len(chunk) < len(state.actions):
+        view = judge.observe_for(game, state.seat, history_limit=MAX_HISTORY)
+        if not np.array_equal(view["history"], state.events[begin : begin + len(chunk)]):
+          return None
   except ValueError:
     return None
   view = judge.observe_for(game, state.seat, history_limit=MAX_HISTORY)
+  tail = min(len(state.actions), MAX_HISTORY)
+  if tail and not np.array_equal(view["history"][-tail:], state.events[-tail:]):
+    return None
   if view.keys() != state.final.keys():
     return None
   if any(not np.array_equal(view[key], state.final[key]) for key in view):
@@ -678,6 +693,30 @@ def _outcome_value(value, draw_value):
   return probabilities[:, 2] - probabilities[:, 0] + draw_value * probabilities[:, 1]
 
 
+def _search_weight(values, beta, variance_scale):
+  """按候选跨世界均值之间的方差调节搜索权重。scale 是权重回到 beta 时的方差。"""
+  if variance_scale == 0:
+    return beta
+  variance = float(np.var(values))
+  return beta * (0.5 + 1.5 * variance / (variance + 2 * variance_scale))
+
+
+def _ongoing_exchanges(rows, ids, offsets):
+  """近四手连续交战，或当前席能回吃刚交战的落点；只查询本席可见信息。"""
+  history = rows["history"][:, -4:]
+  quiet = rows["global"][:, 3]
+  if not history.shape[1]:
+    return np.zeros(len(quiet), dtype=bool)
+  frequent = (history[:, :, 3] > 0).sum(axis=1) >= 2
+  targets = history[:, -1, 2].clip(0, CELLS - 1)
+  owners = rows["cells"][np.arange(len(targets)), targets, 1]
+  # canonical 下本席为 0，两家敌席为 1、3。特殊动作不能算作吃子。
+  can_capture = (ids >= 0) & (ids < CELLS * CELLS)
+  same_target = ids % CELLS == np.repeat(targets, np.diff(offsets))
+  recapture = np.logical_or.reduceat(can_capture & same_target, offsets[:-1])
+  return ((quiet <= 1) & frequent) | ((quiet == 0) & (owners >= 0) & (owners % 2 == 1) & recapture)
+
+
 class SearchPolicy:
   """在冻结的行棋网络上做一步搜索更新。
 
@@ -700,12 +739,26 @@ class SearchPolicy:
     max_candidates=16,
     rollout_temperature=1.0,
     draw_value=0.0,
+    search_beta=1.0,
+    beta_variance_scale=0.0,
+    exchange_extension=0,
+    quiet_prior_threshold=0.0,
     batch_size=1024,
     greedy=False,
     belief=None,
   ):
     if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
       raise ValueError("search budgets must be positive")
+    if not all(np.isfinite(x) and x >= 0 for x in (search_beta, beta_variance_scale)):
+      raise ValueError("search beta and variance scale must be finite and nonnegative")
+    if exchange_extension < 0:
+      raise ValueError("exchange extension must be nonnegative")
+    if not 0 <= quiet_prior_threshold <= 1:
+      raise ValueError("quiet prior threshold must be between zero and one")
+    self.search_beta = search_beta
+    self.beta_variance_scale = beta_variance_scale
+    self.exchange_extension = exchange_extension
+    self.quiet_prior_threshold = quiet_prior_threshold
     self.policy = policy
     self.name = f"search({policy.name})"
     # 信念网络的历史窗口可以比行棋网络长，驱动按两者中较长的一个整理观测。
@@ -754,10 +807,13 @@ class SearchPolicy:
     """强制首步后模拟到指定深度，返回每局对本席队伍的估值。"""
     batch = judge.batch_from_games(games)
     batch.step(np.asarray(forced, dtype=np.int32), canonical=True)
-    size = len(games)
+    return self._simulate(state, batch, len(games), rng, self.depth, self.exchange_extension)
+
+  def _simulate(self, state, batch, size, rng, depth, extension):
+    """从已走过首手的批量局面续走。仅在首次截断时为未结束的交换延长一次。"""
     team = state.seat % 2
     leaf = np.zeros(size)
-    for step in range(self.depth):
+    for step in range(depth):
       observation = batch.observe(history_limit=self.policy.history_length, canonical=True)
       active = np.flatnonzero(observation["global"][:, 4] == 0)
       if not active.size:
@@ -768,17 +824,38 @@ class SearchPolicy:
       model_rows, model_ids = four_dark_batch_policy_inputs(rows, row_ids, state.direction)
       _, logits, value = self.policy.predict(model_rows, model_ids, row_offsets)
       padded = pad_legal(row_ids, row_offsets)
-      if step == self.depth - 1:
+      at_leaf = step == depth - 1
+      if at_leaf:
         # canonical 首席编号是绝对首席减去行棋席位，据此把估值换到本席队伍。
         actor = (state.first - observation["global"][active, 11]) % SEATS
         sign = np.where(actor % 2 == team, 1.0, -1.0)
         leaf[active] = sign * _outcome_value(value, self.draw_value)
-        break
+        if not extension:
+          break
+        if self.policy.history_length < SEATS:
+          # 延长条件固定看最近一轮，不改变短历史权重收到的模型输入。
+          history = batch.observe(history_limit=SEATS, canonical=True)["history"]
+          rows = {**rows, "history": history[active]}
+        selected = np.flatnonzero(_ongoing_exchanges(rows, row_ids, row_offsets))
+        if not len(selected):
+          break
+        # 只复制需要续走的路径；每个世界最后仍只计入一次根节点估值。
+        extended = active[selected]
+        branch = judge.fork(batch, extended)
+        logits, padded = logits[selected], padded[selected]
       logits = logits.astype(np.float64)
       if self.rollout_temperature > 0:
         logits = logits / self.rollout_temperature + rng.gumbel(size=logits.shape)
+      moves = padded[np.arange(len(logits)), logits.argmax(axis=1)]
+      if at_leaf:
+        branch.step(moves.astype(np.int32), canonical=True)
+        leaf[extended] = self._simulate(state, branch, len(extended), rng, extension, 0)
+        if self.statistics:
+          record = self.statistics[-1]
+          record["extended"] = record.get("extended", 0) + len(extended)
+        break
       actions = np.full(size, NO_ACTION, dtype=np.int32)
-      actions[active] = padded[np.arange(len(active)), logits.argmax(axis=1)]
+      actions[active] = moves
       batch.step(actions, canonical=True)
 
     result = batch.observe(history_limit=0)["global"]
@@ -806,6 +883,15 @@ class SearchPolicy:
 
     if len(candidates) == 1:
       return finish(np.eye(len(prior))[candidates[0]], False)
+    if self.quiet_prior_threshold and prior[order[0]] >= self.quiet_prior_threshold:
+      # 开局未交战或最近一轮没有碰子，且网络最看好的两步都走向空格。
+      info = state.observation
+      moves = state.model_actions[order[:2]]
+      quiet = info["global"][3] >= min(SEATS, len(state.actions))
+      if quiet and np.all((moves >= 0) & (moves < CELLS * CELLS)):
+        if np.all(info["cells"][moves % CELLS, 1] < 0):
+          record["quiet_skip"] = True
+          return finish(prior, False)
     per_action = max(1, self.rollouts // len(candidates))
     sample = self.belief(state, min(self.worlds, per_action), rng)
     record.update(
@@ -834,8 +920,9 @@ class SearchPolicy:
       ]
     )
     q = values.reshape(len(candidates), per_action).mean(axis=1)
+    beta = _search_weight(q, self.search_beta, self.beta_variance_scale)
     posterior = updated_policy(
-      q,
+      beta * q,
       log_prior[candidates],
       log_magnet[candidates],
       network_kl=self.network_kl,
@@ -843,6 +930,8 @@ class SearchPolicy:
     )
     record.update(
       rollouts=len(games),
+      search_beta=float(beta),
+      score_variance=float(np.var(q)),
       value_spread=float(q.max() - q.min()),
       changed=bool(posterior.argmax() != prior[candidates].argmax()),
     )
@@ -877,6 +966,8 @@ class SearchPolicy:
       "world_rejected": sum(row["rejected"] for row in sampled) / max(1, attempts),
       "world_fallback": sum(row["fallback"] for row in sampled),
       "changed_top_move": float(np.mean([row["changed"] for row in searched])) if searched else 0,
+      "extended_paths": sum(row.get("extended", 0) for row in searched),
+      "quiet_skips": sum(row.get("quiet_skip", False) for row in self.statistics),
     }
 
 
@@ -957,6 +1048,19 @@ def main(argv=None):
   parser.add_argument("--worlds", type=int, default=16)
   parser.add_argument("--network-kl", type=float, default=0.05)
   parser.add_argument("--magnet-kl", type=float, default=0.002)
+  parser.add_argument("--search-beta", type=float, default=1.0, help="搜索均值分数的乘数")
+  parser.add_argument(
+    "--beta-variance-scale", type=float, default=0.0, help="动态权重的参考方差，零为固定权重"
+  )
+  parser.add_argument(
+    "--exchange-extension", type=int, default=0, help="未平息的交战在截断处最多额外走几手"
+  )
+  parser.add_argument(
+    "--quiet-prior-threshold",
+    type=float,
+    default=0.0,
+    help="平静局面直接用先验的概率门槛，零为关闭",
+  )
   parser.add_argument("--prior-floor", type=float, default=0.01)
   parser.add_argument("--max-candidates", type=int, default=16)
   parser.add_argument("--rollout-temperature", type=float, default=1.0)
@@ -974,6 +1078,10 @@ def main(argv=None):
       "worlds",
       "network_kl",
       "magnet_kl",
+      "search_beta",
+      "beta_variance_scale",
+      "exchange_extension",
+      "quiet_prior_threshold",
       "prior_floor",
       "max_candidates",
       "rollout_temperature",
