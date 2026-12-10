@@ -22,6 +22,7 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
     batch_size=10,
     history_length=64,
     devices=["cpu"],
+    drain=False,
   )
 
   class Layouts:
@@ -155,3 +156,78 @@ def test_manually_selected_opponent_requires_a_matching_completed_report(tmp_pat
     adaptive_eval._freeze_opponent(
       [dict(report, candidate_sha256="different")], snapshots, report_dir
     )
+
+
+def _protocol_args(tmp_path, **overrides):
+  setup = tmp_path / "holdout.json"
+  setup.write_text("test fixture", encoding="utf-8")
+  report_dir = tmp_path / "panel"
+  report_dir.mkdir(exist_ok=True)
+  return Namespace(
+    run_dir=tmp_path / "trainer",
+    report_dir=report_dir,
+    setup=setup,
+    pairs=10,
+    seed=2026111399,
+    batch_size=10,
+    history_length=64,
+    devices=["cpu"],
+    drain=False,
+    **overrides,
+  )
+
+
+def test_the_judge_fingerprint_is_stable_across_calls():
+  # 面板拿它判断“还是同一套规则吗”，所以同一个引擎必须每次给出同一个值。
+  assert adaptive_eval.judge_fingerprint() == adaptive_eval.judge_fingerprint()
+  assert len(adaptive_eval.judge_fingerprint()) == 16
+
+
+def test_the_fingerprint_follows_the_rules_not_the_seed():
+  # 换探针的种子要换指纹，否则它根本没在看裁判。
+  assert adaptive_eval.judge_fingerprint(seed=1) != adaptive_eval.judge_fingerprint(seed=2)
+
+
+def test_a_panel_written_by_another_judge_is_refused(tmp_path):
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  assert stored["judge_fingerprint"] == adaptive_eval.judge_fingerprint()
+  adaptive_eval.write_json(path, dict(stored, judge_fingerprint="0123456789abcdef"))
+  with pytest.raises(ValueError, match="the rules differ"):
+    adaptive_eval._validate_protocol(args)
+
+
+def test_a_panel_from_before_the_fingerprint_adopts_the_current_judge(tmp_path):
+  # 指纹是后加的：先前写下的面板里没有这一项，不该因此拒绝继续。
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  del stored["judge_fingerprint"]
+  adaptive_eval.write_json(path, stored)
+  adaptive_eval._validate_protocol(args)
+  assert adaptive_eval._read(path)["judge_fingerprint"] == adaptive_eval.judge_fingerprint()
+
+
+def test_draining_takes_every_checkpoint_past_the_last_report(tmp_path):
+  run = tmp_path / "trainer"
+  run.mkdir()
+  for update in (4, 6, 8):
+    (run / f"checkpoint_{update:06d}.pt").write_bytes(str(update).encode())
+  reports = [{"candidate_update": 4}]
+
+  def updates(drain):
+    return sorted(
+      adaptive_eval._snapshot_update(path)
+      for path in adaptive_eval.pending_snapshots(run, reports, drain)
+    )
+
+  assert updates(drain=True) == [6, 8]
+  # 不排空时只看最新的那个，积压的 6 就留到下一次。
+  assert updates(drain=False) == [8]
+  assert sorted(
+    adaptive_eval._snapshot_update(path)
+    for path in adaptive_eval.pending_snapshots(run, [], drain=True)
+  ) == [4, 6, 8]
