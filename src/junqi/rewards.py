@@ -25,14 +25,30 @@ def four_dark_quiet_fraction(count, basis, collision_limit):
 
 
 def four_dark_terminal_reward(
-  outcome, quiet_fraction, quiet_penalty, *, plies=None, length_penalty_start=0, max_plies=0
+  outcome,
+  quiet_fraction,
+  quiet_penalty,
+  *,
+  plies=None,
+  length_penalty_start=0,
+  max_plies=0,
+  length_penalty=0.0,
 ):
-  """先扣静默和棋罚分，再按终局步数线性趋近 -1，达到上限时双方均取 -1。"""
+  """先扣静默和棋罚分，再按终局步数扣长度罚分。
+
+  `length_penalty` 为零时沿用趋近 -1 的旧口径：达到上限时双方均取 -1。那个口径把所有
+  结果拖向 -1，所以扣分与终局好坏成正比——胜方扣两倍斜坡，负方一分不扣，胜负差随棋局
+  变长压向零，长局里的策略梯度也跟着消失。给定 `length_penalty` 后改成两边同扣固定分，
+  胜负差在任何长度都保持不变，拖延对落后一方同样昂贵。
+  """
   base = outcome - quiet_penalty * quiet_fraction
   if not max_plies:
     return base
   ramp = np.clip((plies - length_penalty_start) / (max_plies - length_penalty_start), 0, 1)
-  return np.where(plies >= max_plies, -1.0, base - ramp.astype(np.float32) * (base + 1.0))
+  ramp = ramp.astype(np.float32)
+  if length_penalty:
+    return base - ramp * length_penalty
+  return np.where(plies >= max_plies, -1.0, base - ramp * (base + 1.0))
 
 
 def two_dark_outcomes(winner, done, relative_first=0):

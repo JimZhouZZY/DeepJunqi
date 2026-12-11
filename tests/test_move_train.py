@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -237,6 +238,52 @@ class TrainingTests(unittest.TestCase):
           max_plies=800,
         )
         np.testing.assert_allclose(values, expected, rtol=0, atol=1e-7)
+
+  def test_flat_length_penalty_keeps_the_win_loss_gap(self):
+    """平摊口径下胜负差与棋局长度无关；旧口径会把它压到零。"""
+    plies = np.array([500, 650, 800])
+    kinds = {}
+    for name, length_penalty in (("旧", 0.0), ("平摊", 0.4)):
+      kinds[name] = {
+        base: rewards.four_dark_terminal_reward(
+          np.full(len(plies), base, dtype=np.float32),
+          0,
+          0,
+          plies=plies,
+          length_penalty_start=500,
+          max_plies=800,
+          length_penalty=length_penalty,
+        )
+        for base in (1.0, 0.0, -1.0)
+      }
+    old, flat = kinds["旧"], kinds["平摊"]
+    np.testing.assert_allclose(old[1.0] - old[-1.0], [2, 1, 0], atol=1e-6)
+    np.testing.assert_allclose(flat[1.0] - flat[-1.0], [2, 2, 2], atol=1e-6)
+    # 旧口径负方一分不扣，平摊口径两边同扣，拖延对落后一方同样昂贵。
+    np.testing.assert_allclose(old[-1.0], [-1, -1, -1], atol=1e-6)
+    np.testing.assert_allclose(flat[-1.0], [-1, -1.2, -1.4], atol=1e-6)
+    np.testing.assert_allclose(flat[1.0], [1, 0.8, 0.6], atol=1e-6)
+
+  def test_length_penalty_keeps_the_quiet_draw_deduction(self):
+    """静默和棋罚分仍然先扣，长度罚分叠在它上面。"""
+    values = rewards.four_dark_terminal_reward(
+      np.zeros(2, dtype=np.float32),
+      np.array([0.2, 0.2], dtype=np.float32),
+      0.5,
+      plies=np.array([500, 800]),
+      length_penalty_start=500,
+      max_plies=800,
+      length_penalty=0.4,
+    )
+    np.testing.assert_allclose(values, [-0.1, -0.5], atol=1e-6)
+
+  def test_length_penalty_needs_a_ply_limit(self):
+    with self.assertRaisesRegex(ValueError, "length penalty requires"):
+      move_train.validate_config(Config(length_penalty=0.4), SimpleNamespace(device="cpu"))
+    with self.assertRaisesRegex(ValueError, "length penalty must be"):
+      move_train.validate_config(
+        Config(length_penalty=1.5, max_plies=800), SimpleNamespace(device="cpu")
+      )
 
   def test_quiet_penalty_cap_on_numpy_and_torch(self):
     collisions = np.array([0, 3, 10, 17], dtype=np.int32)

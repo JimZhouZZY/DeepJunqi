@@ -100,6 +100,7 @@ class Config:
   quiet_draw_penalty_basis: str = "collisions"
   max_plies: int = 0
   length_penalty_start: int = 500
+  length_penalty: float = 0.0
   allow_pass: bool = False
 
   @property
@@ -211,6 +212,7 @@ class Rollout:
         plies=finish_plies[env],
         length_penalty_start=config.length_penalty_start,
         max_plies=config.max_plies,
+        length_penalty=config.length_penalty,
       )
     self.chunks.clear()
 
@@ -1246,6 +1248,11 @@ def validate_config(config, args):
     raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
     raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
+  if not 0 <= config.length_penalty <= 1:
+    raise ValueError("length penalty must be in [0, 1]")
+  # 不带 --max-plies 时没有斜坡，罚分一次也不会被扣；静默失效的开关比报错更难查。
+  if config.length_penalty and not config.max_plies:
+    raise ValueError("length penalty requires --max-plies")
   if config.quiet_draw_penalty and (config.architecture != "ataraxos" or config.imitation_updates):
     raise ValueError("quiet-draw penalty requires Ataraxos PPO without imitation")
   if config.max_plies and (
@@ -1666,6 +1673,8 @@ def run_workers(args, workers, output, auxiliary=None):
     )
     if config.max_plies:
       stats.update(max_plies=config.max_plies, length_penalty_start=config.length_penalty_start)
+      if config.length_penalty:
+        stats["length_penalty"] = config.length_penalty
     if config.allow_pass:
       stats["allow_pass"] = True
     if config.quiet_draw_penalty:
