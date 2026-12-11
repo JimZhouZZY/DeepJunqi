@@ -171,12 +171,13 @@ def nice_bounds(values):
   return low - pad, high + pad
 
 
-def contiguous_groups(rows, x_key):
+def contiguous_groups(rows, x_key, step=1):
+  """按 x 的步长切段。抽稀后的曲线步长不是 1，断线要按实际步长判。"""
   if not rows:
     return []
   groups = [[rows[0]]]
   for row in rows[1:]:
-    if int(row[x_key]) == int(groups[-1][-1][x_key]) + 1:
+    if int(row[x_key]) == int(groups[-1][-1][x_key]) + step:
       groups[-1].append(row)
     else:
       groups.append([row])
@@ -194,7 +195,18 @@ def label(value):
 
 
 def panel(
-  svg, x, y, width, height, title, rows, series, x_key="update", x_label="update", x_bounds=None
+  svg,
+  x,
+  y,
+  width,
+  height,
+  title,
+  rows,
+  series,
+  x_key="update",
+  x_label="update",
+  x_bounds=None,
+  x_step=1,
 ):
   left, top, right, bottom = x + 68, y + 30, x + width - 20, y + height - 42
   svg.append(
@@ -249,7 +261,9 @@ def panel(
     # Evaluation rows are intentionally sparse, one point every 50
     # updates. Connect them across the gaps so the chart shows the actual
     # time series. Training traces remain split at missing updates.
-    groups = [series_rows] if x_key == "target_update" else contiguous_groups(series_rows, x_key)
+    groups = (
+      [series_rows] if x_key == "target_update" else contiguous_groups(series_rows, x_key, x_step)
+    )
     for group in groups:
       points = []
       for row in group:
