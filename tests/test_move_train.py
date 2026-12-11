@@ -285,6 +285,91 @@ class TrainingTests(unittest.TestCase):
         Config(length_penalty=1.5, max_plies=800), SimpleNamespace(device="cpu")
       )
 
+  def test_opponent_pieces_normalises_by_one_team(self):
+    """对方余子按一队的开局兵力归一，和全盘余子口径同量级。"""
+    np.testing.assert_allclose(
+      rewards.four_dark_quiet_fraction(np.array([50.0, 25.0, 0.0]), "opponent-pieces", 10),
+      [1.0, 0.5, 0.0],
+    )
+    # 两队各扣对方的那一半，平均下来与全盘余子除以开局总数相同。
+    mine, theirs = 14.0, 13.0
+    both = rewards.four_dark_quiet_fraction(np.array([theirs, mine]), "opponent-pieces", 10).mean()
+    whole = rewards.four_dark_quiet_fraction(np.array([mine + theirs]), "remaining-pieces", 10)
+    np.testing.assert_allclose(both, whole)
+
+  def test_terminal_team_pieces_maps_canonical_seats_to_absolute_teams(self):
+    """canonical 把行动席转到 0，旋转保奇偶，所以靠行动席的队别就能对回绝对队别。"""
+    owner = np.full((2, 12), -1, dtype=np.int16)
+    owner[0, :3] = 0
+    owner[0, 3:5] = 2
+    owner[0, 5:9] = 1
+    owner[0, 9] = 3
+    owner[1, :4] = 0
+    owner[1, 4:6] = 2
+    owner[1, 6:8] = 3
+    state = np.zeros((2, 12), dtype=np.int32)
+    first = np.array([0, 1])
+    pieces = move_train._terminal_team_pieces(owner, state, first)
+    # 第一局行动席 0（偶队），第二局行动席 1（奇队），同一组 canonical 计数换了列。
+    np.testing.assert_array_equal(pieces, [[5, 5], [2, 6]])
+
+  def test_opponent_pieces_penalty_charges_each_seat_its_rivals(self):
+    config = Config(
+      quiet_draw_penalty=0.5,
+      quiet_draw_penalty_basis="opponent-pieces",
+      max_plies=800,
+      length_penalty_start=500,
+    )
+    finish = np.zeros((2, 12), dtype=np.int32)
+    finish[:, 2] = 400
+    rollout = move_train.Rollout()
+    environments = np.arange(2)
+    for seat in range(4):
+      rollout.add(
+        {},
+        np.zeros(2, dtype=np.int32),
+        np.arange(3),
+        environments,
+        np.full(2, seat),
+        np.zeros(2, dtype=np.int32),
+        np.zeros(2, dtype=np.float32),
+        outcome_probs=np.tile(np.array([0, 1, 0, 0], dtype=np.float32), (2, 1)),
+      )
+    # 每局两列：第 0 队剩 0.2、第 1 队剩 0.5（已归一的比例）。
+    fraction = np.array([[0.2, 0.5], [0.1, 0.4]], dtype=np.float32)
+    rollout.finish(np.array([-1, -1]), fraction, finish_plies=finish[:, 2], config=config)
+    # 0、2 席属第 0 队，扣的是第 1 队那一列；1、3 席反过来。
+    np.testing.assert_allclose(
+      rollout.quiet_draw_fraction.reshape(4, -1),
+      [[0.5, 0.4], [0.2, 0.1], [0.5, 0.4], [0.2, 0.1]],
+    )
+    np.testing.assert_allclose(
+      rollout.terminal_returns.reshape(4, -1),
+      [[-0.25, -0.2], [-0.1, -0.05], [-0.25, -0.2], [-0.1, -0.05]],
+      atol=1e-7,
+    )
+
+  def test_opponent_pieces_cap_counts_only_the_rival_seats(self):
+    cells = np.zeros((2, CELLS, 2), dtype=np.int32)
+    cells[:, :, 1] = -1
+    cells[0, :6, 1] = [0, 2, 1, 3, 1, 0]  # 对家 1 和 3 共三枚
+    cells[1, :4, 1] = [1, 1, 1, 2]  # 对家三枚
+    config = Config(quiet_draw_penalty_basis="opponent-pieces")
+    np.testing.assert_allclose(move_train._penalty_cap(config, cells, None), [3 / 50, 3 / 50])
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    for device in devices:
+      with self.subTest(device=device):
+        tensor = torch.as_tensor(cells, device=device)
+        np.testing.assert_allclose(
+          move_train._penalty_cap(config, tensor, None).cpu().numpy(), [3 / 50, 3 / 50]
+        )
+
+  def test_an_unknown_penalty_basis_is_refused(self):
+    with self.assertRaisesRegex(ValueError, "quiet-draw penalty basis must be"):
+      move_train.validate_config(
+        Config(quiet_draw_penalty_basis="material-lead"), SimpleNamespace(device="cpu")
+      )
+
   def test_quiet_penalty_cap_on_numpy_and_torch(self):
     collisions = np.array([0, 3, 10, 17], dtype=np.int32)
     pieces = np.array([100, 50, 20, 0], dtype=np.int32)

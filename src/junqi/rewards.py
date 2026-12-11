@@ -19,6 +19,10 @@ def four_dark_quiet_fraction(count, basis, collision_limit):
   """按剩余棋子数或交战缺口归一化。汇总计数得到各局比例之和。"""
   if basis == "remaining-pieces":
     return count / (SEATS * LAYOUT_SIZE)
+  if basis == "opponent-pieces":
+    # 一队的开局兵力。罚分只看对家还剩多少：送掉自己的子省不下一分，吃掉对方的才省，
+    # 所以梯度指向「去打对方」，而不是「留着或丢掉自己的」。
+    return count / (SEATS // 2 * LAYOUT_SIZE)
   if basis == "collisions":
     return count / collision_limit
   raise ValueError(f"unknown quiet-draw penalty basis: {basis}")

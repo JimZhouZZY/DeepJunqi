@@ -201,7 +201,12 @@ class Rollout:
       self.trajectories = env * SEATS + seat
       self.frame_lengths = [len(frame) for frame in environments]
     if quiet_draw_fraction is not None:
-      self.quiet_draw_fraction = quiet_draw_fraction[env]
+      # 按队计分时每席扣的是对家还剩多少，所以取与本席相反的那一列。
+      self.quiet_draw_fraction = (
+        quiet_draw_fraction[env]
+        if quiet_draw_fraction.ndim == 1
+        else quiet_draw_fraction[env, 1 - seat % 2]
+      )
       self.quiet_draw_prediction = self.outcome_probs[:, 3].copy()
       self.outcome_probs = self.outcome_probs[:, :3].copy()
     if config is not None and config.max_plies:
@@ -414,13 +419,32 @@ def _rollout_predictions(model, inputs, legal, config):
 
 
 def _penalty_cap(config, cells, collisions):
+  owner = cells[:, :, 1]
   if config.quiet_draw_penalty_basis == "remaining-pieces":
-    count = (cells[:, :, 1] >= 0).sum(axis=1)
+    count = (owner >= 0).sum(axis=1)
+  elif config.quiet_draw_penalty_basis == "opponent-pieces":
+    # canonical 观测把行动席转到 0，对家因此恒为 1 和 3。棋子归属是公开信息，
+    # 所以这个上界用的全是该席看得见的东西，辅助头预测它不会凭空多出方差。
+    count = ((owner == 1) | (owner == 3)).sum(axis=1)
   else:
     count = rewards.four_dark_collision_deficit(collisions, config.quiet_draw_collision_limit)
   return rewards.four_dark_quiet_fraction(
     count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
   )
+
+
+def _terminal_team_pieces(owner, state, first):
+  """终局两队各剩多少子，按绝对队别排成两列。
+
+  canonical 观测把行动席转到 0，同队是 0 和 2、对家是 1 和 3；旋转保奇偶，所以只要
+  知道终局行动席属于哪一队，就能把这两半对回绝对队别。
+  """
+  acting = (first - state[:, 11]) % SEATS
+  rows = np.arange(len(state))
+  pieces = np.empty((len(state), 2), dtype=np.int64)
+  pieces[rows, acting % 2] = ((owner == 0) | (owner == 2)).sum(axis=1)
+  pieces[rows, 1 - acting % 2] = ((owner == 1) | (owner == 3)).sum(axis=1)
+  return pieces
 
 
 def _finish_collection(rollout, config, state, first, plies, collisions, pieces, remaining):
@@ -449,12 +473,18 @@ def _finish_collection(rollout, config, state, first, plies, collisions, pieces,
     fraction = rewards.four_dark_quiet_fraction(
       count.astype(np.float32), config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
     )
-    quiet_fraction = fraction * quiet if config.quiet_draw_penalty else np.zeros_like(fraction)
+    # 对方余子口径下 fraction 每局两列，一队一个；其余口径两队同罚，仍是一列。
+    quiet_fraction = (
+      fraction * (quiet if fraction.ndim == 1 else quiet[:, None])
+      if config.quiet_draw_penalty
+      else np.zeros_like(fraction)
+    )
+    penalized = quiet_fraction if quiet_fraction.ndim == 1 else quiet_fraction.any(axis=1)
     stats.update(
       collisions=int(collisions.sum()),
       quiet_draws=int(quiet.sum()),
       zero_collision_quiet_draws=int(np.count_nonzero(quiet & (collisions == 0))),
-      penalized_quiet_draws=int(np.count_nonzero(quiet_fraction)),
+      penalized_quiet_draws=int(np.count_nonzero(penalized)),
     )
 
   rollout.finish(winner, quiet_fraction, finish_plies=state[:, 2], config=config)
@@ -620,6 +650,8 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
       collisions = collisions.cpu().numpy()
       if config.quiet_draw_penalty_basis == "remaining-pieces":
         pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
+      elif config.quiet_draw_penalty_basis == "opponent-pieces":
+        pieces = _terminal_team_pieces(observed["cells"][:, :, 1].cpu().numpy(), state, first)
     remaining = observed["pass_remaining"].cpu().numpy() if config.allow_pass else None
 
   stats, _, _ = _finish_collection(
@@ -668,7 +700,7 @@ def collect(
   rollout = Rollout()
   collisions = np.zeros(config.envs, dtype=np.int32) if config.reward_penalty_scale else None
   environments = np.arange(config.envs)
-  use_remaining_pieces = config.quiet_draw_penalty_basis == "remaining-pieces"
+  material_basis = config.quiet_draw_penalty_basis in ("remaining-pieces", "opponent-pieces")
   plies = 0
   actions = np.empty(config.envs, dtype=np.int32)
   model.eval()
@@ -827,8 +859,11 @@ def collect(
   if profile is not None:
     profile.mark("other")
   pieces = None
-  if collisions is not None and use_remaining_pieces:
-    pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
+  if collisions is not None and material_basis:
+    if config.quiet_draw_penalty_basis == "opponent-pieces":
+      pieces = _terminal_team_pieces(obs["cells"][:, :, 1], global_features, first)
+    else:
+      pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
   stats, winner, capped = _finish_collection(
     rollout,
     config,
@@ -1244,8 +1279,10 @@ def validate_config(config, args):
     raise ValueError("allow_pass must be a boolean")
   if config.allow_pass and (config.architecture != "ataraxos" or config.imitation_updates):
     raise ValueError("voluntary pass requires Ataraxos PPO without imitation")
-  if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces"):
-    raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
+  if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces", "opponent-pieces"):
+    raise ValueError(
+      "quiet-draw penalty basis must be collisions, remaining-pieces or opponent-pieces"
+    )
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
     raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
   if not 0 <= config.length_penalty <= 1:
@@ -1678,13 +1715,17 @@ def run_workers(args, workers, output, auxiliary=None):
     if config.allow_pass:
       stats["allow_pass"] = True
     if config.quiet_draw_penalty:
-      if config.quiet_draw_penalty_basis == "remaining-pieces":
-        quiet_count = stats["quiet_draw_remaining_pieces"]
-      else:
+      basis = config.quiet_draw_penalty_basis
+      if basis == "collisions":
         stats["quiet_draw_collision_limit"] = config.quiet_draw_collision_limit
         quiet_count = stats["quiet_draw_deficit"]
+      else:
+        quiet_count = stats["quiet_draw_remaining_pieces"]
+        # 两种按子力计的口径都记全盘余子。对方余子口径下两队各扣对方的那一半，平均
+        # 下来正好是全盘余子除以开局总数，所以这里一律按剩余棋子口径折算成每队罚分。
+        basis = "remaining-pieces"
       fraction = rewards.four_dark_quiet_fraction(
-        quiet_count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
+        quiet_count, basis, config.quiet_draw_collision_limit
       )
       stats.update(
         quiet_draw_penalty=config.quiet_draw_penalty,
