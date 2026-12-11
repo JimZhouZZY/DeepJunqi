@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import sys
+from datetime import timedelta
+from itertools import count
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch.nn import functional as F
+from torch.nn.parallel import DistributedDataParallel
 
 from . import INVENTORY, KINDS, LAYOUT_SIZE, NO_ACTION, SEATS, Batch, judge
 from .agent import (
@@ -292,8 +299,14 @@ def _warm_start_encoder(model, source):
 
 
 def train_four_dark(args):
+  distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
+  rank = int(os.environ.get("RANK", "0"))
   device = torch.device(args.device)
-  torch.manual_seed(args.seed)
+  if distributed:
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", timeout=timedelta(minutes=45))
+  torch.manual_seed(args.seed + rank)
   policy = make_policy(args.checkpoint, device, temperature=args.temperature)
   setup = None if args.setup is None else load_setup_policy(args.setup, device)
   config = dict(
@@ -304,10 +317,13 @@ def train_four_dark(args):
     heads=args.heads,
     dropout=args.dropout,
   )
+  first_round = (args.start_round or 0) + 1
   if args.initial is not None:
     model, initial = load_belief_model(args.initial, device)
     model.requires_grad_(True)
     config = initial["config"]
+    if args.start_round is None:
+      first_round = int(initial["validation"]["round"]) + 1
   elif args.warm_start_encoder:
     source = getattr(policy, "model", None)
     if not isinstance(source, AtaraxosMoveNet):
@@ -324,11 +340,28 @@ def train_four_dark(args):
   else:
     model = AtaraxosBeliefNet(**config).to(device)
   optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+  train_model = (
+    DistributedDataParallel(
+      model, device_ids=[device.index], broadcast_buffers=False, find_unused_parameters=True
+    )
+    if distributed
+    else model
+  )
+  validation_setup = (
+    load_setup_policy(args.validation_setup, device) if args.validation_setup else setup
+  )
 
-  def collect(games, seed):
+  def reduce_sum(values):
+    if not distributed:
+      return values
+    tensor = torch.tensor(values, dtype=torch.float64, device=device)
+    dist.all_reduce(tensor)
+    return tensor.tolist()
+
+  def collect(games, seed, layout_setup):
     return collect_four_dark(
       policy,
-      setup,
+      layout_setup,
       model.history_length,
       games=games,
       sample_every=args.sample_every,
@@ -349,16 +382,57 @@ def train_four_dark(args):
     return _average(values)
 
   # 验证局与训练局用不同的种子生成，每轮训练局都是新下的。
-  validation = collect(args.validation_games, args.seed)
-  rng = np.random.default_rng(args.seed)
-  for round_index in range(1, args.rounds + 1):
-    data = collect(args.games, args.seed + round_index)
+  validation_seed = [args.seed, rank, 0, 0]
+  if distributed:
+    print(
+      json.dumps({"rank": rank, "device": str(device), "phase": "collect_validation"}),
+      file=sys.stderr,
+      flush=True,
+    )
+  validation = collect(args.validation_games, validation_seed, validation_setup)
+  best_nll = math.inf
+  if rank == 0 and args.best_output is not None and args.best_output.exists():
+    previous_best = torch.load(args.best_output, map_location="cpu", weights_only=True)
+    best_nll = float(previous_best["validation"]["nll"])
+    del previous_best
+  rounds = count(first_round) if args.rounds == 0 else range(first_round, first_round + args.rounds)
+  for round_index in rounds:
+    lr = args.lr
+    if args.lr_half_life:
+      lr = max(args.min_lr, lr * 2 ** (-(round_index - 1) / args.lr_half_life))
+    for group in optimizer.param_groups:
+      group["lr"] = lr
+    rng = np.random.default_rng([args.seed, rank, round_index, 2])
+    if distributed:
+      print(
+        json.dumps({"rank": rank, "round": round_index, "phase": "collect_training"}),
+        file=sys.stderr,
+        flush=True,
+      )
+    data = collect(args.games, [args.seed, rank, round_index, 1], setup)
+    samples = len(data["labels"])
+    usable = samples
+    if distributed:
+      shared = torch.tensor(samples, device=device)
+      dist.all_reduce(shared, op=dist.ReduceOp.MIN)
+      usable = int(shared.item())
+    if distributed:
+      print(
+        json.dumps({"rank": rank, "round": round_index, "phase": "optimize", "samples": samples}),
+        file=sys.stderr,
+        flush=True,
+      )
     model.train()
     losses = []
     for _ in range(args.epochs):
-      order = rng.permutation(len(data["labels"]))
+      order = rng.permutation(samples)[:usable]
       for begin in range(0, len(order), args.batch_size):
-        stats = score_four_dark(model, data, order[begin : begin + args.batch_size], device)
+        stats = score_four_dark(train_model, data, order[begin : begin + args.batch_size], device)
+        if distributed:
+          active = torch.tensor(int(stats is not None), device=device)
+          dist.all_reduce(active, op=dist.ReduceOp.MIN)
+          if not active.item():
+            raise RuntimeError("a distributed training minibatch has no ambiguous pieces")
         if stats is None:
           continue
         optimizer.zero_grad(set_to_none=True)
@@ -368,27 +442,49 @@ def train_four_dark(args):
         losses.append([stats[0].item(), stats[3]])
     model.eval()
     (nll, inventory, accuracy), labels = evaluate(validation)
+    nll_sum, inventory_sum, accuracy_sum, labels, samples, used, train_sum, train_labels = (
+      reduce_sum(
+        [
+          nll * labels,
+          inventory * labels,
+          accuracy * labels,
+          labels,
+          samples,
+          usable,
+          sum(loss * count for loss, count in losses),
+          sum(count for _, count in losses),
+        ]
+      )
+    )
     report = {
       "round": round_index,
-      "samples": len(data["labels"]),
-      "train_nll": float(_average(losses)[0][0]) if losses else None,
-      "nll": float(nll),
-      "inventory_nll": float(inventory),
-      "accuracy": float(accuracy),
-      "ambiguous_labels": labels,
+      "lr": lr,
+      "samples": int(samples),
+      "used_samples": int(used),
+      "train_nll": train_sum / train_labels if train_labels else None,
+      "nll": float(nll_sum / labels),
+      "inventory_nll": float(inventory_sum / labels),
+      "accuracy": float(accuracy_sum / labels),
+      "ambiguous_labels": int(labels),
     }
+    if rank != 0:
+      continue
+    checkpoint = {
+      "format": FOUR_DARK_BELIEF_FORMAT,
+      "config": config,
+      "model": model.state_dict(),
+      "move_checkpoint": str(args.checkpoint),
+      "setup": None if args.setup is None else str(args.setup),
+      "validation": report,
+    }
+    atomic_save(checkpoint, args.output)
+    report["saved_best"] = args.best_output is not None and report["nll"] < best_nll
+    if report["saved_best"]:
+      atomic_save(checkpoint, args.best_output)
+      best_nll = report["nll"]
     print(json.dumps(report), flush=True)
-    atomic_save(
-      {
-        "format": FOUR_DARK_BELIEF_FORMAT,
-        "config": config,
-        "model": model.state_dict(),
-        "move_checkpoint": str(args.checkpoint),
-        "setup": None if args.setup is None else str(args.setup),
-        "validation": report,
-      },
-      args.output,
-    )
+  if distributed:
+    dist.destroy_process_group()
 
 
 def _two_dark_main(argv):
@@ -420,6 +516,7 @@ def _four_dark_main(argv):
   parser.add_argument("--checkpoint", required=True, help="生成对局的行棋权重或内置策略名")
   parser.add_argument("--output", type=Path, required=True)
   parser.add_argument("--setup", type=Path, help="四席共用的布阵策略或阵型池，默认随机合法阵型")
+  parser.add_argument("--validation-setup", type=Path, help="验证专用阵型池")
   parser.add_argument("--initial", type=Path, help="从已有信念权重继续训练，沿用其网络配置")
   parser.add_argument(
     "--warm-start-encoder", action="store_true", help="编码器沿用行棋网络的结构与权重"
@@ -427,13 +524,19 @@ def _four_dark_main(argv):
   parser.add_argument("--device", default="cpu")
   parser.add_argument("--temperature", type=float, default=1.0, help="对局中行棋采样的温度")
   parser.add_argument("--allow-pass", action="store_true")
-  parser.add_argument("--rounds", type=int, default=1, help="每轮重新下一批对局再训练")
+  parser.add_argument("--rounds", type=int, default=1, help="每轮重新生成对局，0 为持续训练")
   parser.add_argument("--games", type=int, default=64, help="每轮的对局数")
   parser.add_argument("--validation-games", type=int, default=16)
   parser.add_argument("--sample-every", type=int, default=4, help="取样席每隔几次决策取一个样本")
   parser.add_argument("--epochs", type=int, default=1)
   parser.add_argument("--batch-size", type=int, default=64)
   parser.add_argument("--lr", type=float, default=1e-4)
+  parser.add_argument(
+    "--lr-half-life", type=float, default=0, help="学习率减半所需轮数，0 表示关闭"
+  )
+  parser.add_argument("--min-lr", type=float, default=0)
+  parser.add_argument("--start-round", type=int, help="已完成的轮数，下一轮以此为种子偏移")
+  parser.add_argument("--best-output", type=Path, help="单独保存验证 NLL 最低的权重")
   parser.add_argument("--width", type=int, default=384)
   parser.add_argument("--depth", type=int, default=6)
   parser.add_argument("--decoder-depth", type=int, default=4)
@@ -443,17 +546,24 @@ def _four_dark_main(argv):
   parser.add_argument("--seed", type=int, default=1729)
   args = parser.parse_args(argv)
   positive = (
-    args.rounds,
     args.games,
     args.validation_games,
     args.sample_every,
     args.epochs,
     args.batch_size,
   )
-  if min(positive) < 1 or args.lr <= 0:
-    parser.error("require positive rounds, games, sampling stride, epochs, batch size and lr")
+  if args.rounds < 0 or min(positive) < 1 or args.lr <= 0:
+    parser.error("rounds must be nonnegative; other training sizes and lr must be positive")
   if args.initial is not None and args.warm_start_encoder:
     parser.error("--initial already fixes the encoder; drop --warm-start-encoder")
+  if not all(math.isfinite(x) for x in (args.lr, args.lr_half_life, args.min_lr)):
+    parser.error("learning-rate settings must be finite")
+  if args.lr_half_life < 0 or not 0 <= args.min_lr <= args.lr:
+    parser.error("invalid learning-rate decay settings")
+  if args.start_round is not None and args.start_round < 0:
+    parser.error("--start-round must be nonnegative")
+  if args.best_output and args.best_output.resolve() == args.output.resolve():
+    parser.error("--best-output must differ from --output")
   if args.output.exists():
     parser.error("--output would overwrite an existing file")
   try:

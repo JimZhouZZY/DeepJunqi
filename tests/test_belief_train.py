@@ -268,3 +268,74 @@ def test_collected_labels_agree_with_masks_and_the_entry_trains_a_loadable_model
   winner, _ = play_game(policy, UniformPolicy(), layout_seed=5, move_seed=6, allow_pass=True)
   summary = policy.summary()
   assert winner in (-1, 0, 1) and summary["searched"] > 0 and summary["no_world"] == 0
+
+
+def test_the_best_output_keeps_the_round_with_the_lowest_validation_nll(tmp_path):
+  """`--best-output` 只在验证 NLL 创新低时写盘，所以它留的是过拟合之前那一份。
+
+  `--output` 那份是最新一轮，训久了会比它差；两者分开，才能放心让训练多跑几轮确认
+  已经过了最低点，而不必掐着秒表停。
+  """
+  latest = Path(tmp_path) / "latest.pt"
+  best = Path(tmp_path) / "best.pt"
+  output = io.StringIO()
+  with contextlib.redirect_stdout(output):
+    main(
+      ["--checkpoint", "random", "--output", str(latest), "--best-output", str(best)]
+      + ["--games", "4", "--validation-games", "2", "--history", "8", "--batch-size", "16"]
+      + ["--rounds", "4", "--width", "32", "--depth", "1", "--decoder-depth", "1"]
+      + ["--heads", "2"]
+    )
+  reports = [json.loads(line) for line in output.getvalue().splitlines()]
+  assert [report["round"] for report in reports] == [1, 2, 3, 4]
+  # 第一轮一定创新低（此前没有基准），之后只有更低才写。
+  assert reports[0]["saved_best"]
+  improving = [report for report in reports if report["saved_best"]]
+  assert [report["nll"] for report in improving] == sorted(
+    (report["nll"] for report in improving), reverse=True
+  )
+  lowest = min(reports, key=lambda report: report["nll"])
+  assert improving[-1]["round"] == lowest["round"]
+  assert load_belief_model(best)[1]["validation"]["round"] == lowest["round"]
+  assert load_belief_model(latest)[1]["validation"]["round"] == 4
+
+
+def test_the_best_output_remembers_the_bar_across_a_restart(tmp_path):
+  """重启不能把门槛清零：读回已有的 best，拿它的 NLL 当起点。
+
+  否则每次重启第一轮都会「创新低」，把更好的那一份覆盖掉。
+  """
+  best = Path(tmp_path) / "best.pt"
+  options = ["--games", "4", "--validation-games", "2", "--history", "8", "--batch-size", "16"]
+  shape = ["--width", "32", "--depth", "1", "--decoder-depth", "1", "--heads", "2"]
+  with contextlib.redirect_stdout(io.StringIO()):
+    main(
+      ["--checkpoint", "random", "--output", str(Path(tmp_path) / "a.pt")]
+      + ["--best-output", str(best), "--rounds", "2", *options, *shape]
+    )
+  bar = load_belief_model(best)[1]["validation"]["nll"]
+
+  output = io.StringIO()
+  with contextlib.redirect_stdout(output):
+    main(
+      ["--checkpoint", "random", "--output", str(Path(tmp_path) / "b.pt")]
+      + ["--best-output", str(best), "--rounds", "2", "--seed", "99", *options, *shape]
+    )
+  reports = [json.loads(line) for line in output.getvalue().splitlines()]
+  for report in reports:
+    assert report["saved_best"] == (report["nll"] < bar)
+  assert load_belief_model(best)[1]["validation"]["nll"] <= bar
+
+
+def test_the_learning_rate_halves_on_schedule_and_stops_at_the_floor(tmp_path):
+  output = io.StringIO()
+  with contextlib.redirect_stdout(output):
+    main(
+      ["--checkpoint", "random", "--output", str(Path(tmp_path) / "lr.pt")]
+      + ["--games", "2", "--validation-games", "2", "--history", "8", "--batch-size", "16"]
+      + ["--rounds", "3", "--lr", "0.004", "--lr-half-life", "1", "--min-lr", "0.002"]
+      + ["--width", "32", "--depth", "1", "--decoder-depth", "1", "--heads", "2"]
+    )
+  rates = [json.loads(line)["lr"] for line in output.getvalue().splitlines()]
+  # 半衰期 1 轮：0.004 → 0.002 → 撞上地板，不再往下。
+  assert rates == [0.004, 0.002, 0.002]
