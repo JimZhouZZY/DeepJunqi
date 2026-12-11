@@ -101,6 +101,8 @@ class Config:
   max_plies: int = 0
   length_penalty_start: int = 500
   length_penalty: float = 0.0
+  opening_plies: int = 0
+  opening_weight: float = 1.0
   allow_pass: bool = False
 
   @property
@@ -1040,6 +1042,28 @@ def _widen_legal(legal, width):
   return legal if legal.shape[1] == width else F.pad(legal, (0, width - legal.shape[1]), value=-1)
 
 
+def _supervision_mean(logprobs, replay_obs, config):
+  """复盘决策的加权平均：开局那几手权重 `opening_weight`，其余为一。
+
+  人类开局高度程式化，所以那一段的每条样本梯度彼此同向、相加；中残局局面各不相同，
+  一批之内互相抵消。实测开局 ‖∇CE‖ 是全池的两到三倍，而它只占一成的决策，所以把
+  权重挪过去就是把监督放到它最有力的地方。
+
+  按权重和归一而不是直接取均值：`opening_weight` 为一时与普通均值逐位相同，λ 的含义
+  也就不随权重改变——调的是监督落在哪里，不是监督的总量。
+  """
+  if not config.opening_plies or config.opening_weight == 1.0:
+    return logprobs.mean()
+  # 手数在观测里，不必让复盘批额外带一列。
+  plies = replay_obs["global"][:, 2]
+  weights = torch.where(
+    plies < config.opening_plies,
+    logprobs.new_tensor(config.opening_weight),
+    logprobs.new_tensor(1.0),
+  )
+  return (weights * logprobs).sum() / weights.sum()
+
+
 def merge_supervision(obs, legal, extra):
   """把辅助样本拼进同一次前向。DDP 下一次反向只允许一次前向，故不另起一批。"""
   extra_obs, extra_legal = extra
@@ -1199,7 +1223,7 @@ def optimize(
       supervision = selected.new_zeros(())
       if replay_logits is not None:
         chosen = F.log_softmax(replay_logits, dim=-1).gather(1, replay_chosen[:, None])
-        supervision = -chosen.squeeze(1).mean()
+        supervision = -_supervision_mean(chosen.squeeze(1), replay_obs, config)
         loss = loss + replay_weight * supervision
       if not torch.isfinite(loss):
         raise FloatingPointError("nonfinite loss")
@@ -1285,6 +1309,13 @@ def validate_config(config, args):
     )
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
     raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
+  if config.opening_weight < 1:
+    raise ValueError("opening weight must be at least 1")
+  if config.opening_plies < 0:
+    raise ValueError("opening plies cannot be negative")
+  # 两个旋钮缺一个，加权就悄悄失效；报错比让它静默无效好查。
+  if (config.opening_weight != 1.0) != bool(config.opening_plies):
+    raise ValueError("opening weighting needs both --opening-plies and --opening-weight")
   if not 0 <= config.length_penalty <= 1:
     raise ValueError("length penalty must be in [0, 1]")
   # 不带 --max-plies 时没有斜坡，罚分一次也不会被扣；静默失效的开关比报错更难查。
@@ -1714,6 +1745,10 @@ def run_workers(args, workers, output, auxiliary=None):
         stats["length_penalty"] = config.length_penalty
     if config.allow_pass:
       stats["allow_pass"] = True
+    if config.opening_plies and config.opening_weight != 1.0:
+      # 加权之后 replay_loss 是按权重平均的，会比未加权低一截：那是口径变了，不是学会了。
+      stats["opening_plies"] = config.opening_plies
+      stats["opening_weight"] = config.opening_weight
     if config.quiet_draw_penalty:
       basis = config.quiet_draw_penalty_basis
       if basis == "collisions":

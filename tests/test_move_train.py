@@ -285,6 +285,38 @@ class TrainingTests(unittest.TestCase):
         Config(length_penalty=1.5, max_plies=800), SimpleNamespace(device="cpu")
       )
 
+  def test_opening_weighting_reduces_to_a_plain_mean_when_it_is_off(self):
+    logprobs = torch.tensor([-0.5, -1.5, -2.5, -3.5])
+    obs = {"global": torch.tensor([[0, 0, 3], [0, 0, 9], [0, 0, 40], [0, 0, 300]])}
+    for config in (Config(), Config(opening_plies=20), Config(opening_weight=1.0)):
+      with self.subTest(plies=config.opening_plies, weight=config.opening_weight):
+        self.assertAlmostEqual(
+          float(move_train._supervision_mean(logprobs, obs, config)), float(logprobs.mean())
+        )
+
+  def test_opening_weighting_charges_the_first_plies_more(self):
+    logprobs = torch.tensor([-0.5, -1.5, -2.5, -3.5])
+    obs = {"global": torch.tensor([[0, 0, 3], [0, 0, 19], [0, 0, 20], [0, 0, 300]])}
+    config = Config(opening_plies=20, opening_weight=4.0)
+    # 手数 3 和 19 在开局里，20 已经不是；权重 4、4、1、1，和为 10。
+    expected = (4 * -0.5 + 4 * -1.5 + -2.5 + -3.5) / 10
+    self.assertAlmostEqual(
+      float(move_train._supervision_mean(logprobs, obs, config)), expected, places=6
+    )
+    # 归一让加权平均留在被加权样本的区间内，λ 的含义因此不随权重漂移。
+    self.assertGreater(expected, float(logprobs.min()))
+    self.assertLess(expected, float(logprobs.max()))
+
+  def test_opening_weighting_needs_both_knobs(self):
+    for config in (Config(opening_weight=4.0), Config(opening_plies=20, opening_weight=1.0)):
+      with self.subTest(plies=config.opening_plies, weight=config.opening_weight):
+        with self.assertRaisesRegex(ValueError, "opening weighting needs both"):
+          move_train.validate_config(config, SimpleNamespace(device="cpu"))
+    with self.assertRaisesRegex(ValueError, "opening weight must be at least 1"):
+      move_train.validate_config(
+        Config(opening_plies=20, opening_weight=0.5), SimpleNamespace(device="cpu")
+      )
+
   def test_opponent_pieces_normalises_by_one_team(self):
     """对方余子按一队的开局兵力归一，和全盘余子口径同量级。"""
     np.testing.assert_allclose(
