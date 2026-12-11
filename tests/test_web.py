@@ -9,7 +9,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -1247,6 +1247,52 @@ class ExternalTests(unittest.TestCase):
           self.assertEqual(self.app.update(game_id, "move", report), state)
     self.assertEqual(outcomes, set(Outcome))
     self.assertGreaterEqual(flag_events, 2)
+
+
+class BeliefSearchTests(unittest.TestCase):
+  """--belief 只改搜索采样隐藏阵型的方式，行棋权重与其余入口都不变。"""
+
+  def run_main(self, argv):
+    import utils.web as web
+
+    added = []
+    workbench = MagicMock()
+    workbench.config = {"models": []}
+    workbench.add_model.side_effect = lambda *a, **kw: added.append((a, kw))
+    with (
+      patch.object(web, "Workbench", return_value=workbench),
+      patch.object(web, "ThreadingHTTPServer") as server,
+      patch("sys.argv", ["utils.web", *argv]),
+    ):
+      server.return_value.__enter__.return_value.serve_forever.side_effect = KeyboardInterrupt
+      web.main()
+    return added
+
+  def test_belief_without_search_is_rejected(self):
+    with self.assertRaises(SystemExit):
+      self.run_main(["--belief", "belief.pt"])
+
+  def test_belief_reaches_every_search_model_and_shows_in_the_label(self):
+    from junqi.search import BeliefSampler
+
+    sampler = object()
+    with patch.object(BeliefSampler, "load", return_value=sampler) as load:
+      added = self.run_main(
+        ["--search-model", "a.pt", "--search-model", "b.pt", "--belief", "belief.pt"]
+      )
+    load.assert_called_once()
+    self.assertEqual(load.call_args.args[0], Path("belief.pt"))
+    self.assertEqual([args[2] for args, _ in added], [Path("a.pt"), Path("b.pt")])
+    for (_, label, checkpoint), options in added:
+      self.assertTrue(label.startswith(f"{checkpoint.name} · 搜索 "), label)
+      self.assertIn("信念", label)
+      self.assertIs(options["search"]["belief"], sampler)
+
+  def test_search_without_belief_samples_by_rule(self):
+    added = self.run_main(["--search-model", "a.pt"])
+    (_, label, _), options = added[0]
+    self.assertNotIn("信念", label)
+    self.assertIsNone(options["search"]["belief"])
 
 
 if __name__ == "__main__":

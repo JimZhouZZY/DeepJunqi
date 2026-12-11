@@ -198,6 +198,12 @@ def main():
   parser.add_argument("--search-depth", type=int, default=8)
   parser.add_argument("--search-candidates", type=int, default=8)
   parser.add_argument("--search-network-kl", type=float, default=0.05)
+  parser.add_argument(
+    "--belief",
+    type=Path,
+    metavar="PATH",
+    help="搜索采样隐藏阵型用的信念网络权重；不传则在规则约束下近似均匀采样",
+  )
   parser.add_argument("--layouts", type=Path, help="human layout pool or deployment checkpoint")
   parser.add_argument(
     "--scenario",
@@ -222,6 +228,9 @@ def main():
   args = parser.parse_args()
   if args.threads < 1 or not 0 <= args.port <= 65535:
     parser.error("threads must be positive and port must be between 0 and 65535")
+  # 信念网络只在搜索里采样隐藏阵型，没有 --search-model 时它一次也不会被调用。
+  if args.belief is not None and not args.search_model:
+    parser.error("--belief 只作用于搜索，请同时传入 --search-model")
 
   try:
     if args.layouts and args.layouts.suffix.lower() != ".json":
@@ -250,17 +259,23 @@ def main():
         parser.error("--model 使用 four-dark-v1=路径 或 two-dark-v1=路径")
       checkpoint = Path(path)
       app.add_model(ruleset, checkpoint.name, checkpoint)
+    belief = None
+    if args.belief is not None:
+      from junqi.search import BeliefSampler
+
+      belief = BeliefSampler.load(args.belief, args.device, precision=args.precision)
     for path in args.search_model:
       checkpoint = Path(path)
       label = (
         f"{checkpoint.name} · 搜索 {args.search_rollouts}×{args.search_depth}"
-        f" β={args.search_network_kl:g}"
+        f" β={args.search_network_kl:g}{' · 信念' if belief is not None else ''}"
       )
       options = {
         "rollouts": args.search_rollouts,
         "depth": args.search_depth,
         "max_candidates": args.search_candidates,
         "network_kl": args.search_network_kl,
+        "belief": belief,
       }
       app.add_model(RULESET, label, checkpoint, search=options)
     # 启动时指定的四暗模型优先列入默认对阵。

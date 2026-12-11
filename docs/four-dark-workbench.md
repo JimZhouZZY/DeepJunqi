@@ -26,10 +26,16 @@ python -m utils.web
 python -m utils.web --model "four-dark-v1=runs/checkpoint_6860.pt" --model "two-dark-v1=runs/checkpoint-update-8701-fp16.pt"
 ```
 
-`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 3 秒。在 A100 等原生支持 BF16 的 GPU 上加 `--device cuda --precision bf16`，四暗的 Ataraxos 权重及其搜索改用 BF16 自动混合精度前向。
+`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 2.7 秒。
+
+`--belief 路径` 让搜索改用信念网络逐枚采样隐藏阵型，不传时按规则约束近似均匀采样。它作用于全部 `--search-model`，模型标签末尾标出「· 信念」；没有 `--search-model` 时信念网络一次也不会被调用，所以单独传 `--belief` 会报错。信念权重由 `junqi.belief_train` 产出，格式为 `four-dark-belief-v1`。采样本身要逐枚过一次网络，CPU 上同样的 64×8 从 2.7 秒升到约 4.2 秒；每步实际采样的世界数是 `min(16, 模拟次数 ÷ 候选数)`，所以提高 `--search-rollouts` 才会让信念多采几个世界。在 A100 等原生支持 BF16 的 GPU 上加 `--device cuda --precision bf16`，四暗的 Ataraxos 权重及其搜索改用 BF16 自动混合精度前向。
 
 ```sh
 python -m utils.web --search-model runs/web-models/eit-obs256/eit-9504.pt
+```
+
+```sh
+python -m utils.web --search-model runs/web-models/eit-rules-v2/eit-11852-latest.pt --belief runs/four-dark-belief-v2-20261209/belief-best.pt
 ```
 
 本机没有 GPU 时，可以让 Titan 负责推理。`utils/titan/workbench.sh` 把当前提交同步到 Titan 的 `runs/workbench/`，在那里构建原生扩展，挑选利用率最低的 GPU 启动服务，并把端口转发到本机。参数原样传给 `utils.web`，其中的路径按 Titan 上的位置填写，相对路径以 `runs/workbench/` 为基准。棋局会话保存在 Titan 的服务进程中，按 Ctrl-C 同时结束转发和远端服务。在与其他评测共用的 TITAN Xp 上，64×8 的一次搜索约 0.5 秒。端口、主机和远端目录可用脚本开头列出的环境变量调整。
