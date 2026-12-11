@@ -48,7 +48,7 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py · 训练与监控"]
+    ops["adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>elo.py · 等级分<br/>monitor.py / titan/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
@@ -297,4 +297,3 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 四暗 | [Titan 训练基线](docs/four-dark-titan-baseline.md) | 环境、短跑与断点恢复 |
 | 四暗 | [Titan 四卡图网络训练](docs/four-dark-titan-graph-policy.md) | 自博弈、布阵与推理实验 |
 | 四暗 | [Titan Ataraxos 训练](docs/four-dark-titan-ataraxos.md) | Transformer、人类阵型、持续训练与评测交接 |
-| 四暗 | [复盘策略监督实验](docs/four-dark-replay-supervision.md) | 对局切分、监督强度扫描、吻合率与实战强度对照 |

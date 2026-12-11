@@ -41,9 +41,17 @@ from junqi.agent import (
 from junqi.judge import PIECE_TO_KIND, two_dark
 from junqi.search import InformationTrace, SearchPolicy, information_state
 from utils import PROJECT_ROOT
-from utils.import_layouts import decode_jql
-from utils.import_replays import decode_jgs, scenario_record
 from utils.replay import annotations
+
+# 阵型与复盘的解析绑定具体的对局平台文件格式，留在本机而不进版本库。缺了只停掉这两个
+# 导入入口，工作台的其余部分照常工作。
+try:
+  from utils.import_layouts import decode_jql
+  from utils.import_replays import decode_jgs, scenario_record
+except ImportError:
+  decode_jql = decode_jgs = scenario_record = None
+
+_NO_IMPORTER = "这份构建不带阵型与复盘的解析，无法导入。"
 
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")
 _MAX_SESSIONS = 64
@@ -100,7 +108,7 @@ class Decision:
   search: dict | None = None
 
 
-# 采样世界按 四国军棋的规则重放，与本项目新局的默认规则一致。
+# 采样世界按四国军棋的规则重放，与本项目新局的默认规则一致。
 _EXTERNAL_RULES = {
   "immediate_no_move_elimination": True,
   "last_flag_draw": False,
@@ -287,11 +295,13 @@ class Scenario:
 
 
 def load_scenarios(paths):
-  """读取裁判棋谱 JSON，或直接读取 四国军棋的 JGS 复盘。"""
+  """读取裁判棋谱 JSON，或直接读取外部对局的复盘文件。"""
   scenarios = []
   for path in paths:
     try:
       if path.suffix.lower() == ".jgs":
+        if decode_jgs is None:
+          raise ValueError(_NO_IMPORTER)
         records = [scenario_record(decode_jgs(path.read_bytes()), path.stem)]
       else:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -1781,24 +1791,28 @@ class Workbench:
       return {"layout": self.opening_layout(np.random.default_rng(), seat).tolist()}
     encoded = data["jql"]
     if not isinstance(encoded, str):
-      raise RequestError("请选择有效的 四国军棋 JQL 阵型文件。")
+      raise RequestError("请选择有效的阵型文件。")
     direction = data.get("direction", -1)
     if direction not in (-1, 1):
       raise RequestError("请选择有效的行棋顺序。")
+    if decode_jql is None:
+      raise RequestError(_NO_IMPORTER)
     try:
-      # 逆时针对局与 平台座次一致，阵型要按棋手的左右手摆放；顺时针对局是它的镜像。
+      # 逆时针对局按棋手的左右手摆放阵型；顺时针对局是它的镜像。
       layout = decode_jql(b64decode(encoded, validate=True), mirror=direction == -1)
       return {"layout": list(layout)}
     except ValueError as error:
       raise RequestError("JQL 格式或布阵无效，请检查棋子数量和位置。") from error
 
   def import_replay(self, data):
-    """把上传的 平台 JGS 复盘加入「局面复盘」，同一份复盘重复上传时沿用已有条目。"""
+    """把上传的复盘加入「局面复盘」，同一份复盘重复上传时沿用已有条目。"""
     name, encoded = data.get("name"), data.get("jgs")
     if not isinstance(name, str) or not name.strip() or len(name) > 255:
-      raise RequestError("请选择 四国军棋的 JGS 复盘文件。")
+      raise RequestError("请选择外部对局的复盘文件。")
     if not isinstance(encoded, str):
-      raise RequestError("请选择 四国军棋的 JGS 复盘文件。")
+      raise RequestError("请选择外部对局的复盘文件。")
+    if decode_jgs is None:
+      raise RequestError(_NO_IMPORTER)
     try:
       replay = decode_jgs(b64decode(encoded, validate=True))
     except ValueError as error:

@@ -70,7 +70,7 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 
 ## 人类阵型下的行棋训练
 
-后续行棋训练从用户提供的 四国军棋阵型库抽取开局，每席独立抽样。训练使用 `--setup-policy` 指向训练集 JSON，并令 `--random-setup-fraction 0`，所有席位均从阵型库采样。评测使用 `--shared-setup` 指向留出集 JSON，每对换边赛保留完全相同的四席阵型和先手。布阵 Transformer 已实现并验收，可在后续需要学习阵型时恢复使用。
+后续行棋训练从用户提供的阵型库抽取开局，每席独立抽样。训练使用 `--setup-policy` 指向训练集 JSON，并令 `--random-setup-fraction 0`，所有席位均从阵型库采样。评测使用 `--shared-setup` 指向留出集 JSON，每对换边赛保留完全相同的四席阵型和先手。布阵 Transformer 已实现并验收，可在后续需要学习阵型时恢复使用。
 
 压缩包中 11,146 份 `.jql` 通过合法性检查。首批选取标有「双明四暗专用」的 3,832 份，去除完全重复后保留 2,923 个有方向的阵型。左右镜像会交换上手侧和下手侧，因此原档中的两个方向各自保留，每席直接从原始方向均匀抽取。切分时用种子 `2026111398` 将互为镜像的两条记录放在同一侧，防止训练集与留出集互相泄漏。训练集有 2,624 个阵型，留出集有 299 个。不同组仍可能是同一阵型系列的变体。[JQL 字节格式](https://www.10100.com/article/146902045)
 
@@ -83,17 +83,6 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 
 在人类阵型评测中，续跑末尾对 `railguard` 的无交战折返率为 12.1%，首轮 PPO 检查点为 3.6%。对 `railguard` 的胜局由 47 局降为 31 局，失利减少主要伴随和棋增加。
 
-```sh
-HUMAN="$RUN/human-layouts"
-"$PYTHON" -m utils.import_layouts "$EXTRACTED_JQL_DIRECTORY" --archive "$SOURCE_ARCHIVE" \
-  --train-output "$HUMAN/train.json" --holdout-output "$HUMAN/holdout.json" \
-  --report "$HUMAN/import-report.json" --seed 2026111398
-
-CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
-  --candidate "$RUN/move-continuation/latest.pt" --opponent "$BASE/move.pt" \
-  --shared-setup "$HUMAN/holdout.json" --device cuda --pairs 64 --batch-size 64 \
-  --seed 2026111399 --diagnostics --output "$RUN/eval-human-recheck.json"
-```
 
 ## 四卡持续训练与交接
 
@@ -106,7 +95,7 @@ CUDA_VISIBLE_DEVICES=0 "$PYTHON" -m junqi.arena \
 - `trainer/latest.pt` 每 8 次更新原子保存，包括模型、优化器和四个进程的随机状态。异常退出后，日志中超出断点的更新会在恢复时回滚。
 - `trainer/checkpoint_*.pt` 每 32 次更新保存纯权重快照，可评测或热启动。每次成功评测后，评测器保留最近 12 份以及近 7 个上海自然日每天最新的一份，回收更旧的纯权重文件。评测结果及 `latest.pt` 不参与轮换。需要长期保留的快照可单独复制到运行目录的其他位置。
 - 这次实验每半小时评测一次。第 11072 次更新的快照是当前主对手，1504 延续历史对照。两者固定在 `inputs/reference-11072.pt` 和 `inputs/reference-1504.pt`，独立于训练快照轮换。每个对手跑 64 对（128 局），种子为 `2026111399`。每对从人类留出阵型池抽取四席原始方向的阵型，固定阵型与先手，只交换双方模型。当时的报告记录胜和负、得分的配对 95% 区间、静默判和与候选模型的无交战折返。
-- 日常评测在第 4 张卡上与训练并行，完整报告原子写入 `trainer/eval/panel-11072-1504/`。旧面板的结果保存在 `trainer/eval/panel-1504-continuation/`、`trainer/eval/panel-1504/` 和 `trainer/eval/` 根目录，可按共同对手对照。现行 `eval.sh` 的版本见 [Titan 评测脚本](../utils/titan/human_eval.sh)。
+- 日常评测在第 4 张卡上与训练并行，完整报告原子写入 `trainer/eval/panel-11072-1504/`。旧面板的结果保存在 `trainer/eval/panel-1504-continuation/`、`trainer/eval/panel-1504/` 和 `trainer/eval/` 根目录，可按共同对手对照。评测脚本随运行目录一起放在训练机上。
 
 ```sh
 RUN="runs/titan-human-long-20261113"

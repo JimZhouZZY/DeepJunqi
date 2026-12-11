@@ -2,7 +2,6 @@
 
 import json
 import unittest
-from base64 import b64encode
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO

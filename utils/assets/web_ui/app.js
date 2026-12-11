@@ -1590,7 +1590,7 @@ async function startFourDark() {
     try {
       const body = { seat };
       if (file) {
-        if (file.size !== 50) throw new Error("四国军棋阵型文件应为 50 字节。");
+        if (file.size !== 50) throw new Error("阵型文件应为 50 字节。");
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (formationRequest !== token) return;
         body.jql = btoa(String.fromCharCode(...bytes));
@@ -1687,7 +1687,7 @@ async function startFourDark() {
     schedule();
   }
 
-  // 上传 四国军棋的 JGS 复盘，服务端按裁判规则逐手核对后加入棋谱列表。
+  // 上传外部对局的复盘文件，服务端按裁判规则逐手核对后加入棋谱列表。
   async function importReplay(file) {
     const status = el("replay-status");
     const button = el("import-replay");

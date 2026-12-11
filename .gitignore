@@ -22,3 +22,21 @@ __pycache__/
 *.ckpt
 *.onnx
 *.npz
+
+# 本机的数据管线与部署脚本，不进版本库：
+# 它们绑定具体的复盘数据、存储路径和集群，别处用不上。
+/utils/import_layouts.py
+/utils/import_replays.py
+/utils/replay_agreement.py
+/utils/replay_supervision.py
+/utils/eit/
+/utils/titan/
+/tests/test_human_layouts.py
+/tests/test_import_replays.py
+/tests/test_replay_agreement.py
+/tests/test_replay_supervision.py
+/tests/test_deploy_replays.py
+/tests/test_eit_migrate.py
+/tests/test_eit_preflight.py
+/tests/test_eit_watch.py
+/docs/four-dark-replay-supervision.md
