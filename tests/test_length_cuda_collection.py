@@ -54,6 +54,53 @@ class ScriptedBatch:
     assert self.read_ticks[-1] == self.tick
 
 
+class MaterialBatch(ScriptedBatch):
+  """每一手让行动席看到一组写死的棋种，用来核对 GPU 采样路径的逐步子力跟踪。
+
+  四个 canonical 归属轮流占格，这样没有席位会被当成退场而被清零；棋种只填在本席那些
+  格子上，跟真实观测一样——每席只看得见自己的。
+  """
+
+  def __init__(self, kinds_by_ply, terminal_ply):
+    super().__init__([terminal_ply], [0], [0])
+    self.kinds_by_ply = kinds_by_ply
+    self.observation["cells"][:, 2:62, 1] = torch.arange(60, dtype=torch.int16) % SEATS
+
+  def read(self):
+    cells = self.observation["cells"]
+    cells[:, :, 2] = -1
+    for index, kind in enumerate(self.kinds_by_ply[min(self.tick, len(self.kinds_by_ply) - 1)]):
+      cells[0, 2 + SEATS * index, 2] = kind
+    return super().read()
+
+
+def test_cuda_collection_tracks_each_seats_material_as_its_turn_comes(monkeypatch):
+  # 棋种下标：1 排长 2 分、5 旅长 6 分、8 司令 9 分。席 1 在第 5 手丢掉旅长换成排长。
+  batch = MaterialBatch([[8], [5], [8], [5], [8], [1], [8], [5], [8]], terminal_ply=8)
+  monkeypatch.setattr(move_train, "CudaBatch", lambda *args, **kwargs: batch)
+  config = move_train.Config(
+    envs=1,
+    architecture="ataraxos",
+    greedy_fraction=0,
+    quiet_draw_penalty=0.5,
+    quiet_draw_penalty_basis="remaining-pieces",
+    max_plies=800,
+    length_penalty_start=500,
+    terminal_material=1.0,
+  )
+  setup = SimpleNamespace(
+    sample_layouts=lambda rng, count: np.zeros((count, SEATS, LAYOUT_SIZE), dtype=np.uint8)
+  )
+
+  rollout, _stats = move_train.collect_gpu(
+    ZeroPolicy(), config, np.random.default_rng(12), torch.device("cpu"), None, setup
+  )
+
+  # 开局每席记 114，轮到谁才换成实测值，所以前几手两队差得很开。席 1 第 5 手丢了 4 分，
+  # 第 4 手的 +6 到第 5 手就掉成 -10，差额正是那 4 分乘以两队各记一次。
+  np.testing.assert_allclose(rollout.material, [-105, -3, -102, -6, 6, -10, 10, -10])
+
+
 class ZeroPolicy(torch.nn.Module):
   def forward(
     self, observation, legal, *, return_quiet_draw_value=False, return_outcome_logits=False
