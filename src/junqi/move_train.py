@@ -1818,6 +1818,9 @@ def run_workers(args, workers, output, auxiliary=None):
         stats["length_penalty"] = config.length_penalty
     if config.allow_pass:
       stats["allow_pass"] = True
+    if config.terminal_material:
+      # 口径都记在这一行里，事后翻日志才认得出哪一段跑的是哪套奖励。
+      stats["terminal_material"] = config.terminal_material
     if config.opening_plies and config.opening_weight != 1.0:
       # 加权之后 replay_loss 是按权重平均的，会比未加权低一截：那是口径变了，不是学会了。
       stats["opening_plies"] = config.opening_plies
