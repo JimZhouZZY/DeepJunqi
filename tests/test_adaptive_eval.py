@@ -23,6 +23,7 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
     history_length=64,
     devices=["cpu"],
     drain=False,
+    backfill=None,
   )
 
   class Layouts:
@@ -173,6 +174,7 @@ def _protocol_args(tmp_path, **overrides):
     history_length=64,
     devices=["cpu"],
     drain=False,
+    backfill=None,
   )
   return Namespace(**{**defaults, **overrides})
 
@@ -231,6 +233,40 @@ def test_draining_takes_every_checkpoint_past_the_last_report(tmp_path):
     adaptive_eval._snapshot_update(path)
     for path in adaptive_eval.pending_snapshots(run, [], drain=True)
   ) == [4, 6, 8]
+
+
+def test_backfill_takes_the_gaps_a_sparse_panel_left_behind(tmp_path):
+  # 面板按 4 的间隔走过一遍之后想加密：中间那些检查点的代数都小于最后一份报告，
+  # 排空那条路按代数向前取，会把它们全部当成旧的跳过。
+  run = tmp_path / "trainer"
+  run.mkdir()
+  for update in (4, 6, 8, 10, 12):
+    (run / f"checkpoint_{update:06d}.pt").write_bytes(str(update).encode())
+  reports = [{"candidate_update": 4}, {"candidate_update": 8}, {"candidate_update": 12}]
+
+  def updates(**kwargs):
+    return [
+      adaptive_eval._snapshot_update(path)
+      for path in adaptive_eval.pending_snapshots(run, reports, **kwargs)
+    ]
+
+  assert updates(drain=True) == []
+  # 从旧到新，这样一边评一边就把空档从左往右填上。
+  assert updates(drain=False, backfill=0) == [6, 10]
+  # 补密不挑排空：两个都给时也只看“有没有报告”。
+  assert updates(drain=True, backfill=0) == [6, 10]
+  # 起点把更早的空档挡在外面：收件箱里的旧检查点不该被顺手评一遍。
+  assert updates(drain=False, backfill=10) == [10]
+  # backfill=0 不是“没给”：零也要走补密这条路，不能被当成假值。没给时还是老样子，
+  # 不排空就只看最新的那个。
+  assert updates(drain=False, backfill=None) == [12]
+  # 全评过了就什么都不剩，而不是把最新的那个再评一遍。
+  assert not [
+    adaptive_eval._snapshot_update(path)
+    for path in adaptive_eval.pending_snapshots(
+      run, [{"candidate_update": u} for u in (4, 6, 8, 10, 12)], drain=False, backfill=0
+    )
+  ]
 
 
 def test_revision_json_can_seal_a_panel_against_another_judge(tmp_path):

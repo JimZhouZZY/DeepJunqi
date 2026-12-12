@@ -222,12 +222,24 @@ def _summarize(shards, args, rng):
   )
 
 
-def pending_snapshots(run_dir, reports, drain):
-  """这一轮还该评哪些检查点。
+def pending_snapshots(run_dir, reports, drain, backfill=None):
+  """这一轮还该评哪些检查点，从旧到新。
 
   不排空时只看最新的一个。排空时取报告里最后那个之后的全部：训练机几天的产出
   可能一次性同步过来，只取最新的会让中间那些永远补不上。
+
+  `backfill` 给了代数时改取它往后所有还没有报告的，包括代数比最后一份报告小的。
+  面板按某个间隔走过一遍之后，想在其中一段里加密点，那些检查点的代数都落在最后
+  一份报告之前，前两条路都会把它们当成“旧的”跳过。要个起点而不是一个开关，是因
+  为收件箱里常年躺着几百个从没打算评的旧检查点，不划范围就会把它们全部评一遍。
   """
+  if backfill is not None:
+    done = {row["candidate_update"] for row in reports}
+    return [
+      path
+      for path in latest_snapshots(run_dir, 2**31)
+      if backfill <= _snapshot_update(path) and _snapshot_update(path) not in done
+    ]
   if not drain:
     return latest_snapshots(run_dir, 1)
   last = reports[-1]["candidate_update"] if reports else 0
@@ -344,20 +356,23 @@ def _run(args):
     ):
       raise ValueError("pending evaluation does not match the frozen opponent")
   else:
-    snapshots = pending_snapshots(args.run_dir, reports, args.drain)
+    snapshots = pending_snapshots(args.run_dir, reports, args.drain, args.backfill)
     if not snapshots:
       # 排空时这条路也走“已经全部评完”，别报成“一个都还没有”。
       done = reports[-1]["candidate_update"] if reports else None
       print(
         f"{_now()} no numbered checkpoint yet"
         if done is None
+        else f"{_now()} every numbered checkpoint past {args.backfill} has a report"
+        if args.backfill is not None
         else f"{_now()} no numbered checkpoint past {done}",
         flush=True,
       )
       return
     checkpoint = snapshots[0]
     update = _snapshot_update(checkpoint)
-    if reports and update <= reports[-1]["candidate_update"]:
+    # 补密要的就是往回填，这条前向守卫会把它想评的全部挡掉。
+    if args.backfill is None and reports and update <= reports[-1]["candidate_update"]:
       print(f"{_now()} no new numbered checkpoint", flush=True)
       return
     digest = file_hash(checkpoint)
@@ -411,7 +426,15 @@ def main(argv=None):
   parser.add_argument("--workers", type=int, default=1)
   parser.add_argument("--devices", nargs="+", default=["cpu"])
   parser.add_argument("--drain", action="store_true")
+  parser.add_argument(
+    "--backfill",
+    type=int,
+    metavar="UPDATE",
+    help="从这一代起，评掉收件箱里所有还没有报告的检查点，代数比最后一份报告小的也评",
+  )
   args = parser.parse_args(argv)
+  if args.backfill is not None and args.backfill < 0:
+    parser.error("backfill must start at a nonnegative update")
   if min(args.pairs, args.batch_size, args.history_length, args.workers) < 1 or args.seed < 0:
     parser.error(
       "pairs, batch-size, history-length and workers must be positive. seed must be nonnegative"
@@ -436,7 +459,7 @@ def main(argv=None):
         raise
       print(f"{_now()} evaluation already running", flush=True)
       return
-    while _run(args) and args.drain:
+    while _run(args) and (args.drain or args.backfill is not None):
       pass
 
 
