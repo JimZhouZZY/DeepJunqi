@@ -176,18 +176,23 @@ $$
 p(a) \propto \exp\!\left(\frac{\beta Q_a+k_n\log\pi(a)+k_m\log\rho(a)}{k_n+k_m}\right).
 $$
 
-- `--search-beta` 控制搜索分数的影响，默认 1。`--beta-variance-scale s` 启用动态调节：设 $v=\operatorname{Var}_a(Q_a)$，实际乘数是 $\beta_0[0.5+1.5v/(v+2s)]$。当 $v=s$ 时取基础值 $\beta_0$。默认 $s=0$，乘数固定。
-- `--exchange-extension N` 允许一条路径在正常深度后再走至多 $N$ 手。若最近四手有至少两次交战且最近一手或两手内仍有交战，或当前席可以立即回吃刚交战的落点，就按原策略续走一次。根据公开历史和当前席的合法走法触发，终局照常按赛果结算。默认 0。
-- `--quiet-prior-threshold P` 允许在最近一轮无交战（开局不足一轮时检查已有历史）、网络首选概率达到 $P$ 且前两手均走向空格时，直接按完整网络分布落子。默认 0 关闭。逐手搜索记录提供实际 β、候选评分方差、延长路径数或跳过原因。
+| 搜索选项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--world-budget fixed` | 启用 | 所有候选共享一批世界，各用固定预算推演。 |
+| `--world-budget early-stop` | 关闭 | 先试最多 4 个世界，首选比分领先所有其他候选超过两倍配对标准误时停止，否则试完初始世界池。 |
+| `--world-budget prune-reallocate` | 关闭 | 先按相同条件淘汰落后候选，再平分节省的预算，给仍接近的候选补新世界，最多补到 16 个。 |
+| `--stratify` | 关闭 | 候选碰子的结果有歧义时，生成双倍世界池，按首步战果分层抽回原定数量。 |
+| `--search-beta` / `--beta-variance-scale` | `1` / `0` | 前者缩放搜索均值；后者大于零时按候选均值的方差调节乘数。 |
+| `--exchange-extension N` | `0` | 截断时交战仍在继续或可以回吃，额外推演至多 N 手。 |
+| `--quiet-prior-threshold P` | `0` | 最近一轮无交战、前两手都走空格且首选概率达到 P 时跳过搜索。 |
+| `--greedy` | 关闭 | 实战始终走最终策略概率最高的合法走法。模拟续走也取概率最高的走法，暗子世界照常采样。 |
+| `--precision` | `fp32` | 支持 BF16 的 CUDA 设备可选 `bf16`，用于行棋与信念推理。 |
 
-`arena.play_game` 对声明 `needs_information_state` 的策略传入信息状态。每组两局固定四席的阵型、先手和行棋方向，搜索队与直接采样队交换席位。下面的命令使用同一行棋权重，输出胜和负、配对得分与标准误、每次搜索耗时、采样求解失败率和重放拒绝率。
+每组固定阵型、先手和行棋方向，两队交换席位各下一盘。
 
 ```sh
-python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --device cuda \
-  --allow-pass --rollouts 256 --depth 16 --worlds 16 --network-kl 0.05 --output runs/search/report.json
+python -m junqi.search --checkpoint PATH --greedy
 ```
-
-`--precision bf16` 让两队的行棋网络和信念网络都在 BF16 自动混合精度下前向，A100 上统一使用这一设置，默认仍为 `fp32`。它要求原生支持 BF16 的 CUDA GPU 和 Ataraxos 行棋权重，条件不满足时在载入阶段报错。权重本身保持 FP32，网络输出转回 FP32 后再做采样、归一化与估值换算，报告的 `precision` 字段记录所用精度。代码中对应 `CheckpointPolicy(..., precision="bf16")` 与 `BeliefSampler(..., precision="bf16")`，二者共用 `agent.inference_autocast`。
 
 ### 信念网络
 
