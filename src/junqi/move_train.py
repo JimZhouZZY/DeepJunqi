@@ -101,6 +101,7 @@ class Config:
   max_plies: int = 0
   length_penalty_start: int = 500
   length_penalty: float = 0.0
+  terminal_material: float = 0.0
   opening_plies: int = 0
   opening_weight: float = 1.0
   allow_pass: bool = False
@@ -170,6 +171,7 @@ class Rollout:
     logprobs,
     behavior=None,
     outcome_probs=None,
+    material=None,
   ):
     self.chunks.append(
       (
@@ -182,12 +184,13 @@ class Rollout:
         logprobs,
         behavior,
         outcome_probs,
+        material,
       )
     )
 
   # 终局后拼接轨迹，为已经淘汰的席位也保留本队最终回报。
   def finish(self, absolute_winner, quiet_draw_fraction=None, *, finish_plies=None, config=None):
-    obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes = zip(
+    obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes, material = zip(
       *self.chunks
     )
     self.obs = {key: np.concatenate([chunk[key] for chunk in obs]) for key in obs[0]}
@@ -198,6 +201,8 @@ class Rollout:
     self.behavior = np.concatenate(behavior) if behavior[0] is not None else None
     env, seat = np.concatenate(environments), np.concatenate(seats)
     self.targets = rewards.four_dark_outcomes(absolute_winner[env], seat)
+    # 这一席决策时两队的子力差，按本席所属队计正负；采样器各席轮到时各记一次。
+    self.material = np.concatenate(material) if material[0] is not None else None
     self.outcome_probs = np.concatenate(outcomes) if outcomes[0] is not None else None
     if self.outcome_probs is not None:
       self.trajectories = env * SEATS + seat
@@ -435,6 +440,31 @@ def _penalty_cap(config, cells, collisions):
   )
 
 
+def _update_seat_worth(seat_worth, environments, acting, cells):
+  """记下行动席此刻的子力，并把已经没有棋子的席位清零。
+
+  canonical 观测把行动席转到 0，归属栏 k 对应绝对席位 (行动席 + k) % SEATS。棋种只有本席的
+  是明的，所以每席在轮到自己时各记一次，四席凑齐才是两队的全貌；一席退场后棋子全部离盘，
+  它的子力要随之归零，否则本队会一直拿着这笔虚账。
+  """
+  seat_worth[environments, acting] = rewards.four_dark_seat_worth(cells[:, :, 2])
+
+  owner = cells[:, :, 1]
+  for offset in range(1, SEATS):
+    gone = ~(owner == offset).any(axis=1)
+    if gone.any():
+      seat_worth[environments[gone], (acting[gone] + offset) % SEATS] = 0.0
+
+
+def _team_material(seat_worth, environments, acting):
+  """两队子力差，按行动席所属队计正负。"""
+  mine = seat_worth[environments, acting] + seat_worth[environments, (acting + 2) % SEATS]
+  theirs = (
+    seat_worth[environments, (acting + 1) % SEATS] + seat_worth[environments, (acting + 3) % SEATS]
+  )
+  return (mine - theirs).astype(np.float32)
+
+
 def _terminal_team_pieces(owner, state, first):
   """终局两队各剩多少子，按绝对队别排成两列。
 
@@ -509,7 +539,7 @@ class _Frame:
   outcomes: torch.Tensor
 
 
-def _transfer_frames(frames, rollout, first):
+def _transfer_frames(frames, rollout, first, seat_worth=None):
   # 各帧独立保存当步张量，裁判可复用观测缓冲；积满一批后再传回主机。
   observation = {
     key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
@@ -536,7 +566,22 @@ def _transfer_frames(frames, rollout, first):
   behavior = None
   if frames[0].behavior is not None:
     behavior = torch.cat([frame.behavior.flatten() for frame in frames]).cpu().numpy()[valid]
-  rollout.add(observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes)
+
+  material = None
+  if seat_worth is not None:
+    # 子力按时间顺序累积，所以要逐帧推进；帧内每局至多一次决策，帧内无先后之分。
+    material = np.empty(len(environment), dtype=np.float32)
+    start = 0
+    for frame in frames:
+      rows = slice(start, start + len(frame.environment))
+      acting = seats[rows]
+      _update_seat_worth(seat_worth, environment[rows], acting, observation["cells"][rows])
+      material[rows] = _team_material(seat_worth, environment[rows], acting)
+      start += len(frame.environment)
+
+  rollout.add(
+    observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes, material
+  )
   frames.clear()
 
 
@@ -572,6 +617,12 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   frames = []
   frame_lengths = []
   pending_rows = 0
+  # 开局各席满员，之后每席在轮到自己时把自己的子力刷新一次。
+  seat_worth = (
+    np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    if config.terminal_material
+    else None
+  )
   model.eval()
 
   with torch.inference_mode():
@@ -634,7 +685,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
       frame_lengths.append(len(active))
       pending_rows += len(active)
       if pending_rows >= _TRANSFER_ROWS:
-        _transfer_frames(frames, rollout, first)
+        _transfer_frames(frames, rollout, first, seat_worth)
         pending_rows = 0
       if profile is not None:
         profile.stages["transfer"] += time.perf_counter() - tick
@@ -645,7 +696,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
 
     batch.check()
     if frames:
-      _transfer_frames(frames, rollout, first)
+      _transfer_frames(frames, rollout, first, seat_worth)
     state = observed["global"].cpu().numpy()
     pieces = None
     if collisions is not None:
@@ -702,6 +753,12 @@ def collect(
   rollout = Rollout()
   collisions = np.zeros(config.envs, dtype=np.int32) if config.reward_penalty_scale else None
   environments = np.arange(config.envs)
+  # 开局各席满员，之后每席在轮到自己时把自己的子力刷新一次。
+  seat_worth = (
+    np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    if config.terminal_material
+    else None
+  )
   material_basis = config.quiet_draw_penalty_basis in ("remaining-pieces", "opponent-pieces")
   plies = 0
   actions = np.empty(config.envs, dtype=np.int32)
@@ -735,6 +792,11 @@ def collect(
         obs["quiet_draw_cap"] = _penalty_cap(config, obs["cells"], collisions).astype(np.float32)
       # Canonical observations rotate the acting seat to 0 and rotate the first seat too.
       seats = (first - global_features[:, 11]) % SEATS
+      material = None
+      if seat_worth is not None:
+        acting = np.flatnonzero(active)
+        _update_seat_worth(seat_worth, acting, seats[acting], obs["cells"][acting])
+        material = _team_material(seat_worth, environments, seats)
       learner_rows = np.flatnonzero(active & ((opponent_team != seats % 2) | imitation))
       opponent_rows = np.flatnonzero(active & (opponent_team == seats % 2) & (not imitation))
       if profile is not None:
@@ -840,6 +902,7 @@ def collect(
           logprobs,
           behavior,
           outcome_probs,
+          None if material is None else material[learner_rows],
         )
         if profile is not None:
           profile.mark("record")
@@ -936,13 +999,20 @@ def estimate_advantages(model, rollout, minibatch, device, workers):
   return (advantages - mean) / max(std, 1e-6)
 
 
-def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
-  """Bootstrap from the next decision of the same seat, or the terminal team outcome."""
+def ataraxos_returns(rollout, quiet_draw_penalty=0.0, terminal_material=0.0):
+  """Bootstrap from the next decision of the same seat, or the terminal team outcome.
+
+  terminal_material 不为零时，每一步再加上这一席从本次决策到下一次决策之间两队子力差的变化。
+  悬着的子被吃发生在对家的回合，正好落在这个区间里，所以账记在把子放上去的那一手上，
+  而不是摊到终局——终局的分要穿过 0.5 的自举衰减，隔几十步就什么都不剩了。
+  """
   value_target = np.eye(3, dtype=np.float32)[rollout.targets.astype(np.intp) + 1]
   size = int(rollout.trajectories.max()) + 1
   next_index = np.full(size, -1, dtype=np.intp)
   predicted = rollout.outcome_probs[:, 2] - rollout.outcome_probs[:, 0]
   scalar_return = rollout.targets.copy()
+  material = getattr(rollout, "material", None) if terminal_material else None
+  material_scale = np.float32(terminal_material / rewards.FOUR_DARK_TEAM_WORTH)
   quiet_target = None
   has_length_penalty = hasattr(rollout, "terminal_returns")
   if quiet_draw_penalty or has_length_penalty:
@@ -973,6 +1043,9 @@ def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
     successor = successor[has_successor]
     value_target[rows] = 0.2 * rollout.outcome_probs[successor] + 0.8 * value_target[successor]
     scalar_return[rows] = 0.5 * (predicted[successor] + scalar_return[successor])
+    if material is not None:
+      # 每一席的最后一次决策没有后继，这一段子力变化就不计；一条轨迹上百次决策里只差这一次。
+      scalar_return[rows] += material_scale * (material[successor] - material[rows])
     if quiet_target is not None:
       forecast = rollout.quiet_draw_prediction[successor].astype(quiet_dtype, copy=False)
       future = quiet_target[successor].astype(quiet_dtype, copy=False)
@@ -1106,7 +1179,7 @@ def optimize(
     group["lr"] = lr
   if not imitation:
     if categorical:
-      returns = ataraxos_returns(rollout, config.quiet_draw_penalty)
+      returns = ataraxos_returns(rollout, config.quiet_draw_penalty, config.terminal_material)
       advantages, value_target = returns[:2]
       quiet_target = returns[2] if config.reward_penalty_scale else None
       rows_for_training = ataraxos_training_rows(advantages, config.advantage_quantile, workers)

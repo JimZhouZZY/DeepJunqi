@@ -21,6 +21,7 @@ from junqi import (
   RULESET,
   SEATS,
   checkpoint,
+  judge,
   move_train,
   rewards,
 )
@@ -219,6 +220,100 @@ class TrainingTests(unittest.TestCase):
       value, [[0.04, 0.92, 0.04], [0, 1, 0], [0, 1, 0], [0, 1, 0]], atol=1e-6
     )
     np.testing.assert_allclose(quiet, [0.68, 0.8, 0, 0.8], atol=1e-6)
+
+  def test_material_delta_lands_on_the_move_that_hung_the_piece(self):
+    """子力账记在放子那一手，不是记在子被吃掉之后的那一手。"""
+    rollout = SimpleNamespace(
+      targets=np.ones(3, dtype=np.float32),
+      trajectories=np.zeros(3, dtype=np.intp),
+      frame_lengths=[1, 1, 1],
+      outcome_probs=np.tile(np.array([0, 0, 1], dtype=np.float32), (3, 1)),
+      # 第 0 次决策把旅长放到对家司令旁，第 1 次决策时它已经没了：子力差掉 6 分。
+      material=np.array([0.0, -6.0, -6.0], dtype=np.float32),
+    )
+
+    advantage, _value = ataraxos_returns(rollout, terminal_material=0.2)
+
+    charge = 6 * 0.2 / rewards.FOUR_DARK_TEAM_WORTH
+    np.testing.assert_allclose(advantage, [-charge, 0.0, 0.0], atol=1e-7)
+
+  def test_material_charge_decays_by_half_for_each_decision_in_between(self):
+    """丢子隔了一次自己的决策才发生时，前一手按 0.5 分摊——这就是自举递推的衰减。"""
+    rollout = SimpleNamespace(
+      targets=np.ones(3, dtype=np.float32),
+      trajectories=np.zeros(3, dtype=np.intp),
+      frame_lengths=[1, 1, 1],
+      outcome_probs=np.tile(np.array([0, 0, 1], dtype=np.float32), (3, 1)),
+      # 这次子力在第 1 次与第 2 次决策之间才掉，第 0 次决策只分到一半。
+      material=np.array([0.0, 0.0, -6.0], dtype=np.float32),
+    )
+
+    advantage, _value = ataraxos_returns(rollout, terminal_material=0.2)
+
+    charge = 6 * 0.2 / rewards.FOUR_DARK_TEAM_WORTH
+    np.testing.assert_allclose(advantage, [-charge / 2, -charge, 0.0], atol=1e-7)
+
+  def test_material_term_is_off_by_default(self):
+    rollout = SimpleNamespace(
+      targets=np.ones(2, dtype=np.float32),
+      trajectories=np.zeros(2, dtype=np.intp),
+      frame_lengths=[1, 1],
+      outcome_probs=np.tile(np.array([0, 0, 1], dtype=np.float32), (2, 1)),
+      material=np.array([0.0, -50.0], dtype=np.float32),
+    )
+
+    advantage, _value = ataraxos_returns(rollout)
+
+    np.testing.assert_allclose(advantage, [0.0, 0.0], atol=1e-7)
+
+  def test_seat_worth_follows_the_canonical_frame_and_clears_eliminated_seats(self):
+    """canonical 归属栏 k 是绝对席位 (行动席 + k) % SEATS；没有棋子的席位子力归零。"""
+    cells = np.full((1, CELLS, 3), -1, dtype=np.int16)
+    # 行动席 1 自己还有司令和工兵；归属栏 1（绝对席 2）已经空了，归属栏 2、3 还在。
+    cells[0, 0, 1], cells[0, 0, 2] = 0, 8
+    cells[0, 1, 1], cells[0, 1, 2] = 0, 0
+    cells[0, 2, 1] = 2
+    cells[0, 3, 1] = 3
+    seat_worth = np.full((1, SEATS), 114.0, dtype=np.float32)
+
+    move_train._update_seat_worth(seat_worth, np.array([0]), np.array([1]), cells)
+
+    np.testing.assert_allclose(seat_worth[0], [114.0, 12.0, 0.0, 114.0])
+    # 席 1 的队友是席 3，对家是席 0 和席 2。
+    material = move_train._team_material(seat_worth, np.array([0]), np.array([1]))
+    np.testing.assert_allclose(material, [12.0 + 114.0 - 114.0 - 0.0])
+
+  def test_tracked_seat_worth_matches_the_judge_each_time_a_seat_moves(self):
+    """采样器只看得到行动席自己的棋种；每席轮到时记下的子力应当与裁判的真值相等。"""
+    games = [
+      judge.game_from_layouts(judge.random_layouts(seed), first=seed % SEATS) for seed in range(3)
+    ]
+    batch = judge.batch_from_games(games)
+    seat_worth = np.full((3, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    rng = np.random.default_rng(7)
+
+    for _ in range(5 * SEATS):
+      obs = batch.observe(history_limit=1, canonical=True)
+      boards = [np.asarray(judge.snapshot_at(batch, i)["board"]) for i in range(3)]
+      acting = np.array([int(judge.snapshot_at(batch, i)["turn"]) for i in range(3)])
+      move_train._update_seat_worth(seat_worth, np.arange(3), acting, obs["cells"])
+      for index, board in enumerate(boards):
+        # 刚轮到的这一席是本步唯一刷新过的，它必须与真值相等——归属栏的映射错了这里就对不上。
+        seat = int(acting[index])
+        kinds = np.where(board[:, 0] == seat, board[:, 1], -1)
+        self.assertAlmostEqual(
+          float(rewards.four_dark_seat_worth(kinds)), float(seat_worth[index, seat]), places=4
+        )
+        # 退场的席位要清零，还在盘上的席位不能被误清。
+        for other in range(SEATS):
+          alive = bool((board[:, 0] == other).any())
+          self.assertEqual(alive, bool(seat_worth[index, other]))
+      ids, offsets = batch.legal_actions(canonical=True)
+      actions = np.array(
+        [ids[offsets[i] + rng.integers(offsets[i + 1] - offsets[i])] for i in range(3)],
+        dtype=np.int32,
+      )
+      batch.step(actions, canonical=True)
 
   def test_length_reward_decay_and_hard_limit(self):
     plies = np.array([499, 500, 501, 650, 799, 800, 801])

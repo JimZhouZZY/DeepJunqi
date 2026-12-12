@@ -11,6 +11,26 @@ def four_dark_outcomes(winner, seat):
   return np.where(winner < 0, 0.0, np.where(winner == seat % 2, 1.0, -1.0)).astype(np.float32)
 
 
+# 棋子价值，按棋种下标排（工兵、排长、连长、营长、团长、旅长、师长、军长、司令、地雷、炸弹、军旗）。
+# 工兵高于排长，因为它是唯一挖得动地雷的子。地雷不能动，但除工兵外谁碰谁死，而且永久占着一格，
+# 所以记分而不是记零——记零的话工兵挖雷一分不得，可挖雷是打开军旗的唯一办法。军旗记零：
+# 夺旗直接算胜负，已经由 ±1 表达，再计一次就是重复。
+FOUR_DARK_PIECE_WORTH = np.array([3, 2, 3, 4, 5, 6, 7, 8, 9, 5, 7, 0], dtype=np.float32)
+# 一队开局的全部子力，用来把子力差归一到 [-1, 1]。
+FOUR_DARK_TEAM_WORTH = 228.0
+
+
+def four_dark_seat_worth(kinds):
+  """按本席可见的棋种算这一席还剩多少子力；形状 [..., 格数]，空格与看不见的记 -1。
+
+  观测里只有行动席自己的棋种是明的，所以调用方要在各席轮到时各记一次，
+  拼起来才是全队。返回值与输入同批次形状，少一维。
+  """
+  kinds = np.asarray(kinds)
+  present = kinds >= 0
+  return (FOUR_DARK_PIECE_WORTH[np.where(present, kinds, 0)] * present).sum(axis=-1)
+
+
 def four_dark_collision_deficit(collisions, limit):
   return (limit - collisions).clip(0)
 
