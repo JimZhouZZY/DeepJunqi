@@ -22,7 +22,12 @@ from junqi import (
   search,
   transform_action,
 )
-from junqi.agent import four_dark_batch_policy_inputs, four_dark_policy_inputs, pad_legal
+from junqi.agent import (
+  four_dark_batch_policy_inputs,
+  four_dark_model_cells,
+  four_dark_policy_inputs,
+  pad_legal,
+)
 from junqi.arena import play_game
 
 
@@ -755,3 +760,127 @@ def test_workbench_analysis_uses_the_search_distribution_in_live_and_reported_ga
     assert abs(sum(current.decision.probabilities) - 1) < 1e-9
     assert np.count_nonzero(current.decision.probabilities) <= 4
     assert result["moves"][0]["probability"] == max(current.decision.probabilities)
+
+
+def _capture_scores(owners, padded):
+  """给吃子的走法加分，让模拟里真的发生交手。"""
+  target = np.where((padded >= 0) & (padded < CELLS * CELLS), padded % CELLS, 0)
+  taken = np.take_along_axis(owners, target, axis=1) > 0
+  return np.where(padded >= 0, taken * 4.0, -np.inf).astype(np.float32)
+
+
+class CapturePolicy(UniformPolicy):
+  """优先吃子，并记下每次推理拿到的候选集。"""
+
+  def __init__(self):
+    self.seen = []
+
+  def predict(self, observation, ids, offsets):
+    padded = pad_legal(ids, offsets)
+    self.seen.append(np.asarray(observation["piece_support"]).copy())
+    logits = _capture_scores(observation["cells"][..., 1], padded)
+    return padded, logits, np.zeros((len(padded), 3), dtype=np.float32)
+
+
+def _same_line(game):
+  """按 CapturePolicy 的口径选同一手，让平行重放跟住模拟的那条线。"""
+  ids = np.asarray(game.legal_actions(canonical=True))
+  padded = pad_legal(ids, np.array([0, len(ids)]))
+  owners = game.observe(history_limit=0, canonical=True)["cells"][None, :, 1]
+  return int(padded[0, int(_capture_scores(owners, padded)[0].argmax())])
+
+
+def _oracle_trace(state, revealed, depth):
+  """在同一个采样世界上续走，逐步取出推理拿到的候选集与那一步的真实占位。"""
+
+  def draw():
+    return search.sample_worlds(state, 1, np.random.default_rng(99)).games[0]
+
+  world, mirror = draw(), draw()
+  forced = np.asarray([state.step_actions[0]], dtype=np.int32)
+  policy = CapturePolicy()
+  extra = {} if revealed is None else {"revealed": np.array([True])}
+  search.SearchPolicy(policy, depth=depth, rollout_temperature=0.0)._rollout(
+    state, [world], forced, np.random.default_rng(1), **extra
+  )
+  mirror.step(int(forced[0]), canonical=True)
+  steps = []
+  for support in policy.seen:
+    if mirror.done:
+      break
+    view = judge.observe_for(mirror, state.seat)
+    steps.append((int(mirror.turn), view["cells"][:, 1].copy(), view["cells"][:, 2].copy()))
+    mirror.step(_same_line(mirror), canonical=True)
+  return steps, [support[0] for support in policy.seen]
+
+
+@pytest.mark.parametrize("direction", (1, -1))
+@pytest.mark.parametrize(("seed", "plies"), ((3, 8), (11, 60), (17, 200)))
+def test_opponent_oracle_shows_this_seat_only_to_the_other_team(direction, seed, plies):
+  """开挂的那一行里，对手看清本席每一枚在场的子，别的格一位不动。
+
+  被吃掉的格要随占位核销，队友和对家自己的候选集都不许沾。
+  """
+  game = judge.game_from_layouts(judge.random_layouts(seed), first=0, direction=direction)
+  state = search.information_state(game, plies)
+  steps, plain = _oracle_trace(state, None, 16)
+  _, shown = _oracle_trace(state, True, 16)
+  assert len(steps) >= 4
+
+  held = []
+  for (actor, owners, kinds), before, after in zip(steps, plain, shown):
+    model = four_dark_model_cells(actor, direction)
+    mine = np.flatnonzero(owners == state.seat)
+    held.append(len(mine))
+    opposing = actor % 2 != state.seat % 2
+    revealed = set(model[mine].tolist()) if opposing else set()
+    if opposing:
+      truth = np.uint16(1) << kinds[mine].astype(np.uint16)
+      assert np.array_equal(after[model[mine]], truth)
+    assert set(np.flatnonzero(before != after).tolist()) <= revealed
+  # 这条线上本席确实被吃掉过子，上面的核销不是空跑。
+  assert min(held) < held[0]
+
+
+def test_opponent_oracle_leaves_the_search_untouched_until_it_is_turned_on():
+  """默认不开挂时搜索走的还是原来那条路，比率越界直接拒绝。"""
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  options = dict(worlds=4, rollouts=16, depth=6, max_candidates=3)
+  plain, _ = search.SearchPolicy(UniformPolicy(), **options).distribution(
+    state, np.random.default_rng(11)
+  )
+  idle, _ = search.SearchPolicy(UniformPolicy(), opponent_oracle=0.0, **options).distribution(
+    state, np.random.default_rng(11)
+  )
+  assert np.array_equal(plain, idle)
+  with pytest.raises(ValueError, match="opponent oracle"):
+    search.SearchPolicy(UniformPolicy(), opponent_oracle=1.5)
+  with pytest.raises(ValueError, match="opponent oracle"):
+    search.SearchPolicy(UniformPolicy(), opponent_oracle=-0.1)
+
+
+def test_opponent_oracle_marks_whole_worlds_so_candidates_stay_paired():
+  """开挂按世界定而不是按行抽，每个候选拿到的是同一组世界、同一组标记。"""
+  assert search._oracle_flags(16, 0) is None
+  assert search._oracle_flags(4, 0.1) is None
+  assert np.array_equal(np.flatnonzero(search._oracle_flags(16, 0.25)), [0, 4, 8, 12])
+  assert search._oracle_flags(16, 1.0).all()
+
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  policy = search.SearchPolicy(
+    UniformPolicy(), worlds=4, rollouts=12, depth=2, max_candidates=3, opponent_oracle=0.5
+  )
+  seen = []
+
+  def record(state, games, forced, rng, *, revealed=None):
+    seen.append(revealed)
+    return np.zeros(len(games))
+
+  with patch.object(policy, "_rollout", record):
+    policy.distribution(state, np.random.default_rng(5))
+  marks = np.concatenate(seen)
+  assert marks.dtype == bool and marks.any() and not marks.all()
+  # 每个候选拿到的标记逐位相同，成对分差里没有混进开挂与否的差别。
+  per_candidate = marks.reshape(3, -1)
+  assert np.array_equal(per_candidate[0], per_candidate[1])
+  assert np.array_equal(per_candidate[0], per_candidate[2])

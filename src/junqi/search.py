@@ -74,6 +74,100 @@ class InformationState:
   step_actions: np.ndarray
 
 
+@lru_cache(maxsize=1)
+def _canonical_cells():
+  """各席 canonical 格点到绝对格点的映射。"""
+  return np.asarray(board()["rotations"], dtype=np.int64)
+
+
+class _OpponentOracle:
+  """按行把本席棋子的真实身份透露给模拟中的对手。
+
+  透露的只是本席自己合法知道的身份，写进对手观测的候选集里；采样世界中对家的
+  身份仍由信念给出，裁判的隐藏真值一枚也没有读。本席每走一步真值跟着挪到落点，
+  是否走成由下一步的占位核销；轮到本席自己时按它的观测重新对账。
+
+  `truth` 按绝对格点存本席棋子的棋种，-1 表示无从透露；`revealed` 标出哪些行的
+  对手看得穿。
+  """
+
+  def __init__(self, seat, truth, revealed):
+    self.seat = int(seat)
+    self.truth = truth
+    self.revealed = revealed
+
+  @classmethod
+  def at_root(cls, state, forced, revealed):
+    """从本席自己的观测起账，再走掉强制首手。"""
+    own = np.asarray(state.final["cells"][:, 2], dtype=np.int8)
+    truth = np.tile(own, (len(forced), 1))
+    oracle = cls(state.seat, truth, np.asarray(revealed, dtype=bool))
+    moves = np.asarray(forced, dtype=np.int64)
+    oracle.advance(np.arange(len(moves)), moves, np.full(len(moves), state.seat))
+    return oracle
+
+  def select(self, rows):
+    return _OpponentOracle(self.seat, self.truth[rows], self.revealed[rows])
+
+  def advance(self, rows, moves, actor):
+    """本席走完一步后把真值挪到落点；是否走成由下一步的占位核销。"""
+    moves = np.asarray(moves, dtype=np.int64)
+    mine = (actor == self.seat) & (moves >= 0) & (moves < CELLS * CELLS)
+    if not mine.any():
+      return
+    cells = _canonical_cells()[self.seat]
+    where = np.asarray(rows)[mine]
+    source = cells[moves[mine] // CELLS]
+    target = cells[moves[mine] % CELLS]
+    kinds = self.truth[where, source]
+    self.truth[where, source] = -1
+    self.truth[where, target] = kinds
+
+  def rewrite(self, observation, active, actor):
+    """核销过期的真值，并把本席占格的候选集压成真身。
+
+    `actor` 是各行的绝对行棋席位。轮到本席自己时按它的观测重新对账，轮到对手
+    且该行开挂时改写候选集；队友一律不改，否则等于替对家开挂。
+    """
+    cells = _canonical_cells()[actor]
+    owners = observation["cells"][..., 1]
+    held = (owners >= 0) & ((owners + actor[:, None]) % SEATS == self.seat)
+    mine = np.zeros(cells.shape, dtype=bool)
+    np.put_along_axis(mine, cells, held, 1)
+    truth = np.where(mine, self.truth[active], np.int8(-1))
+
+    own = np.flatnonzero(actor == self.seat)
+    if own.size:
+      fresh = truth[own]
+      np.put_along_axis(fresh, cells[own], observation["cells"][own, :, 2].astype(np.int8), 1)
+      truth[own] = fresh
+    self.truth[active] = truth
+
+    show = np.flatnonzero(self.revealed[active] & (actor % 2 != self.seat % 2))
+    if not show.size:
+      return observation
+    known = np.take_along_axis(truth[show], cells[show], axis=1)
+    hit = np.nonzero(known >= 0)
+    if not len(hit[0]):
+      return observation
+    support = np.asarray(observation["piece_support"]).copy()
+    support[show[hit[0]], hit[1]] = np.uint16(1) << known[hit].astype(np.uint16)
+    return {**observation, "piece_support": support}
+
+
+def _oracle_flags(count, rate):
+  """按比率均匀标出哪些世界里的对手看穿本席；同一批世界的标记固定。
+
+  比率落在世界上而不是抽在行上，候选之间才仍然是同一组世界的成对比较。
+  """
+  taken = int(round(rate * count)) if rate else 0
+  if taken <= 0:
+    return None
+  flags = np.zeros(count, dtype=bool)
+  flags[(np.arange(taken) * count) // taken] = True
+  return flags
+
+
 def _new_game(layouts, first, direction, rules):
   options = {name: bool(rules.get(name, False)) for name in RULE_OPTIONS}
   return judge.game_from_layouts(layouts, first=int(first), direction=int(direction), **options)
@@ -800,9 +894,12 @@ class SearchPolicy:
     belief=None,
     stratify=False,
     world_budget="fixed",
+    opponent_oracle=0.0,
   ):
     if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
       raise ValueError("search budgets must be positive")
+    if not 0 <= opponent_oracle <= 1:
+      raise ValueError("opponent oracle rate must be between zero and one")
     if not all(np.isfinite(x) and x >= 0 for x in (search_beta, beta_variance_scale)):
       raise ValueError("search beta and variance scale must be finite and nonnegative")
     if exchange_extension < 0:
@@ -833,6 +930,7 @@ class SearchPolicy:
     self.batch_size = batch_size
     self.greedy = greedy
     self.belief = belief or sample_worlds
+    self.opponent_oracle = float(opponent_oracle)
     self.statistics = []
 
   def _root(self, state, logits):
@@ -861,13 +959,17 @@ class SearchPolicy:
     )[0].numpy()
     return log_prior, log_magnet
 
-  def _rollout(self, state, games, forced, rng):
+  def _rollout(self, state, games, forced, rng, *, revealed=None):
     """强制首步后模拟到指定深度，返回每局对本席队伍的估值。"""
     batch = judge.batch_from_games(games)
-    batch.step(np.asarray(forced, dtype=np.int32), canonical=True)
-    return self._simulate(state, batch, len(games), rng, self.depth, self.exchange_extension)
+    forced = np.asarray(forced, dtype=np.int32)
+    batch.step(forced, canonical=True)
+    oracle = None if revealed is None else _OpponentOracle.at_root(state, forced, revealed)
+    return self._simulate(
+      state, batch, len(games), rng, self.depth, self.exchange_extension, oracle
+    )
 
-  def _simulate(self, state, batch, size, rng, depth, extension):
+  def _simulate(self, state, batch, size, rng, depth, extension, oracle=None):
     """从已走过首手的批量局面续走。仅在首次截断时为未结束的交换延长一次。"""
     team = state.seat % 2
     leaf = np.zeros(size)
@@ -878,14 +980,16 @@ class SearchPolicy:
         break
       ids, offsets = batch.legal_actions(canonical=True)
       rows, row_ids, row_offsets = select_rows(observation, ids, offsets, active)
+      # canonical 首席编号是绝对首席减去行棋席位，据此认出各行轮到谁。
+      actor = (state.first - observation["global"][active, 11]) % SEATS
+      if oracle is not None:
+        rows = oracle.rewrite(rows, active, actor)
       # 逆时针对局按模型约定镜像输入，落子仍用裁判的原动作编号。
       model_rows, model_ids = four_dark_batch_policy_inputs(rows, row_ids, state.direction)
       _, logits, value = self.policy.predict(model_rows, model_ids, row_offsets)
       padded = pad_legal(row_ids, row_offsets)
       at_leaf = step == depth - 1
       if at_leaf:
-        # canonical 首席编号是绝对首席减去行棋席位，据此把估值换到本席队伍。
-        actor = (state.first - observation["global"][active, 11]) % SEATS
         sign = np.where(actor % 2 == team, 1.0, -1.0)
         leaf[active] = sign * _outcome_value(value, self.draw_value)
         if not extension:
@@ -901,17 +1005,22 @@ class SearchPolicy:
         extended = active[selected]
         branch = judge.fork(batch, extended)
         logits, padded = logits[selected], padded[selected]
+        oracle = None if oracle is None else oracle.select(extended)
       logits = logits.astype(np.float64)
       if self.rollout_temperature > 0:
         logits = logits / self.rollout_temperature + rng.gumbel(size=logits.shape)
       moves = padded[np.arange(len(logits)), logits.argmax(axis=1)]
       if at_leaf:
+        if oracle is not None:
+          oracle.advance(np.arange(len(extended)), moves, actor[selected])
         branch.step(moves.astype(np.int32), canonical=True)
-        leaf[extended] = self._simulate(state, branch, len(extended), rng, extension, 0)
+        leaf[extended] = self._simulate(state, branch, len(extended), rng, extension, 0, oracle)
         if self.statistics:
           record = self.statistics[-1]
           record["extended"] = record.get("extended", 0) + len(extended)
         break
+      if oracle is not None:
+        oracle.advance(active, moves, actor)
       actions = np.full(size, NO_ACTION, dtype=np.int32)
       actions[active] = moves
       batch.step(actions, canonical=True)
@@ -985,9 +1094,18 @@ class SearchPolicy:
       # 每个候选用相同的世界、相同的排列，允许跨推理批次比较成对分差。
       games = batch * len(active)
       forced = np.repeat(state.step_actions[active], len(batch))
+      # 开挂与否按世界定，不按行抽，候选之间仍然是同一组世界的成对比较。
+      flags = _oracle_flags(len(batch), self.opponent_oracle)
+      revealed = None if flags is None else np.tile(flags, len(active))
       values = np.concatenate(
         [
-          self._rollout(state, games[i : i + self.batch_size], forced[i : i + self.batch_size], rng)
+          self._rollout(
+            state,
+            games[i : i + self.batch_size],
+            forced[i : i + self.batch_size],
+            rng,
+            **({} if revealed is None else {"revealed": revealed[i : i + self.batch_size]}),
+          )
           for i in range(0, len(games), self.batch_size)
         ]
       )
@@ -1189,12 +1307,20 @@ def main(argv=None):
     default=0.0,
     help="平静局面直接用先验的概率门槛，零为关闭",
   )
+  parser.add_argument(
+    "--opponent-oracle",
+    type=float,
+    default=0.0,
+    help="模拟中按这个比率让对手看穿本席棋子的身份，零为关闭",
+  )
   parser.add_argument("--prior-floor", type=float, default=0.01)
   parser.add_argument("--max-candidates", type=int, default=16)
   parser.add_argument("--rollout-temperature", type=float, default=1.0)
   parser.add_argument("--draw-value", type=float, default=0.0)
   parser.add_argument("--batch-size", type=int, default=1024)
-  parser.add_argument("--greedy", action="store_true", help="实战和模拟续走均选最终策略概率最高的合法走法")
+  parser.add_argument(
+    "--greedy", action="store_true", help="实战和模拟续走均选最终策略概率最高的合法走法"
+  )
   parser.add_argument("--output", type=Path)
   args = parser.parse_args(argv)
   if args.greedy:
@@ -1212,6 +1338,7 @@ def main(argv=None):
       "beta_variance_scale",
       "exchange_extension",
       "quiet_prior_threshold",
+      "opponent_oracle",
       "prior_floor",
       "max_candidates",
       "rollout_temperature",
