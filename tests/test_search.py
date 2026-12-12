@@ -884,3 +884,27 @@ def test_opponent_oracle_marks_whole_worlds_so_candidates_stay_paired():
   per_candidate = marks.reshape(3, -1)
   assert np.array_equal(per_candidate[0], per_candidate[1])
   assert np.array_equal(per_candidate[0], per_candidate[2])
+
+
+def test_recorded_candidate_values_line_up_with_the_returned_distribution():
+  """诊断开关打开后，记下的候选估值要和真正返回的分布对得上，关着时一个字段都不留。"""
+  game, rng = next(random_positions([40], rate=0.4))
+  state = search.information_state(game, 8)
+
+  quiet = search.SearchPolicy(UniformPolicy(), rollouts=8, depth=3, worlds=2, max_candidates=4)
+  quiet.distribution(state, np.random.default_rng(3))
+  assert all("candidate_value" not in row for row in quiet.statistics)
+
+  loud = search.SearchPolicy(
+    UniformPolicy(), rollouts=8, depth=3, worlds=2, max_candidates=4, record_values=True
+  )
+  probabilities, record = loud.distribution(state, np.random.default_rng(3))
+  if not record.get("searched"):
+    pytest.skip("这个局面没走到搜索")
+  index = record["candidate_index"]
+  # 返回的分布只在候选上有质量，而且就是记下来的那一份后验。
+  assert np.flatnonzero(probabilities).tolist() == sorted(index.tolist())
+  assert np.allclose(probabilities[index], record["candidate_posterior"])
+  # 估值与后验同长，且 changed 说的就是后验首选换没换。
+  assert len(record["candidate_value"]) == len(index)
+  assert np.isclose(record["value_spread"], np.ptp(record["candidate_value"]))

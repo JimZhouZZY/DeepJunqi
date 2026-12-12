@@ -895,6 +895,7 @@ class SearchPolicy:
     stratify=False,
     world_budget="fixed",
     opponent_oracle=0.0,
+    record_values=False,
   ):
     if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
       raise ValueError("search budgets must be positive")
@@ -909,6 +910,8 @@ class SearchPolicy:
     if world_budget not in WORLD_BUDGETS:
       raise ValueError(f"unknown world budget: {world_budget}")
     self.world_budget = world_budget
+    # 诊断用：把每个候选的搜索估值一并记进 statistics。默认关着，免得长跑时把它们一路攒在内存里。
+    self.record_values = bool(record_values)
     self.stratify = stratify
     self.search_beta = search_beta
     self.beta_variance_scale = beta_variance_scale
@@ -1143,6 +1146,10 @@ class SearchPolicy:
       value_spread=float(q.max() - q.min()),
       changed=bool(candidates[posterior.argmax()] != prior_choice),
     )
+    if self.record_values:
+      record["candidate_index"] = np.asarray(candidates, dtype=np.int64)
+      record["candidate_value"] = np.asarray(q, dtype=np.float64)
+      record["candidate_posterior"] = np.asarray(posterior, dtype=np.float64)
     probabilities = np.zeros(len(prior))
     probabilities[candidates] = posterior
     return finish(probabilities, True)
