@@ -2,14 +2,13 @@
 
 import json
 import unittest
-from base64 import b64encode
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
@@ -19,6 +18,7 @@ from junqi import (
   LAYOUT_SIZE,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
   SEATS,
   Game,
   Outcome,
@@ -699,7 +699,7 @@ class WebTests(unittest.TestCase):
     view = adjusted.game.observe(history_limit=policy.history_length, canonical=True)
     result = self.app.update(adjusted.id, "analysis", {"ply": 1})
     expected_global = view["global"].astype(np.float32)
-    expected_global[3] = 2 - 1 / 70
+    expected_global[3] = 2 - 1 / QUIET_LIMIT
     np.testing.assert_array_equal(policy.view["global"], expected_global)
     self.assertEqual(policy.view["global"].dtype, np.float32)
     for key in view.keys() - {"global"}:
@@ -727,7 +727,9 @@ class WebTests(unittest.TestCase):
     state = self.app.update(baseline.id, "quiet-urgency", {"ply": 1, "quiet_urgency_alpha": 3.5})
     self.assertEqual(state["ply"], 1)
     self.assertEqual(state["quiet"], 1)
-    self.assertAlmostEqual(state["quiet_observed"], 70 * (1 - (69 / 70) ** 3.5))
+    self.assertAlmostEqual(
+      state["quiet_observed"], QUIET_LIMIT * (1 - (1 - 1 / QUIET_LIMIT) ** 3.5)
+    )
     updated = self.app.update(baseline.id, "analysis", {"ply": 1})
     self.assertEqual(updated["quiet_urgency_alpha"], 3.5)
     self.assertAlmostEqual(float(policy.view["global"][3]), state["quiet_observed"], places=6)
@@ -889,22 +891,6 @@ class ExternalTests(unittest.TestCase):
     self.assertEqual(stale.exception.status, 409)
     self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
 
-  def test_jql_import_preserves_opening_slots_in_both_directions(self):
-    layout = judge.random_layouts(73)[self.seat].tolist()
-    codes = [13, 12, 11, 10, 9, 8, 7, 6, 5, 3, 4, 2]
-    grid = bytearray(30)
-    for cell, kind in zip(self.app.config["deployment_cells"][0], layout):
-      grid[cell] = codes[kind]
-    jql = b64encode(b"QQGame JQL File\0" + bytes(4) + grid).decode("ascii")
-    self.assertEqual(self.app.layouts({"seat": self.seat, "jql": jql}), {"layout": layout})
-    for supplied in ({"seat": self.seat, "jql": "!" * 68}, {"jql": jql}, {"seat": 4, "jql": jql}):
-      with self.assertRaises(RequestError):
-        self.app.layouts(supplied)
-    for direction in (-1, 1):
-      opening = self.create(layout, self.seat, direction)
-      cells = np.asarray(opening["cells"])
-      self.assertEqual(cells[self.app.config["deployment_cells"][self.seat], 2].tolist(), layout)
-
   def test_new_workbench_games_default_to_orange_first_and_counterclockwise(self):
     for mode in ("external", "human", "watch"):
       options = {"mode": mode, "seat": self.seat, "north_south": "model-1", "east_west": "model-1"}
@@ -950,7 +936,8 @@ class ExternalTests(unittest.TestCase):
         [cell[1] for cell in state["cells"]],
         [cell[1] if cell[1] >= 0 and alive[cell[1]] else -1 for cell in opening["cells"]],
       )
-      self.assertEqual((state["ply"], state["quiet"]), (ply + 1, ply + 1))
+      # 跳过不是走子，不计入连续无碰撞步数。
+      self.assertEqual((state["ply"], state["quiet"]), (ply + 1, 0))
       if not state["done"]:
         self.assertEqual(state["turn"], (actor - 1) % SEATS)
       self.assertEqual(state["pass_remaining"], remaining)
@@ -972,7 +959,7 @@ class ExternalTests(unittest.TestCase):
     self.assertTrue(self.app.config["resign_supported"])
     passed = self.app.update(game_id, "pass", {"ply": 0})
     state = self.app.update(game_id, "resign", {"ply": 1, "seat": 1})
-    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (2, 3, 1))
+    self.assertEqual((state["ply"], state["turn"], state["quiet"]), (2, 3, 0))
     self.assertEqual(state["pass_remaining"], passed["pass_remaining"])
     self.assertEqual(state["elimination_reasons"][1], "RESIGNED")
     self.assertEqual(state["history"][0][:4], [1, -1, -1, 0])
@@ -1155,20 +1142,20 @@ class ExternalTests(unittest.TestCase):
     reference = judge.game_from_layouts(layouts, first=0)
     state = self.create(layouts[self.seat], first=0)
     game_id = state["id"]
-    for _ in range(70):
+    for _ in range(QUIET_LIMIT):
       previous = state
       action = next(a for a in reference.legal_actions() if state["cells"][a % CELLS][1] == -1)
       report = {**self.quiet_report(state), "action": int(action)}
       reference.step(int(action))
       state = self.app.update(game_id, "move", report)
     self.assertTrue(reference.done)
-    self.assertEqual(state["quiet"], 70)
+    self.assertEqual(state["quiet"], QUIET_LIMIT)
     self.assertFalse(state["done"])
-    terminal = self.app.update(game_id, "amend", {"ply": 70, "winner": -1})
-    self.assertEqual(terminal["ply"], 70)
+    terminal = self.app.update(game_id, "amend", {"ply": QUIET_LIMIT, "winner": -1})
+    self.assertEqual(terminal["ply"], QUIET_LIMIT)
     self.assertTrue(terminal["done"])
     self.assertEqual(terminal["winner"], -1)
-    self.assertEqual(self.app.update(game_id, "undo", {"ply": 70}), previous)
+    self.assertEqual(self.app.update(game_id, "undo", {"ply": QUIET_LIMIT}), previous)
 
   def test_only_compatible_flags_are_offered_and_can_be_added_to_the_last_move(self):
     self.seat = 3
@@ -1259,6 +1246,52 @@ class ExternalTests(unittest.TestCase):
           self.assertEqual(self.app.update(game_id, "move", report), state)
     self.assertEqual(outcomes, set(Outcome))
     self.assertGreaterEqual(flag_events, 2)
+
+
+class BeliefSearchTests(unittest.TestCase):
+  """--belief 只改搜索采样隐藏阵型的方式，行棋权重与其余入口都不变。"""
+
+  def run_main(self, argv):
+    import utils.web as web
+
+    added = []
+    workbench = MagicMock()
+    workbench.config = {"models": []}
+    workbench.add_model.side_effect = lambda *a, **kw: added.append((a, kw))
+    with (
+      patch.object(web, "Workbench", return_value=workbench),
+      patch.object(web, "ThreadingHTTPServer") as server,
+      patch("sys.argv", ["utils.web", *argv]),
+    ):
+      server.return_value.__enter__.return_value.serve_forever.side_effect = KeyboardInterrupt
+      web.main()
+    return added
+
+  def test_belief_without_search_is_rejected(self):
+    with self.assertRaises(SystemExit):
+      self.run_main(["--belief", "belief.pt"])
+
+  def test_belief_reaches_every_search_model_and_shows_in_the_label(self):
+    from junqi.search import BeliefSampler
+
+    sampler = object()
+    with patch.object(BeliefSampler, "load", return_value=sampler) as load:
+      added = self.run_main(
+        ["--search-model", "a.pt", "--search-model", "b.pt", "--belief", "belief.pt"]
+      )
+    load.assert_called_once()
+    self.assertEqual(load.call_args.args[0], Path("belief.pt"))
+    self.assertEqual([args[2] for args, _ in added], [Path("a.pt"), Path("b.pt")])
+    for (_, label, checkpoint), options in added:
+      self.assertTrue(label.startswith(f"{checkpoint.name} · 搜索 "), label)
+      self.assertIn("信念", label)
+      self.assertIs(options["search"]["belief"], sampler)
+
+  def test_search_without_belief_samples_by_rule(self):
+    added = self.run_main(["--search-model", "a.pt"])
+    (_, label, _), options = added[0]
+    self.assertNotIn("信念", label)
+    self.assertIsNone(options["search"]["belief"])
 
 
 if __name__ == "__main__":

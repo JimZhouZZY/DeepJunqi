@@ -102,6 +102,8 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `Game`, `Batch`, and the four-dark `judge.CudaBatch` accept `allow_pass=True`. With it, `PASS_ACTION == CELLS**2` is a distinct legal action, invariant under rotation and reflection. CPU legal masks gain one slot and enabled CPU replay records carry `allow_pass: true`. A pass uses `-1` for both coordinates in `history`. Use `pass_history` for its actor. The `Game.pass_remaining` property uses absolute seat order, and canonical observations rotate the quota and history actor alongside other seat data.
 
+A pass uses one of the seat's five passes but does not count toward `QUIET_LIMIT` (71), the number of consecutive quiet moves that draws the game. With passes enabled the judge follows the platform no-move rule described in [淘汰、胜负和和棋](four-dark-rules.md#淘汰胜负和和棋). `game.step(RESIGN_ACTION + seat)` retires any living seat on the CPU judge. It is never listed among the legal actions, rotates with the seat under `transform_action`, and is stored in replay records like any other action. `last_flag_draw` now defaults to false everywhere: capturing the last flag wins.
+
 旧权重直接支持启用跳过的推理。普通走法分数采用原网络输出，只有跳过可走时选跳过。另有普通走法时，跳过相对最佳走法使用固定的保守先验，且次数越少，先验越低。以温度 1 为例，满额时跳过的权重为最佳普通走法的 1/100。贪心推理优先普通走法，采样推理可以主动跳过。权重的层名、形状和训练配置保持原样。
 
 `deployment_mask(seat, prefix)` returns a bit per `Kind` for the next deployment cell. Fill in the order given by `board()["deployment_cells"][seat]`. A full legal prefix returns zero. The simulation driver can combine four layouts and submit them through `judge.game_from_layouts` or `judge.reset_layouts`. Give each deployment policy only its own partial layout.
@@ -158,19 +160,96 @@ Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy
 
 ## 推理时搜索
 
-`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索的规则采样基线。学习信念网络尚未接入，`SearchPolicy(belief=...)` 是它的接入点，签名与 `sample_worlds(state, count, rng)` 相同。
+`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索。隐藏阵型默认按规则相容的近似均匀分布采样，也可由信念网络采样。`SearchPolicy(belief=...)` 接受签名与 `sample_worlds(state, count, rng)` 相同的采样器。
 
+- `information_states(record, seat, history_length, plies=None)` 重放一份棋谱，依次给出该席各决策点的信息状态，信念训练用它取样。
 - `information_state(game, history_length)` 由可信驱动调用，返回当前行棋席位的 `InformationState`：本席阵型、公开走法、逐步公开事件，以及本席在每一步之前看到的占位和身份候选。候选已并入公开的工兵标记、亮明棋种和阵亡出手子的工兵判定。真实棋局只在这里读取。
 - `build_constraints(state)` 跟踪四席各 25 枚初始棋子。存活子取当前候选，阵亡子取阵亡前的候选，再加上出手子可移动、未亮旗的阵亡子不是司令、所属席位未退场的被吃子不是军旗、无棋可走退场时仍能走动的位置只能是地雷或军旗等一元约束。两枚暗子之间的每次碰子按战果表成为二元约束。
 - `sample_layouts(constraints, rng)` 按最少候选优先回溯，取值按该席剩余库存加权，输出四席完整阵型。无约束时这等价于在阵型上均匀抽样，有约束时是近似。
-- `replay_world(state, layouts)` 在采样阵型上重放公开走法，要求本席看到的每一步事件和最终观测与真实对局逐项相同，否则丢弃。丢旗与无棋可走同时可能的退场、未退场席位必有可动子等约束只靠这一步筛掉。
-- `SearchPolicy.choose(state, rng)` 取先验概率不低于 `prior_floor` 的至多 `max_candidates` 个走法，在同一批世界上各强制走一步，其后四席都按行棋网络采样到 `depth` 步，用末端行棋席位的胜负概率差估值并换算到本席队伍，终局取真实结果。最终分布为 `exp((q + α·log ρ + β·log π) / (α + β))`，`ρ` 是训练所用的合法走法先验。只剩一个候选或没有抽到相容世界时直接按网络出手。
+- `replay_world(state, layouts)` 先核对本席的完整初始布阵，包括已阵亡的棋子，再由四暗裁判从开局重放所有走法。每一步的公开事件和最后的本席观测都须一致。丢旗与无棋可走都可能造成退场时，由裁判在候选阵型上实际结算。
+- `InformationTrace` 随对局逐步累积同样的观测，实战录入用它从本席的录入记录构建信息状态。
+- `SearchPolicy.distribution(state, rng)` 返回全部合法走法上的出手分布和这一步的搜索记录，`choose` 从中取动作。搜索取先验概率不低于 `prior_floor` 的至多 `max_candidates` 个走法，在同一批世界上各强制走一步，其后四席都按行棋网络采样到 `depth` 步，用末端行棋席位的胜负概率差估值并换算到本席队伍，终局取真实结果。只剩一个候选时直接走该步，未抽到相容世界时按原网络分布出手。
 
-`arena.play_game` 对声明 `needs_information_state` 的策略传入信息状态。下面的命令让同一权重的搜索队与直接采样队在每组阵型上换边各下一局，输出胜和负、配对得分与标准误、每次搜索耗时、采样求解失败率和重放拒绝率。
+对每个候选，把各模拟路径换算到本方视角后取均值 $Q_a$。设 $\pi$ 为行棋网络分布，$\rho$ 为合法走法先验，$k_n$、$k_m$ 分别对应 `--network-kl` 和 `--magnet-kl`。更新后的分布为
+
+$$
+p(a) \propto \exp\!\left(\frac{\beta Q_a+k_n\log\pi(a)+k_m\log\rho(a)}{k_n+k_m}\right).
+$$
+
+### 搜索可配置参数
+
+**推演预算与候选走法**
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--rollouts` | `256` | 每手由全部候选分用的推演预算，按候选数整除，每个候选至少分到一次。固定预算下若续走取首选，同一候选在同一世界只推演一次。 |
+| `--depth` | `16` | 每条推演的半回合数，包含强制执行的候选首步。提前终局时按赛果计分。 |
+| `--worlds` | `16` | 候选共享的初始世界数上限，也受每个候选的推演预算限制。 |
+| `--max-candidates` | `16` | 按行棋网络概率选入搜索的走法数上限。 |
+| `--prior-floor` | `0.01` | 候选的最低网络概率，网络首选始终保留。 |
+| `--batch-size` | `1024` | 一批同时推演的路径数上限。 |
+| `--world-budget` | `fixed` | `fixed` 给各候选相同预算。`early-stop` 先试最多 4 个世界，首选明显领先时停止。`prune-reallocate` 还会淘汰落后候选，把省下的预算分给接近的候选，最多补到 16 个世界。 |
+| `--stratify` | 关闭 | 候选碰子的结果有歧义时，生成双倍世界池，按首步战果分层抽回原定数量。 |
+| `--exchange-extension` | `0` | 截断时交战仍在继续或可以回吃，允许额外推演的半回合数。 |
+| `--quiet-prior-threshold` | `0`（关闭） | 最近一轮无交战、网络前两手都走空格且首选概率达到此值时，跳过搜索。 |
+
+**评分与落子**
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--search-beta` | `1.0` | 上式中推演均值 $Q_a$ 的乘数 $\beta$。 |
+| `--beta-variance-scale` | `0.0` | 取零时固定 $\beta$。正值指定参考方差，根据候选之间的估值方差调节 $\beta$。 |
+| `--network-kl` | `0.05` | 行棋网络分布的 KL 系数 $k_n$。 |
+| `--magnet-kl` | `0.002` | 合法走法先验的 KL 系数 $k_m$。 |
+| `--draw-value` | `0.0` | 推演中的和棋得分，也用于将价值头的胜和负概率换算为估值。 |
+| `--direct-temperature` | `1.0` | 直接行棋队的实战采样温度。取 1 时按网络原概率采样，取 0 时选首选。 |
+| `--rollout-temperature` | `1.0` | 强制首步之后，模拟续走的采样温度。取 0 时各席都走网络首选。 |
+| `--greedy` | 关闭 | 实战选最终策略概率最高的合法走法，模拟续走也选首选。开启后上述两项温度都取 0，暗子世界照常采样。 |
+
+**模型、设备与换边评测**
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--checkpoint` | 必填 | 搜索队和直接行棋队共用的行棋权重路径。 |
+| `--belief` | 规则采样 | 信念网络权重路径。省略时按规则约束近似均匀采样相容世界。 |
+| `--belief-mix` | `0.05` | 暗子身份采样时混入剩余库存分布的比例，取值为 0 到 1。默认 95% 来自信念网络，5% 按相容棋种的剩余枚数分配。 |
+| `--device` | `cpu` | 两队共用的推理设备，例如 `cuda:0`。 |
+| `--precision` | `fp32` | 行棋和信念网络的推理精度。支持 BF16 的 CUDA 设备搭配 Ataraxos 行棋权重可选 `bf16`。 |
+| `--setup` | 随机合法阵型 | 四席共用的布阵策略或阵型池路径。 |
+| `--pairs` | `16` | 换边开局数。每组固定四席阵型、先手和行棋方向，两队换边各下一盘，默认共 32 盘。 |
+| `--seed` | `420142` | 生成开局和对局随机种子的起始值。 |
+| `--allow-pass` | 关闭 | 允许席位按裁判规则主动跳过回合。 |
+| `--direction` | `1` | 行棋方向，`1` 为顺时针，`-1` 为逆时针。 |
+| `--output` | 仅标准输出 | 指定路径后，额外写入一份 JSON 评测报告。 |
 
 ```sh
-python -m junqi.search --checkpoint PATH --setup LAYOUTS.json --pairs 64 --device cuda \
-  --allow-pass --rollouts 256 --depth 16 --worlds 16 --network-kl 0.05 --output runs/search/report.json
+python -m junqi.search --checkpoint PATH --greedy
 ```
+
+直接调用 Python 采样器时，还可以调整以下参数。
+
+| 接口 | 参数与默认值 | 作用 |
+| --- | --- | --- |
+| `BeliefSampler` | `temperature=1.0` | 采样暗子身份时调整信念网络的分布，然后混入库存分布。温度须大于零，越低越偏向高概率棋种。 |
+| `sample_layouts` | `node_limit=4000` | 单次阵型回溯的节点预算。 |
+| `sample_layouts`、`sample_worlds` | `prior=None` | 可按棋子和棋种传入正权重，与剩余库存相乘，表达布阵偏好。 |
+| `sample_worlds`、`BeliefSampler.__call__` | `max_attempts=None` | 默认最多尝试目标世界数的 4 倍。信念采样未凑满时，规则采样另按剩余缺额的 4 倍尝试补齐。 |
+
+### 信念网络
+
+军棋的阵亡棋子不亮明身份，碰子只留下胜负关系。`AtaraxosBeliefNet` 因此预测其余三席共 75 枚初始棋子的棋种，阵亡子与活子一并建模，输出可直接交给 `replay_world`。
+
+| 部分 | 内容 |
+| --- | --- |
+| 编码器 | 与 `AtaraxosMoveNet` 同构，读取行棋席的模型观测。`--warm-start-encoder` 直接载入行棋权重。 |
+| 棋子 token | 活子取所在格的编码，阵亡子用共享的阵亡向量；再加阵位嵌入、`build_constraints` 给出的候选位图和最近 4 次碰子的编码。碰子编码记录攻守角色、战果和对方是哪一枚棋子。 |
+| 解码器 | 因果自注意力加对局面编码的交叉注意力，默认 4 层。每一枚的输入含上一枚已定的棋种。 |
+| 解码顺序 | `belief_frame(seat, direction)` 给出。席位按模型视角从下一席到上一席，席内从大本营一排向前。逆时针对局与观测一起镜像。 |
+
+训练用教师强制的交叉熵。候选位图之外和同席已用尽库存的棋种先屏蔽，只统计仍有多个可选棋种的棋子，并与按剩余库存猜测的基线对照。碰子的二元约束在训练时只作为输入特征。
+
+`BeliefSampler(model, device, mix=0.05)` 按解码顺序并行生成一批世界。每确定一枚就调用与规则采样相同的约束传播，所以库存和碰子关系始终成立。网络概率与按剩余库存加权的分布以 `mix` 混合，任何相容世界都保留非零概率。某一枚的所有取值都走进死路时放弃该世界，计入 `unsolved`。规则采样复用该局面的初始约束补齐缺额，补入的世界计入搜索记录的 `fallback`。信念网络的历史窗口可以比行棋网络长，`SearchPolicy` 按两者中较长的一个向驱动要观测。
+
+信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 
 顺时针与逆时针对局都可搜索，逆时针的模拟输入由 `agent.four_dark_batch_policy_inputs` 按模型约定镜像。当前限制：对局逐盘串行，搜索内部按 `batch_size` 批量推理；信息状态每步从头重放；`--draw-value` 默认 0，未计入训练使用的和棋与长度罚分。随机走子的对局中约 4% 的采样被重放拒绝。

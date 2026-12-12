@@ -27,6 +27,8 @@ _GAME_ROUTE = re.compile(
 )
 _SCENARIO_ROUTE = re.compile(rf"/api/scenarios/({SCENARIO_ID})(/analysis)?")
 _MAX_BODY = 4096
+# 最长的 JGS 复盘约 8 KiB，Base64 后仍远小于这个上限。
+_MAX_REPLAY_BODY = 64 * 1024
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -58,11 +60,11 @@ class Handler(BaseHTTPRequestHandler):
     if origin is not None and origin != f"http://{host}":
       raise RequestError("请求来源与工作台地址不同。", HTTPStatus.FORBIDDEN)
 
-  def read_json(self):
+  def read_json(self, limit=_MAX_BODY):
     if self.headers.get_content_type() != "application/json":
       raise RequestError("请求必须使用 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
     length = self.headers.get("Content-Length", "")
-    if not re.fullmatch(r"[0-9]{1,5}", length) or not 0 < int(length) <= _MAX_BODY:
+    if not re.fullmatch(r"[0-9]{1,5}", length) or not 0 < int(length) <= limit:
       raise RequestError("请求大小无效。")
     try:
       data = json.loads(self.rfile.read(int(length)).decode("utf-8"))
@@ -151,15 +153,17 @@ class Handler(BaseHTTPRequestHandler):
         return
       match = _GAME_ROUTE.fullmatch(path)
       scenario = _SCENARIO_ROUTE.fullmatch(path)
-      if path not in ("/api/games", "/api/layouts") and not (
+      if path not in ("/api/games", "/api/layouts", "/api/scenarios") and not (
         match and match[2] or scenario and scenario[2]
       ):
         raise RequestError("找不到操作。", HTTPStatus.NOT_FOUND)
-      data = self.read_json()
+      data = self.read_json(_MAX_REPLAY_BODY if path == "/api/scenarios" else _MAX_BODY)
       app = self.server.app
       with app.lock:
         if path == "/api/layouts":
           result = app.layouts(data)
+        elif path == "/api/scenarios":
+          result = app.import_replay(data)
         elif scenario:
           result = app.scenario_analysis(scenario[1], data)
         elif match:
@@ -183,6 +187,23 @@ def main():
     metavar="RULESET=PATH",
     help="预载行棋权重，例如 two-dark-v1=runs/two.pt；可重复传入",
   )
+  parser.add_argument(
+    "--search-model",
+    action="append",
+    default=[],
+    metavar="PATH",
+    help="预载带推理时搜索的四暗权重；可重复传入",
+  )
+  parser.add_argument("--search-rollouts", type=int, default=64)
+  parser.add_argument("--search-depth", type=int, default=8)
+  parser.add_argument("--search-candidates", type=int, default=8)
+  parser.add_argument("--search-network-kl", type=float, default=0.05)
+  parser.add_argument(
+    "--belief",
+    type=Path,
+    metavar="PATH",
+    help="搜索采样隐藏阵型用的信念网络权重；不传则在规则约束下近似均匀采样",
+  )
   parser.add_argument("--layouts", type=Path, help="human layout pool or deployment checkpoint")
   parser.add_argument(
     "--scenario",
@@ -195,12 +216,21 @@ def main():
     "--threads", type=int, default=min(4, os.cpu_count() or 1), help="CPU inference threads"
   )
   parser.add_argument("--device", default="cpu")
+  parser.add_argument(
+    "--precision",
+    choices=("fp32", "bf16"),
+    default="fp32",
+    help="四暗行棋权重与搜索的推理精度；bf16 需要原生支持 BF16 的 CUDA GPU",
+  )
   parser.add_argument("--port", type=int, default=8765)
   parser.add_argument("--ruleset", choices=MODEL_RULESETS, default=RULESET)
   parser.add_argument("--host", choices=("127.0.0.1", "localhost"), default="127.0.0.1")
   args = parser.parse_args()
   if args.threads < 1 or not 0 <= args.port <= 65535:
     parser.error("threads must be positive and port must be between 0 and 65535")
+  # 信念网络只在搜索里采样隐藏阵型，没有 --search-model 时它一次也不会被调用。
+  if args.belief is not None and not args.search_model:
+    parser.error("--belief 只作用于搜索，请同时传入 --search-model")
 
   try:
     if args.layouts and args.layouts.suffix.lower() != ".json":
@@ -215,7 +245,13 @@ def main():
       setup = load_setup_policy(args.layouts, args.device)
       label = "人类阵型池" if isinstance(setup, HumanLayoutPolicy) else "预设布阵策略"
     app = Workbench(
-      models, setup, label, load_scenarios(args.scenario), device=args.device, threads=args.threads
+      models,
+      setup,
+      label,
+      load_scenarios(args.scenario),
+      device=args.device,
+      threads=args.threads,
+      precision=args.precision,
     )
     for item in args.model:
       ruleset, _, path = item.partition("=")
@@ -223,6 +259,25 @@ def main():
         parser.error("--model 使用 four-dark-v1=路径 或 two-dark-v1=路径")
       checkpoint = Path(path)
       app.add_model(ruleset, checkpoint.name, checkpoint)
+    belief = None
+    if args.belief is not None:
+      from junqi.search import BeliefSampler
+
+      belief = BeliefSampler.load(args.belief, args.device, precision=args.precision)
+    for path in args.search_model:
+      checkpoint = Path(path)
+      label = (
+        f"{checkpoint.name} · 搜索 {args.search_rollouts}×{args.search_depth}"
+        f" β={args.search_network_kl:g}{' · 信念' if belief is not None else ''}"
+      )
+      options = {
+        "rollouts": args.search_rollouts,
+        "depth": args.search_depth,
+        "max_candidates": args.search_candidates,
+        "network_kl": args.search_network_kl,
+        "belief": belief,
+      }
+      app.add_model(RULESET, label, checkpoint, search=options)
     # 启动时指定的四暗模型优先列入默认对阵。
     app.config["models"].sort(key=lambda model: model["id"] in ("strong", "random"))
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:

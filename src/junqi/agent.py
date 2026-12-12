@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 
 TABULAR_SETUP_FORMAT = "junqi-setup-v1"
 HUMAN_LAYOUT_FORMAT = "junqi-human-layouts-v2"
+FOUR_DARK_BELIEF_FORMAT = "four-dark-belief-v1"
 
 
 # 观测与合法动作打包：保留行顺序、原始 dtype 和终局占位动作。
@@ -207,6 +209,40 @@ def four_dark_batch_policy_inputs(observation, ids, direction):
   )
 
 
+def fit_history(observation, length):
+  """把批量观测的历史窗口裁剪或左填充到 `length`，时间顺序与真实事件计数保持一致。"""
+  history = observation["history"]
+  available = history.shape[1]
+  if available == length:
+    return observation
+  fitted = dict(observation)
+  if available > length:
+    # Preserve the engine's unpadded event count when cropping.
+    fitted["history"] = history[:, available - length :]
+    if "pass_history" in observation:
+      fitted["pass_history"] = observation["pass_history"][:, available - length :]
+    global_features = observation["global"].copy()
+    global_features[:, 10] = np.minimum(global_features[:, 10], length)
+    fitted["global"] = global_features
+  else:
+    fitted["history"] = np.pad(
+      history, ((0, 0), (length - available, 0), (0, 0)), constant_values=-1
+    )
+    if "pass_history" in observation:
+      fitted["pass_history"] = np.pad(
+        observation["pass_history"], ((0, 0), (length - available, 0)), constant_values=-1
+      )
+  return fitted
+
+
+def four_dark_model_cells(seat, direction):
+  """返回绝对格点到该席模型观测格点的映射，与 `four_dark_policy_inputs` 的视角一致。"""
+  cells = np.argsort(np.asarray(board()["rotations"])[seat])
+  if direction != 1:
+    cells = _four_dark_mirror()[0][cells]
+  return cells.astype(np.int64)
+
+
 def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   from .judge import is_two_dark
   from .networks import AtaraxosMoveNet, PolicyValueNet
@@ -219,6 +255,32 @@ def make_move_network(architecture="graph", *, ruleset=RULESET, **config):
   raise ValueError(f"unsupported move architecture {architecture!r} for {ruleset!r}")
 
 
+def validate_inference_precision(device, precision):
+  """载入策略时检查目标卡的原生 BF16 能力。"""
+  import torch
+
+  device = torch.device(device)
+  if precision not in ("fp32", "bf16"):
+    raise ValueError("precision must be fp32 or bf16")
+  if precision == "bf16":
+    if device.type == "cuda" and torch.cuda.is_available():
+      with torch.cuda.device(device):
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+          return
+    raise ValueError("bf16 requires a CUDA GPU with native BF16 support")
+
+
+@contextmanager
+def inference_autocast(device, precision):
+  """PyTorch 创建 BF16 上下文时也查询当前卡，前向结束后恢复原设备。"""
+  import torch
+
+  bf16 = precision == "bf16"
+  with torch.cuda.device(device) if bf16 else nullcontext():
+    with torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=bf16):
+      yield
+
+
 class CheckpointPolicy:
   def __init__(
     self,
@@ -229,6 +291,7 @@ class CheckpointPolicy:
     temperature=1.0,
     reversal_penalty=0.0,
     take_last_flag=False,
+    precision="fp32",
   ):
     import torch
 
@@ -242,8 +305,12 @@ class CheckpointPolicy:
     self.greedy = self.temperature == 0
     self.reversal_penalty = float(reversal_penalty)
     self.take_last_flag = take_last_flag
+    validate_inference_precision(self.device, precision)
     self.model, checkpoint, _ = load_move_model(path, self.device)
     self.requires_piece_support = checkpoint["model_config"].get("architecture") == "ataraxos"
+    if precision == "bf16" and not self.requires_piece_support:
+      raise ValueError("bf16 inference requires an Ataraxos checkpoint")
+    self.precision = precision
     self.model.requires_grad_(False)
     self.requires_capture_counts = getattr(self.model, "use_capture_counts", False)
     self.generator = None if self.greedy else torch.Generator(device=self.device)
@@ -259,45 +326,18 @@ class CheckpointPolicy:
       raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with piece_support")
     if self.requires_capture_counts and "capture_counts" not in observation:
       raise RuntimeError("Ataraxos inference requires the rebuilt Junqi engine with capture_counts")
-    history = observation["history"]
-    # 输入窗口按权重配置裁剪或左填充，时间顺序与真实事件计数保持一致。
-    available = history.shape[1]
-    model_history = self.model.history_length
-    policy_observation = observation
-    if available != model_history:
-      policy_observation = dict(observation)
-      if available > model_history:
-        # Preserve the engine's unpadded event count when cropping.
-        policy_observation["history"] = history[:, available - model_history :]
-        if "pass_history" in observation:
-          policy_observation["pass_history"] = observation["pass_history"][
-            :, available - model_history :
-          ]
-        global_features = observation["global"].copy()
-        global_features[:, 10] = np.minimum(global_features[:, 10], model_history)
-        policy_observation["global"] = global_features
-      else:
-        policy_observation["history"] = np.pad(
-          history,
-          ((0, 0), (model_history - available, 0), (0, 0)),
-          constant_values=-1,
-        )
-        if "pass_history" in observation:
-          policy_observation["pass_history"] = np.pad(
-            observation["pass_history"],
-            ((0, 0), (model_history - available, 0)),
-            constant_values=-1,
-          )
+    policy_observation = fit_history(observation, self.model.history_length)
     padded = pad_legal(ids, offsets)
     legal = torch.as_tensor(padded, device=self.device)
     inputs = tensor_observation(
       policy_observation, self.device, include_capture_counts=self.requires_capture_counts
     )
-    if distribution and self.requires_piece_support:
-      logits, value = self.model(inputs, legal, return_outcome_logits=True)
-    else:
-      logits, value = self.model(inputs, legal)
-    return padded, legal, logits, value
+    with inference_autocast(self.device, self.precision):
+      if distribution and self.requires_piece_support:
+        logits, value = self.model(inputs, legal, return_outcome_logits=True)
+      else:
+        logits, value = self.model(inputs, legal)
+    return padded, legal, logits.float(), value
 
   def predict(self, observation, ids, offsets):
     """Return NumPy arrays for padded legal IDs, raw logits, and value.
@@ -312,7 +352,7 @@ class CheckpointPolicy:
       observation = {key: value[None] for key, value in observation.items()}
     with torch.inference_mode():
       padded, _, logits, value = self._forward(observation, ids, offsets, distribution=True)
-      return padded, logits.cpu().numpy(), value.cpu().numpy()
+      return padded, logits.cpu().numpy(), value.float().cpu().numpy()
 
   def __call__(self, observation, ids, offsets, rng):
     import torch
@@ -799,6 +839,20 @@ def load_move_model(path, device, *, ruleset=RULESET, use_ema=False, coordinate_
     checkpoint, device, ruleset=ruleset, use_ema=use_ema, coordinate_format=coordinate_format
   )
   return model, checkpoint, key
+
+
+def load_belief_model(path, device="cpu"):
+  """读取四暗自回归信念网络，返回推理模式的模型和原检查点。"""
+  import torch
+
+  from .networks import AtaraxosBeliefNet
+
+  checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+  if checkpoint.get("format") != FOUR_DARK_BELIEF_FORMAT:
+    raise ValueError(f"unsupported belief checkpoint: {path}")
+  model = AtaraxosBeliefNet(**checkpoint["config"]).to(device)
+  model.load_state_dict(checkpoint["model"])
+  return model.eval().requires_grad_(False), checkpoint
 
 
 def masked_action_logits(logits, counts):

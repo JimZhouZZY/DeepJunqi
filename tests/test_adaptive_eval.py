@@ -22,6 +22,8 @@ def test_eval_freezes_latest_qualifying_snapshot_and_recovers_pending(tmp_path, 
     batch_size=10,
     history_length=64,
     devices=["cpu"],
+    drain=False,
+    backfill=None,
   )
 
   class Layouts:
@@ -155,3 +157,150 @@ def test_manually_selected_opponent_requires_a_matching_completed_report(tmp_pat
     adaptive_eval._freeze_opponent(
       [dict(report, candidate_sha256="different")], snapshots, report_dir
     )
+
+
+def _protocol_args(tmp_path, **overrides):
+  setup = tmp_path / "holdout.json"
+  setup.write_text("test fixture", encoding="utf-8")
+  report_dir = tmp_path / "panel"
+  report_dir.mkdir(exist_ok=True)
+  defaults = dict(
+    run_dir=tmp_path / "trainer",
+    report_dir=report_dir,
+    setup=setup,
+    pairs=10,
+    seed=2026111399,
+    batch_size=10,
+    history_length=64,
+    devices=["cpu"],
+    drain=False,
+    backfill=None,
+  )
+  return Namespace(**{**defaults, **overrides})
+
+
+def test_the_judge_fingerprint_is_stable_across_calls():
+  # 面板拿它判断“还是同一套规则吗”，所以同一个引擎必须每次给出同一个值。
+  assert adaptive_eval.judge_fingerprint() == adaptive_eval.judge_fingerprint()
+  assert len(adaptive_eval.judge_fingerprint()) == 16
+
+
+def test_the_fingerprint_follows_the_rules_not_the_seed():
+  # 换探针的种子要换指纹，否则它根本没在看裁判。
+  assert adaptive_eval.judge_fingerprint(seed=1) != adaptive_eval.judge_fingerprint(seed=2)
+
+
+def test_a_panel_written_by_another_judge_is_refused(tmp_path):
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  assert stored["judge_fingerprint"] == adaptive_eval.judge_fingerprint()
+  adaptive_eval.write_json(path, dict(stored, judge_fingerprint="0123456789abcdef"))
+  with pytest.raises(ValueError, match="the rules differ"):
+    adaptive_eval._validate_protocol(args)
+
+
+def test_a_panel_from_before_the_fingerprint_adopts_the_current_judge(tmp_path):
+  # 指纹是后加的：先前写下的面板里没有这一项，不该因此拒绝继续。
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  del stored["judge_fingerprint"]
+  adaptive_eval.write_json(path, stored)
+  adaptive_eval._validate_protocol(args)
+  assert adaptive_eval._read(path)["judge_fingerprint"] == adaptive_eval.judge_fingerprint()
+
+
+def test_draining_takes_every_checkpoint_past_the_last_report(tmp_path):
+  run = tmp_path / "trainer"
+  run.mkdir()
+  for update in (4, 6, 8):
+    (run / f"checkpoint_{update:06d}.pt").write_bytes(str(update).encode())
+  reports = [{"candidate_update": 4}]
+
+  def updates(drain):
+    return sorted(
+      adaptive_eval._snapshot_update(path)
+      for path in adaptive_eval.pending_snapshots(run, reports, drain)
+    )
+
+  assert updates(drain=True) == [6, 8]
+  # 不排空时只看最新的那个，积压的 6 就留到下一次。
+  assert updates(drain=False) == [8]
+  assert sorted(
+    adaptive_eval._snapshot_update(path)
+    for path in adaptive_eval.pending_snapshots(run, [], drain=True)
+  ) == [4, 6, 8]
+
+
+def test_backfill_takes_the_gaps_a_sparse_panel_left_behind(tmp_path):
+  # 面板按 4 的间隔走过一遍之后想加密：中间那些检查点的代数都小于最后一份报告，
+  # 排空那条路按代数向前取，会把它们全部当成旧的跳过。
+  run = tmp_path / "trainer"
+  run.mkdir()
+  for update in (4, 6, 8, 10, 12):
+    (run / f"checkpoint_{update:06d}.pt").write_bytes(str(update).encode())
+  reports = [{"candidate_update": 4}, {"candidate_update": 8}, {"candidate_update": 12}]
+
+  def updates(**kwargs):
+    return [
+      adaptive_eval._snapshot_update(path)
+      for path in adaptive_eval.pending_snapshots(run, reports, **kwargs)
+    ]
+
+  assert updates(drain=True) == []
+  # 从旧到新，这样一边评一边就把空档从左往右填上。
+  assert updates(drain=False, backfill=0) == [6, 10]
+  # 补密不挑排空：两个都给时也只看“有没有报告”。
+  assert updates(drain=True, backfill=0) == [6, 10]
+  # 起点把更早的空档挡在外面：收件箱里的旧检查点不该被顺手评一遍。
+  assert updates(drain=False, backfill=10) == [10]
+  # backfill=0 不是“没给”：零也要走补密这条路，不能被当成假值。没给时还是老样子，
+  # 不排空就只看最新的那个。
+  assert updates(drain=False, backfill=None) == [12]
+  # 全评过了就什么都不剩，而不是把最新的那个再评一遍。
+  assert not [
+    adaptive_eval._snapshot_update(path)
+    for path in adaptive_eval.pending_snapshots(
+      run, [{"candidate_update": u} for u in (4, 6, 8, 10, 12)], drain=False, backfill=0
+    )
+  ]
+
+
+def test_revision_json_can_seal_a_panel_against_another_judge(tmp_path):
+  # 旧面板的协议里没有指纹，不该因此被新裁判顺手认领：换代时在 revision.json
+  # 里记下旧指纹，这一次补写就该被拦住。
+  args = _protocol_args(tmp_path)
+  adaptive_eval._validate_protocol(args)
+  path = args.report_dir / "protocol.json"
+  stored = adaptive_eval._read(path)
+  del stored["judge_fingerprint"]
+  adaptive_eval.write_json(path, stored)
+  adaptive_eval.write_json(
+    args.report_dir / "revision.json", {"judge_fingerprint": "0123456789abcdef"}
+  )
+  with pytest.raises(ValueError, match="the rules differ"):
+    adaptive_eval._validate_protocol(args)
+  assert "judge_fingerprint" not in adaptive_eval._read(path)
+
+
+def test_an_empty_inbox_and_a_drained_one_read_differently(tmp_path, capsys, monkeypatch):
+  # 排空到头时 inbox 里还有上百个检查点，报成“一个都还没有”会让人以为同步断了。
+  monkeypatch.setattr(
+    adaptive_eval, "_freeze_opponent", lambda *_: (adaptive_eval.STRONG, None, None)
+  )
+  args = _protocol_args(tmp_path)
+  args.run_dir.mkdir()
+  adaptive_eval._run(args)
+  assert "no numbered checkpoint yet" in capsys.readouterr().out
+
+  args.drain = True
+  (args.run_dir / "checkpoint_000008.pt").write_bytes(b"8")
+  adaptive_eval.write_json(
+    args.report_dir / "checkpoint_000008.json",
+    [{"candidate_update": 8, "candidate_sha256": "x", "evaluation_completed_at": "now"}],
+  )
+  adaptive_eval._run(args)
+  assert "no numbered checkpoint past 8" in capsys.readouterr().out

@@ -1022,6 +1022,15 @@ async function startFourDark() {
     }
 
     showValue(data.value, data.expected_value);
+    // 带搜索的模型说明候选概率的来源，以及这一步没有搜索的原因。
+    const search = data.search;
+    el("policy-source").textContent = !search
+      ? "策略概率"
+      : search.searched
+        ? "搜索 " + search.rollouts + " 次 · " + search.seconds.toFixed(1) + " 秒"
+        : search.reason
+          ? "未搜索：" + search.reason
+          : "仅一个候选，未搜索";
     showCandidates(data.moves.map((move) => policyRow(move, frame)));
     const recorded = el("recorded-move");
     recorded.hidden = !data.recorded_move;
@@ -1581,10 +1590,12 @@ async function startFourDark() {
     try {
       const body = { seat };
       if (file) {
-        if (file.size !== 50) throw new Error("QQ 军棋阵型文件应为 50 字节。");
+        if (file.size !== 50) throw new Error("阵型文件应为 50 字节。");
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (formationRequest !== token) return;
         body.jql = btoa(String.fromCharCode(...bytes));
+        // 阵型的左右手随行棋顺序而定，导入后再改行棋顺序需要重新导入。
+        body.direction = Number(el("direction").value);
       }
       const result = await request("/api/layouts", body);
       if (formationRequest !== token) return;
@@ -1676,6 +1687,34 @@ async function startFourDark() {
     schedule();
   }
 
+  // 上传外部对局的复盘文件，服务端按裁判规则逐手核对后加入棋谱列表。
+  async function importReplay(file) {
+    const status = el("replay-status");
+    const button = el("import-replay");
+    button.disabled = true;
+    status.textContent = "正在导入 " + file.name + "…";
+    try {
+      if (file.size > 32768) throw new Error("JGS 复盘文件不应超过 32 KiB。");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      for (const byte of bytes) binary += String.fromCharCode(byte);
+      const { id, title } = await request("/api/scenarios", { name: file.name, jgs: btoa(binary) });
+      const select = el("scenario-select");
+      if (![...select.options].some((option) => option.value === id)) {
+        select.add(new Option(title, id));
+        config.scenarios.push({ id, title });
+      }
+      select.value = id;
+      el("open-scenario").disabled = false;
+      status.textContent = "已导入「" + title + "」。";
+      await loadScenario(id, el("scenario-model").value);
+    } catch (exception) {
+      status.textContent = "导入失败。 " + exception.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function loadScenario(id, model) {
     const ticket = ++openingRequest;
     const { metadata, frames: recordedFrames } = await request("/api/scenarios/" + id);
@@ -1738,6 +1777,12 @@ async function startFourDark() {
       pinned = preview = null;
       renderBoard();
     }
+  });
+  el("import-replay").addEventListener("click", () => el("replay-file").click());
+  el("replay-file").addEventListener("change", (event) => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (file) importReplay(file);
   });
   el("scenario-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1886,8 +1931,8 @@ async function startFourDark() {
       el("external-model").value = el("scenario-model").value = model.id;
     });
     const scenarios = config.scenarios ?? [];
-    const option = el("setup-mode").querySelector('[value="scenario"]');
-    option.hidden = option.disabled = !scenarios.length;
+    // 没有预载棋谱时仍可进入「局面复盘」上传 JGS。
+    el("open-scenario").disabled = !scenarios.length;
     el("setup-mode").querySelector('[value="external"]').disabled = !config.external_play;
     for (const { id, title } of scenarios) el("scenario-select").add(new Option(title, id));
     renderSetupMode();

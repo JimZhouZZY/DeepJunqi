@@ -58,13 +58,13 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py / titan/ / eit/ · 训练与监控"]
+    ops["adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>elo.py · 等级分<br/>monitor.py / titan/ · 训练与监控"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
-    search["search.py · 四暗推理时搜索：相容世界采样、截断模拟与单步策略更新"]
+    search["search.py · 四暗推理时搜索<br/>搜索相容世界 · 搜索行棋决策"]
     joint["joint_train.py · 双暗联合训练"]
-    belief["belief_train.py · 双暗暗子身份预测训练"]
+    belief["belief_train.py · 信念训练：双暗逐子身份预测，四暗自回归阵型预测"]
     rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
     move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
@@ -75,7 +75,7 @@ flowchart TD
     judge["judge.py / 原生接口 · 局面、合法动作与推进"]
     joint --> move & setup & rewards
     move & setup --> rewards
-    belief --> arena & agent & nets & judge
+    belief --> arena & search & agent & nets & judge
     move & setup & arena --> agent
     arena --> search
     search --> agent & judge & move
@@ -173,7 +173,7 @@ python -m junqi.joint_train --output-dir runs/two-dark-joint --envs 32 --updates
 信念模型估计每枚存活敌子属于各个棋种的概率。固定已有行棋策略生成自博弈棋谱，以开局布阵中的真实身份作标签。模型从行动方可见的棋面和走子历史学习，在裁判给出的候选棋种中预测身份。只有仍有多个候选的敌子参与训练和验证。
 
 ```sh
-python -m junqi.belief_train --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
+python -m junqi.belief_train --ruleset two-dark-v1 --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
 ```
 
 示例使用联合训练权重中的布阵策略生成开局。如果使用单独训练的行棋权重，则加上 `--layout-library runs/two-dark/layouts.npz` 指定阵型来源。验证按整局划分，对照候选棋种等概率猜测的基线，报告负对数似然和身份识别准确率。[信念训练说明](docs/two-dark-handoff.md#固定局面诊断和信念训练)
@@ -230,6 +230,17 @@ python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --outp
 python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
 
+### 训练：信念与搜索
+
+四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型。它读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。固定行棋策略下完整对局，以真实阵型作标签。
+
+```sh
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --greedy --device cuda
+```
+
+每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。
+
 ### 对战评估
 
 ```sh
@@ -237,6 +248,13 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 ```
 
 四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋局数与最长静默段的中位数。候选和对手均可使用权重路径或内置策略名。
+
+### 推理时搜索
+
+- **搜索相容世界**。固定本席布阵，根据公开走法、交战结果和各席棋种库存，为其余三席的暗子采样可能的身份。默认在规则约束下近似均匀采样；传入 `--belief` 时，由信念网络逐枚采样，缺额再由规则采样补充。裁判用**每份阵型重放棋谱**，只保留逐手公开事件和本席当前观测都吻合的世界。
+- **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。
+
+[搜索可配置参数](docs/four-dark-python-api.md#搜索可配置参数)
 
 ## Elo
 
@@ -282,6 +300,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [模型战力表](docs/two-dark-elo.md) | v12 正式训练的 Elo、名次与胜和负场数 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
+| 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 搜索预算、分数权重与选择性续走的配对评测 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
