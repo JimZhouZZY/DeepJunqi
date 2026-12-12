@@ -1,7 +1,7 @@
 from copy import deepcopy
 from dataclasses import replace
 from itertools import permutations
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -20,6 +20,7 @@ from junqi import (
   board_adjacency,
   judge,
   search,
+  transform_action,
 )
 from junqi.agent import four_dark_batch_policy_inputs, four_dark_policy_inputs, pad_legal
 from junqi.arena import play_game
@@ -312,6 +313,222 @@ def test_updated_policy_matches_the_regularized_objective():
   assert np.allclose(frozen, prior, atol=1e-4)
   with pytest.raises(ValueError):
     search.updated_policy(values, np.log(prior), np.log(magnet), network_kl=0, magnet_kl=0)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_combat_strata_follow_the_candidate_target_in_both_directions(direction):
+  game = judge.game_from_layouts(
+    judge.random_layouts(12), first=3, direction=direction, allow_pass=True
+  )
+  state = search.information_state(game, 8)
+  targets = set()
+  for step in state.step_actions:
+    strata = search._combat_strata(state, [step])
+    if step == PASS_ACTION:
+      assert not strata
+      continue
+    src, dst = divmod(transform_action(int(step), state.seat), CELLS)
+    if state.final["cells"][dst, 1] < 0:
+      assert not strata
+      continue
+    [(target, outcomes)] = strata
+    targets.add(target)
+    assert target == dst
+    expected = search.combat_outcomes()[state.final["cells"][src, 2]].copy()
+    expected[Kind.FLAG] = 0
+    np.testing.assert_array_equal(outcomes, expected)
+
+    # 已知身份和两种身份战果相同的目标不需要扩大采样池。
+    supports = state.supports.copy()
+    for domain in (1 << Kind.ENGINEER, (1 << Kind.ENGINEER) | (1 << Kind.PLATOON)):
+      supports[-1, dst] = domain
+      assert not search._combat_strata(replace(state, supports=supports), [step])
+    supports[-1, dst] |= 1 << Kind.FLAG
+    assert search._combat_strata(replace(state, supports=supports), [step])
+  assert len(targets) == 2
+
+
+def test_stratified_selection_preserves_mass_without_forcing_rare_outcomes(monkeypatch):
+  games = list(range(13))
+  kinds = np.array([0] + [1] * 4 + [2] * 8)
+  monkeypatch.setattr(judge, "snapshot", lambda i: {"board": np.array([[1, kinds[i]]])})
+  strata = [(0, np.arange(3))]
+  rng = np.random.default_rng(20)
+  assert search._select_worlds(games, 14, strata, rng) is games
+
+  # 穷举所有随机起点，池大小不整除预算时也应保证每个世界等概率入选。
+  totals = np.zeros(len(games), dtype=int)
+  for offset in range(len(games)):
+    draw = Mock()
+    draw.permutation.return_value = np.arange(len(games))
+    draw.integers.return_value = offset
+    selected = search._select_worlds(games, 5, strata, draw)
+    assert len(set(selected)) == 5
+    counts = np.bincount(kinds[selected], minlength=3)
+    assert np.all(np.abs(counts - np.array([1, 4, 8]) * 5 / 13) < 1)
+    totals[selected] += 1
+  np.testing.assert_array_equal(totals, 5)
+
+
+def test_stratification_expands_only_the_world_pool_and_shares_the_selected_games():
+  game = judge.game_from_layouts(judge.random_layouts(12), first=3, direction=-1, allow_pass=True)
+  state = search.information_state(game, 8)
+  attacks = [i for i, step in enumerate(state.step_actions) if search._combat_strata(state, [step])]
+  quiet = [
+    i for i, step in enumerate(state.step_actions) if not search._combat_strata(state, [step])
+  ]
+  for indices, pool in ((attacks, 8), (quiet, 4)):
+    logits = np.full(len(state.step_actions), -100.0)
+    logits[indices[:2]] = [0.0, 1.0]
+    policy = search.SearchPolicy(
+      UniformPolicy(),
+      worlds=4,
+      rollouts=8,
+      depth=1,
+      stratify=True,
+      greedy=True,
+      rollout_temperature=0,
+    )
+    with patch.object(policy, "_rollout", wraps=policy._rollout) as rollout:
+      _, row = policy.distribution(state, np.random.default_rng(3), root_logits=logits)
+    assert row["pool_size"] == pool and row["worlds"] == 4 and row["rollouts"] == 8
+    games = rollout.call_args.args[1]
+    assert games[:4] == games[4:]
+    assert policy.summary()["stratified_searches"] == int(pool == 8)
+
+
+def test_greedy_search_cli_selects_top_moves_on_both_teams_and_in_rollouts(monkeypatch):
+  def verify(candidate, direct, **options):
+    assert candidate.greedy and candidate.rollout_temperature == 0
+    assert candidate.policy is direct
+    assert candidate.world_budget == "prune-reallocate"
+    return {}
+
+  monkeypatch.setattr(search, "evaluate_search", verify)
+  with patch("junqi.agent.CheckpointPolicy") as load:
+    load.return_value = UniformPolicy()
+    search.main(["--checkpoint", "test.pt", "--greedy", "--world-budget", "prune-reallocate"])
+    load.assert_called_once()
+    assert load.call_args.kwargs["temperature"] == 0
+
+
+@pytest.mark.parametrize(
+  "mode,clear_leader,requested,stages",
+  [
+    ("fixed", True, [8], [32]),
+    ("early-stop", True, [8], [16]),
+    ("early-stop", False, [8], [16, 16]),
+    ("prune-reallocate", True, [8], [16]),
+    ("prune-reallocate", False, [8, 4], [16, 8, 8]),
+  ],
+)
+def test_world_budgets_share_worlds_and_preserve_the_rollout_cap(
+  mode, clear_leader, requested, stages
+):
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  logits = np.full(len(state.step_actions), -100.0)
+  logits[:4] = 0
+  draws, batches, seen = [], [], set()
+
+  def draw(state, count, rng):
+    start = sum(draws)
+    draws.append(count)
+    return search.WorldSample(list(range(start, start + count)), count, 0, 0)
+
+  def simulate(state, worlds, forced, rng):
+    trials = list(zip(forced.tolist(), worlds))
+    assert len(set(trials)) == len(trials) and seen.isdisjoint(trials)
+    seen.update(trials)
+    batches.append(len(trials))
+    # 首选测试保留一个明显赢家；淘汰测试保留最后两个并列候选。
+    winners = state.step_actions[3:4] if clear_leader else state.step_actions[2:4]
+    return np.isin(forced, winners).astype(float)
+
+  policy = search.SearchPolicy(
+    UniformPolicy(),
+    belief=draw,
+    world_budget=mode,
+    worlds=8,
+    rollouts=32,
+    max_candidates=4,
+    greedy=True,
+    magnet_kl=0,
+  )
+  with patch.object(policy, "_rollout", simulate):
+    prob, row = policy.distribution(state, np.random.default_rng(4), root_logits=logits)
+  assert prob.argmax() == (3 if clear_leader else 2)
+  assert np.isclose(prob.sum(), 1) and row["changed"]
+  assert draws == requested and batches == stages
+  assert row["rollouts"] == sum(stages) <= 32
+  assert row["pool_size"] == row["attempts"] == sum(draws)
+  assert row["worlds"] == (4 if len(stages) == 1 and mode != "fixed" else sum(draws))
+  assert not policy.summary()["stratified_searches"]
+  if len(draws) == 2:
+    assert np.count_nonzero(prob) == 2
+
+
+def test_adaptive_budget_handles_incomplete_world_pool_without_extra_sampling():
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  draw = Mock(spec=[], return_value=search.WorldSample([0, 1], 8, 6, 0))
+  policy = search.SearchPolicy(
+    UniformPolicy(),
+    belief=draw,
+    world_budget="prune-reallocate",
+    worlds=8,
+    max_candidates=4,
+    rollouts=32,
+    batch_size=3,
+    prior_floor=0,
+  )
+  with patch.object(
+    policy, "_rollout", side_effect=lambda state, games, forced, rng: np.zeros(len(games))
+  ):
+    _, row = policy.distribution(state, np.random.default_rng(0))
+  draw.assert_called_once()
+  assert (row["rollouts"], row["worlds"], row["unsolved"]) == (8, 2, 6)
+  with pytest.raises(ValueError, match="world budget"):
+    search.SearchPolicy(UniformPolicy(), world_budget="typo")
+
+
+def test_greedy_plays_the_maximum_of_the_final_policy_after_search_changes_the_favorite():
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  prior = np.zeros(len(state.step_actions))
+  prior[:2] = [0.8, 0.2]
+  log_prior = np.log(prior, where=prior > 0, out=np.full_like(prior, -np.inf))
+  policy = search.SearchPolicy(
+    UniformPolicy(),
+    greedy=True,
+    worlds=1,
+    rollouts=2,
+    belief=lambda state, count, rng: search.WorldSample([0], 1, 0, 0),
+  )
+  # 网络偏好第一手，推演后第二手更好；选择时直接映射回裁判动作编号。
+  with (
+    patch.object(policy, "_root", return_value=(log_prior, np.zeros_like(prior))),
+    patch.object(policy, "_rollout", return_value=np.array([-1.0, 1.0])),
+  ):
+    rng = Mock(spec=[])
+    probabilities, _ = policy.distribution(state, rng)
+    assert prior.argmax() == 0 and probabilities.argmax() == 1
+    assert policy.choose(state, rng) == state.step_actions[probabilities.argmax()]
+
+
+def test_greedy_rollout_does_not_repeat_the_same_world():
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  policy = search.SearchPolicy(
+    UniformPolicy(),
+    worlds=3,
+    max_candidates=2,
+    rollouts=32,
+    depth=3,
+    greedy=True,
+    prior_floor=0,
+  )
+  worlds = search.sample_worlds(state, 3, np.random.default_rng(7))
+  policy.belief = lambda *_: worlds
+  # 固定世界后，根节点和续走都不应再向随机数生成器索取动作噪声。
+  assert policy.choose(state, None) in state.step_actions
+  assert policy.statistics[-1]["rollouts"] == 6
 
 
 def test_search_weight_uses_dispersion_between_candidate_means():

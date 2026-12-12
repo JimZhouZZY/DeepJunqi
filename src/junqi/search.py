@@ -701,6 +701,20 @@ def _search_weight(values, beta, variance_scale):
   return beta * (0.5 + 1.5 * variance / (variance + 2 * variance_scale))
 
 
+WORLD_BUDGETS = ("fixed", "early-stop", "prune-reallocate")
+
+
+def _competitive_candidates(values, prior_bonus, beta, variance_scale):
+  """用同一世界下的分差估计标准误，保留与首选得分接近的候选。"""
+  means = values.mean(axis=1)
+  weight = _search_weight(means, beta, variance_scale)
+  scores = weight * means + prior_bonus
+  leader = scores.argmax()
+  paired_sd = (values[leader] - values).std(axis=1, ddof=1)
+  margin = 2 * weight * np.maximum(paired_sd, 0.02) / np.sqrt(values.shape[1])
+  return scores[leader] - scores <= margin
+
+
 def _ongoing_exchanges(rows, ids, offsets):
   """近四手连续交战，或当前席能回吃刚交战的落点；只查询本席可见信息。"""
   history = rows["history"][:, -4:]
@@ -715,6 +729,44 @@ def _ongoing_exchanges(rows, ids, offsets):
   same_target = ids % CELLS == np.repeat(targets, np.diff(offsets))
   recapture = np.logical_or.reduceat(can_capture & same_target, offsets[:-1])
   return ((quiet <= 1) & frequent) | ((quiet == 0) & (owners >= 0) & (owners % 2 == 1) & recapture)
+
+
+def _combat_strata(state, actions):
+  """按先验从高到低找出战果不确定的候选，返回绝对目标格与棋种对应的战果。"""
+  rotation = board()["rotations"][state.seat]
+  table = combat_outcomes()
+  strata = []
+  for action in actions:
+    if not 0 <= action < CELLS * CELLS:
+      continue
+    source, target = divmod(int(action), CELLS)
+    source, target = rotation[source], rotation[target]
+    domain = int(state.supports[-1, target])
+    if domain.bit_count() < 2:
+      continue
+    kind = state.final["cells"][source, 2]
+    results = table[kind].copy()
+    # 夺旗与普通吃子可能有相同的战斗结果，但夺旗会让整席退场。
+    results[Kind.FLAG] = 0
+    if len({results[k] for k in range(KINDS) if domain >> k & 1}) > 1:
+      strata.append((target, results))
+  return strata
+
+
+def _select_worlds(games, count, strata, rng):
+  """只读取重放验收后的假想世界。按候选战果排序后，随机起点等距选取。"""
+  size = len(games)
+  if size <= count:
+    return games
+
+  # 先打乱相同战果的世界，避免规则补样总排在组尾。每个世界的入选概率均为 count / size。
+  def key(game):
+    pieces = judge.snapshot(game)["board"][:, 1]
+    return tuple(results[pieces[target]] for target, results in strata)
+
+  ordered = sorted((games[i] for i in rng.permutation(size)), key=key)
+  indices = (np.arange(count) * size + rng.integers(size)) // count
+  return [ordered[i] for i in indices]
 
 
 class SearchPolicy:
@@ -746,6 +798,8 @@ class SearchPolicy:
     batch_size=1024,
     greedy=False,
     belief=None,
+    stratify=False,
+    world_budget="fixed",
   ):
     if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
       raise ValueError("search budgets must be positive")
@@ -755,6 +809,10 @@ class SearchPolicy:
       raise ValueError("exchange extension must be nonnegative")
     if not 0 <= quiet_prior_threshold <= 1:
       raise ValueError("quiet prior threshold must be between zero and one")
+    if world_budget not in WORLD_BUDGETS:
+      raise ValueError(f"unknown world budget: {world_budget}")
+    self.world_budget = world_budget
+    self.stratify = stratify
     self.search_beta = search_beta
     self.beta_variance_scale = beta_variance_scale
     self.exchange_extension = exchange_extension
@@ -770,7 +828,7 @@ class SearchPolicy:
     self.magnet_kl = magnet_kl
     self.prior_floor = prior_floor
     self.max_candidates = max_candidates
-    self.rollout_temperature = rollout_temperature
+    self.rollout_temperature = 0.0 if greedy else rollout_temperature
     self.draw_value = draw_value
     self.batch_size = batch_size
     self.greedy = greedy
@@ -873,7 +931,9 @@ class SearchPolicy:
     log_prior, log_magnet = self._root(state, root_logits)
     prior = np.exp(log_prior)
     order = np.argsort(-prior)[: self.max_candidates]
-    candidates = np.sort(order[prior[order] >= min(self.prior_floor, prior[order[0]])])
+    ranked = order[prior[order] >= min(self.prior_floor, prior[order[0]])]
+    candidates = np.sort(ranked)
+    prior_choice = candidates[prior[candidates].argmax()]
     record = {"ply": len(state.actions), "legal": len(prior), "candidates": len(candidates)}
     self.statistics.append(record)
 
@@ -893,33 +953,64 @@ class SearchPolicy:
           record["quiet_skip"] = True
           return finish(prior, False)
     per_action = max(1, self.rollouts // len(candidates))
-    sample = self.belief(state, min(self.worlds, per_action), rng)
-    record.update(
-      worlds=len(sample.games),
-      attempts=sample.attempts,
-      unsolved=sample.unsolved,
-      rejected=sample.rejected,
-      fallback=sample.fallback,
+    count = min(self.worlds, per_action)
+    strata = (
+      _combat_strata(state, state.step_actions[ranked]) if self.stratify and count > 1 else []
     )
-    if not sample.games:
+    record.update(
+      worlds=0,
+      pool_size=0,
+      attempts=0,
+      unsolved=0,
+      rejected=0,
+      fallback=0,
+      rollouts=0,
+      uncertain_attacks=len(strata),
+      stratified=False,
+    )
+
+    def draw(size):
+      sample = self.belief(state, 2 * size if strata else size, rng)
+      record["pool_size"] += len(sample.games)
+      for key in ("attempts", "unsolved", "rejected", "fallback"):
+        record[key] += getattr(sample, key)
+      record["stratified"] |= bool(strata and len(sample.games) > size)
+      return _select_worlds(sample.games, size, strata, rng) if strata else sample.games
+
+    worlds = draw(count)
+    if not worlds:
       return finish(prior, False)
 
-    # 所有候选共用同一批世界，候选之间的估值差按世界配对。
-    world_index = np.arange(per_action) % len(sample.games)
-    games = [sample.games[w] for _ in candidates for w in world_index]
-    forced = np.repeat(state.step_actions[candidates], per_action)
-    values = np.concatenate(
-      [
-        self._rollout(
-          state,
-          games[begin : begin + self.batch_size],
-          forced[begin : begin + self.batch_size],
-          rng,
-        )
-        for begin in range(0, len(games), self.batch_size)
-      ]
-    )
-    q = values.reshape(len(candidates), per_action).mean(axis=1)
+    def evaluate(active, batch):
+      # 每个候选用相同的世界、相同的排列，允许跨推理批次比较成对分差。
+      games = batch * len(active)
+      forced = np.repeat(state.step_actions[active], len(batch))
+      values = np.concatenate(
+        [
+          self._rollout(state, games[i : i + self.batch_size], forced[i : i + self.batch_size], rng)
+          for i in range(0, len(games), self.batch_size)
+        ]
+      )
+      record["rollouts"] += len(games)
+      return values.reshape(len(active), len(batch))
+
+    record["worlds"] = len(worlds)
+    if self.world_budget == "fixed":
+      if self.rollout_temperature == 0:
+        per_action = len(worlds)
+      elif strata and per_action % len(worlds):
+        rng.shuffle(worlds)
+      batch = [worlds[i % len(worlds)] for i in range(per_action)]
+      values = evaluate(candidates, batch)
+    else:
+      if strata and len(worlds) > 4:
+        # 分层输出按战果排序，先打乱，避免前四个世界只代表一端。
+        rng.shuffle(worlds)
+      bonus = self.network_kl * log_prior + self.magnet_kl * log_magnet
+      candidates, values = self._allocate_worlds(
+        candidates, worlds, count, bonus, draw, evaluate, record
+      )
+    q = values.mean(axis=1)
     beta = _search_weight(q, self.search_beta, self.beta_variance_scale)
     posterior = updated_policy(
       beta * q,
@@ -929,15 +1020,47 @@ class SearchPolicy:
       magnet_kl=self.magnet_kl,
     )
     record.update(
-      rollouts=len(games),
       search_beta=float(beta),
       score_variance=float(np.var(q)),
       value_spread=float(q.max() - q.min()),
-      changed=bool(posterior.argmax() != prior[candidates].argmax()),
+      changed=bool(candidates[posterior.argmax()] != prior_choice),
     )
     probabilities = np.zeros(len(prior))
     probabilities[candidates] = posterior
     return finish(probabilities, True)
+
+  def _allocate_worlds(self, candidates, worlds, count, bonus, draw, evaluate, record):
+    """先试四个世界。淘汰模式将节省的推演条数分给仍难分高低的候选。"""
+    values = evaluate(candidates, worlds[:4])
+    if len(worlds) <= 4:
+      return candidates, values
+
+    def competitive():
+      return _competitive_candidates(
+        values, bonus[candidates], self.search_beta, self.beta_variance_scale
+      )
+
+    keep = competitive()
+    if keep.sum() == 1:
+      record.update(early=True, worlds=4)
+      return candidates, values
+
+    budget = len(candidates) * count
+    if self.world_budget == "prune-reallocate":
+      candidates, values = candidates[keep], values[keep]
+    values = np.hstack((values, evaluate(candidates, worlds[4:])))
+
+    if self.world_budget == "prune-reallocate" and len(worlds) == count:
+      keep = competitive()
+      survivors = int(keep.sum())
+      extra = min(16 - count, (budget - record["rollouts"]) // survivors)
+      if survivors > 1 and extra > 0:
+        more = draw(extra)
+        if more:
+          candidates, values = candidates[keep], values[keep]
+          values = np.hstack((values, evaluate(candidates, more)))
+          record["worlds"] += len(more)
+    return candidates, values
 
   def choose(self, state, rng):
     """返回 `step(..., canonical=True)` 使用的动作编号。"""
@@ -965,6 +1088,7 @@ class SearchPolicy:
       "world_unsolved": sum(row["unsolved"] for row in sampled) / max(1, attempts),
       "world_rejected": sum(row["rejected"] for row in sampled) / max(1, attempts),
       "world_fallback": sum(row["fallback"] for row in sampled),
+      "stratified_searches": sum(row["stratified"] for row in sampled),
       "changed_top_move": float(np.mean([row["changed"] for row in searched])) if searched else 0,
       "extended_paths": sum(row.get("extended", 0) for row in searched),
       "quiet_skips": sum(row.get("quiet_skip", False) for row in self.statistics),
@@ -1029,6 +1153,10 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
   parser.add_argument("--checkpoint", required=True, help="两队共用的行棋权重")
   parser.add_argument("--belief", type=Path, help="信念网络权重，默认用规则相容的均匀采样")
+  parser.add_argument(
+    "--world-budget", choices=WORLD_BUDGETS, default="fixed", help="候选的世界推演预算分配"
+  )
+  parser.add_argument("--stratify", action="store_true", help="按候选碰子战果分层选择相容世界")
   parser.add_argument("--belief-mix", type=float, default=0.05, help="混入库存均匀分布的比例")
   parser.add_argument("--setup", type=Path, help="四席共用的布阵策略或阵型池，默认随机合法阵型")
   parser.add_argument("--pairs", type=int, default=16)
@@ -1066,9 +1194,11 @@ def main(argv=None):
   parser.add_argument("--rollout-temperature", type=float, default=1.0)
   parser.add_argument("--draw-value", type=float, default=0.0)
   parser.add_argument("--batch-size", type=int, default=1024)
-  parser.add_argument("--greedy", action="store_true", help="搜索后取概率最高的走法")
+  parser.add_argument("--greedy", action="store_true", help="实战和模拟续走均选最终策略概率最高的合法走法")
   parser.add_argument("--output", type=Path)
   args = parser.parse_args(argv)
+  if args.greedy:
+    args.direct_temperature = args.rollout_temperature = 0.0
 
   options = {
     name: getattr(args, name)
@@ -1088,6 +1218,8 @@ def main(argv=None):
       "draw_value",
       "batch_size",
       "greedy",
+      "stratify",
+      "world_budget",
     )
   }
   try:
@@ -1102,11 +1234,7 @@ def main(argv=None):
       belief = BeliefSampler.load(
         args.belief, args.device, mix=args.belief_mix, precision=args.precision
       )
-    search = SearchPolicy(
-      CheckpointPolicy(args.checkpoint, args.device, precision=args.precision),
-      belief=belief,
-      **options,
-    )
+    search = SearchPolicy(direct, belief=belief, **options)
     setup = None if args.setup is None else load_setup_policy(args.setup, args.device)
     report = evaluate_search(
       search,

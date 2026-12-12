@@ -226,7 +226,7 @@ python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --chec
 
 ```sh
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
-python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --pairs 16 --device cuda
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --greedy --device cuda
 ```
 
 每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。
@@ -241,10 +241,10 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 
 ### 推理时搜索
 
-在 A100 上运行 `junqi.search` 时，可加 `--precision bf16`，让双方的行棋网络和可选的信念网络使用 BF16 自动混合精度推理。
-
 - **搜索相容世界**。固定本席布阵，根据公开走法、交战结果和各席棋种库存，为其余三席的暗子采样可能的身份。默认在规则约束下近似均匀采样；传入 `--belief` 时，由信念网络逐枚采样，缺额再由规则采样补充。裁判用**每份阵型重放棋谱**，只保留逐手公开事件和本席当前观测都吻合的世界。
-- **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。[搜索参数与评测示例](docs/four-dark-python-api.md#推理时搜索)
+- **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。
+
+[搜索可配置参数](docs/four-dark-python-api.md#搜索可配置参数)
 
 ## Elo
 
