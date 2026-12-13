@@ -298,7 +298,21 @@ def _warm_start_encoder(model, source):
   model.encoder.load_state_dict(weights)
 
 
-def train_four_dark(args):
+def _merge_frames(primary, extra):
+  """把两批帧拼成一批，只保留两边都有的字段。"""
+  keys = [key for key in primary if key in extra]
+  missing = [key for key in ("labels", *OBSERVATION_KEYS) if key not in keys]
+  if missing:
+    raise ValueError(f"replay frames lack {missing[:3]}")
+  return {key: np.concatenate([primary[key], extra[key]]) for key in keys}
+
+
+def train_four_dark(args, replay_source=None):
+  """`replay_source` 由调用方注入，核心训练器不认识复盘档案的格式。
+
+  它要给出 `training(frames, seed)`，返回这一轮掺进来的复盘帧；可选的
+  `validation()` 给一份固定的真人验证帧，有了就改用它挑最优权重。
+  """
   distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
   rank = int(os.environ.get("RANK", "0"))
   device = torch.device(args.device)
@@ -390,10 +404,15 @@ def train_four_dark(args):
       flush=True,
     )
   validation = collect(args.validation_games, validation_seed, validation_setup)
+  replay_validation = (
+    None if replay_source is None else replay_source.validation(history_length=model.history_length)
+  )
+  # 有真人验证帧就按它挑最优：那才是部署时真正面对的分布。
+  selection = "nll" if replay_validation is None else "replay_nll"
   best_nll = math.inf
   if rank == 0 and args.best_output is not None and args.best_output.exists():
     previous_best = torch.load(args.best_output, map_location="cpu", weights_only=True)
-    best_nll = float(previous_best["validation"]["nll"])
+    best_nll = float(previous_best["validation"].get(selection, math.inf))
     del previous_best
   rounds = count(first_round) if args.rounds == 0 else range(first_round, first_round + args.rounds)
   for round_index in rounds:
@@ -410,6 +429,15 @@ def train_four_dark(args):
         flush=True,
       )
     data = collect(args.games, [args.seed, rank, round_index, 1], setup)
+    share = 0.0 if replay_source is None else args.replay_share
+    if share:
+      # share 就是复盘帧在这一轮训练帧里占的份额，两边混在一起打散后一同反传。
+      wanted = int(round(len(data["labels"]) * share / (1 - share)))
+      if wanted:
+        extra = replay_source.training(
+          wanted, [args.seed, rank, round_index, 3], history_length=model.history_length
+        )
+        data = _merge_frames(data, extra)
     samples = len(data["labels"])
     usable = samples
     if distributed:
@@ -456,6 +484,17 @@ def train_four_dark(args):
         ]
       )
     )
+    replay_report = {}
+    if replay_validation is not None:
+      (held_nll, _, held_accuracy), held_labels = evaluate(replay_validation)
+      held_nll_sum, held_accuracy_sum, held_labels = reduce_sum(
+        [held_nll * held_labels, held_accuracy * held_labels, held_labels]
+      )
+      replay_report = {
+        "replay_nll": float(held_nll_sum / held_labels),
+        "replay_accuracy": float(held_accuracy_sum / held_labels),
+        "replay_labels": int(held_labels),
+      }
     report = {
       "round": round_index,
       "lr": lr,
@@ -466,6 +505,7 @@ def train_four_dark(args):
       "inventory_nll": float(inventory_sum / labels),
       "accuracy": float(accuracy_sum / labels),
       "ambiguous_labels": int(labels),
+      **replay_report,
     }
     if rank != 0:
       continue
@@ -475,13 +515,14 @@ def train_four_dark(args):
       "model": model.state_dict(),
       "move_checkpoint": str(args.checkpoint),
       "setup": None if args.setup is None else str(args.setup),
+      "replay_share": float(share),
       "validation": report,
     }
     atomic_save(checkpoint, args.output)
-    report["saved_best"] = args.best_output is not None and report["nll"] < best_nll
+    report["saved_best"] = args.best_output is not None and report[selection] < best_nll
     if report["saved_best"]:
       atomic_save(checkpoint, args.best_output)
-      best_nll = report["nll"]
+      best_nll = report[selection]
     print(json.dumps(report), flush=True)
   if distributed:
     dist.destroy_process_group()
@@ -509,7 +550,8 @@ def _two_dark_main(argv):
   train_two_dark(args)
 
 
-def _four_dark_main(argv):
+def four_dark_parser():
+  """四暗信念训练的命令行；注入复盘来源的工具在这之上再加自己的参数。"""
   parser = argparse.ArgumentParser(
     description="训练四暗自回归信念模型，预测其余三席的初始阵型。", allow_abbrev=False
   )
@@ -544,7 +586,12 @@ def _four_dark_main(argv):
   parser.add_argument("--dropout", type=float, default=0.2)
   parser.add_argument("--history", type=int, default=64)
   parser.add_argument("--seed", type=int, default=1729)
-  args = parser.parse_args(argv)
+  parser.add_argument("--replay-share", type=float, default=0.0, help="每轮训练帧里复盘占的份额")
+  return parser
+
+
+def validate_four_dark(parser, args):
+  """命令行的自洽性检查，注入复盘来源的工具复用同一套。"""
   positive = (
     args.games,
     args.validation_games,
@@ -566,6 +613,16 @@ def _four_dark_main(argv):
     parser.error("--best-output must differ from --output")
   if args.output.exists():
     parser.error("--output would overwrite an existing file")
+  if not 0 <= args.replay_share < 1:
+    parser.error("--replay-share must be in [0, 1)")
+  return args
+
+
+def _four_dark_main(argv):
+  parser = four_dark_parser()
+  args = validate_four_dark(parser, parser.parse_args(argv))
+  if args.replay_share:
+    parser.error("--replay-share needs a replay source; use utils.belief_replays")
   try:
     train_four_dark(args)
   except (ValueError, OSError) as error:
