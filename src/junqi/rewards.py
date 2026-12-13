@@ -3,7 +3,7 @@
 import numpy as np
 import torch
 
-from . import LAYOUT_SIZE, SEATS, judge
+from . import LAYOUT_SIZE, SEATS, Terrain, board, judge
 
 
 def four_dark_outcomes(winner, seat):
@@ -18,17 +18,28 @@ def four_dark_outcomes(winner, seat):
 FOUR_DARK_PIECE_WORTH = np.array([3, 2, 3, 4, 5, 6, 7, 8, 9, 5, 7, 0], dtype=np.float32)
 # 一队开局的全部子力，用来把子力差归一到 [-1, 1]。
 FOUR_DARK_TEAM_WORTH = 228.0
+# 大本营的格号，四个象限各两格。canonical 观测只是把整个棋盘旋转，旋转把大本营映射到
+# 大本营，所以这一组格号在任何一席的视角下都相同，可以当常量用。
+FOUR_DARK_HEADQUARTERS = np.flatnonzero(np.asarray(board()["terrain"]) == int(Terrain.HEADQUARTERS))
 
 
-def four_dark_seat_worth(kinds):
+def four_dark_seat_worth(kinds, headquarters_material=1.0):
   """按本席可见的棋种算这一席还剩多少子力；形状 [..., 格数]，空格与看不见的记 -1。
 
   观测里只有行动席自己的棋种是明的，所以调用方要在各席轮到时各记一次，
   拼起来才是全队。返回值与输入同批次形状，少一维。
+
+  headquarters_material 是大本营里的子按多少比例计入。规则只禁止从大本营走出去，不禁止
+  走进来，所以一枚子进了任何一方的大本营就再也动不了，棋盘上还摆着而已。记 1.0 是旧口径，
+  这枚死子一直按全价挂在账上，走进去不扣分、被吃才扣；记 0.0 则在它迈进去的那一手当场划掉，
+  用司令扛旗因此和送掉司令一样贵，而后来被人吃掉不再重复扣一次。军旗本身记零，不受影响。
   """
   kinds = np.asarray(kinds)
   present = kinds >= 0
-  return (FOUR_DARK_PIECE_WORTH[np.where(present, kinds, 0)] * present).sum(axis=-1)
+  worth = FOUR_DARK_PIECE_WORTH[np.where(present, kinds, 0)] * present
+  if headquarters_material != 1.0:
+    worth[..., FOUR_DARK_HEADQUARTERS] *= headquarters_material
+  return worth.sum(axis=-1)
 
 
 def four_dark_collision_deficit(collisions, limit):

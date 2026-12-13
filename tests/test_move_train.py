@@ -283,6 +283,43 @@ class TrainingTests(unittest.TestCase):
     material = move_train._team_material(seat_worth, np.array([0]), np.array([1]))
     np.testing.assert_allclose(material, [12.0 + 114.0 - 114.0 - 0.0])
 
+  def test_headquarters_pieces_are_written_off_when_their_material_is_zero(self):
+    """大本营是单向的，进去的子再也出不来；记零就是把它当成已经丢了。"""
+    headquarters = rewards.FOUR_DARK_HEADQUARTERS
+    # 本席的司令蹲在自己的大本营，工兵蹲在下家的大本营，另有一个军长在普通格上。
+    cells = np.full((1, CELLS, 3), -1, dtype=np.int16)
+    for cell, kind in ((headquarters[0], 8), (headquarters[2], 0), (5, 7)):
+      cells[0, cell, 1], cells[0, cell, 2] = 0, kind
+
+    seat_worth = np.full((1, SEATS), 114.0, dtype=np.float32)
+    move_train._update_seat_worth(seat_worth, np.array([0]), np.array([0]), cells)
+    self.assertAlmostEqual(float(seat_worth[0, 0]), 9.0 + 3.0 + 8.0)
+
+    move_train._update_seat_worth(seat_worth, np.array([0]), np.array([0]), cells, 0.0)
+    # 两个大本营里的子一并划掉，不论那是谁家的大本营，只剩普通格上的军长。
+    self.assertAlmostEqual(float(seat_worth[0, 0]), 8.0)
+
+  def test_walking_into_a_headquarters_is_charged_on_that_very_move(self):
+    """记零之后，把子走进大本营与送掉它扣得一样多，而它后来被吃不再扣第二次。"""
+    headquarters = int(rewards.FOUR_DARK_HEADQUARTERS[0])
+
+    def observation(cell):
+      cells = np.full((1, CELLS, 3), -1, dtype=np.int16)
+      if cell is not None:
+        cells[0, cell, 1], cells[0, cell, 2] = 0, 8
+      return cells
+
+    worth = []
+    seat_worth = np.zeros((1, SEATS), dtype=np.float32)
+    for cell in (5, headquarters, None):
+      move_train._update_seat_worth(
+        seat_worth, np.array([0]), np.array([0]), observation(cell), 0.0
+      )
+      worth.append(float(seat_worth[0, 0]))
+
+    # 走进大本营那一手当场扣满司令的 9 分，之后被吃的那一手再扣零。
+    self.assertEqual(worth, [9.0, 0.0, 0.0])
+
   def test_tracked_seat_worth_matches_the_judge_each_time_a_seat_moves(self):
     """采样器只看得到行动席自己的棋种；每席轮到时记下的子力应当与裁判的真值相等。"""
     games = [

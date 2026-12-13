@@ -102,6 +102,7 @@ class Config:
   length_penalty_start: int = 500
   length_penalty: float = 0.0
   terminal_material: float = 0.0
+  headquarters_material: float = 1.0
   opening_plies: int = 0
   opening_weight: float = 1.0
   allow_pass: bool = False
@@ -440,14 +441,19 @@ def _penalty_cap(config, cells, collisions):
   )
 
 
-def _update_seat_worth(seat_worth, environments, acting, cells):
+def _update_seat_worth(seat_worth, environments, acting, cells, headquarters_material=1.0):
   """记下行动席此刻的子力，并把已经没有棋子的席位清零。
 
   canonical 观测把行动席转到 0，归属栏 k 对应绝对席位 (行动席 + k) % SEATS。棋种只有本席的
   是明的，所以每席在轮到自己时各记一次，四席凑齐才是两队的全貌；一席退场后棋子全部离盘，
   它的子力要随之归零，否则本队会一直拿着这笔虚账。
+
+  headquarters_material 转交给子力表：大本营是单向的，走进去的子再也出不来，记零就是在那
+  一手当场把它划掉。本席的棋种在本席观测里全是明的，无论它落在谁家的大本营，所以八格一并扣。
   """
-  seat_worth[environments, acting] = rewards.four_dark_seat_worth(cells[:, :, 2])
+  seat_worth[environments, acting] = rewards.four_dark_seat_worth(
+    cells[:, :, 2], headquarters_material
+  )
 
   owner = cells[:, :, 1]
   for offset in range(1, SEATS):
@@ -539,7 +545,7 @@ class _Frame:
   outcomes: torch.Tensor
 
 
-def _transfer_frames(frames, rollout, first, seat_worth=None):
+def _transfer_frames(frames, rollout, first, seat_worth=None, headquarters_material=1.0):
   # 各帧独立保存当步张量，裁判可复用观测缓冲；积满一批后再传回主机。
   observation = {
     key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
@@ -575,7 +581,9 @@ def _transfer_frames(frames, rollout, first, seat_worth=None):
     for frame in frames:
       rows = slice(start, start + len(frame.environment))
       acting = seats[rows]
-      _update_seat_worth(seat_worth, environment[rows], acting, observation["cells"][rows])
+      _update_seat_worth(
+        seat_worth, environment[rows], acting, observation["cells"][rows], headquarters_material
+      )
       material[rows] = _team_material(seat_worth, environment[rows], acting)
       start += len(frame.environment)
 
@@ -685,7 +693,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
       frame_lengths.append(len(active))
       pending_rows += len(active)
       if pending_rows >= _TRANSFER_ROWS:
-        _transfer_frames(frames, rollout, first, seat_worth)
+        _transfer_frames(frames, rollout, first, seat_worth, config.headquarters_material)
         pending_rows = 0
       if profile is not None:
         profile.stages["transfer"] += time.perf_counter() - tick
@@ -696,7 +704,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
 
     batch.check()
     if frames:
-      _transfer_frames(frames, rollout, first, seat_worth)
+      _transfer_frames(frames, rollout, first, seat_worth, config.headquarters_material)
     state = observed["global"].cpu().numpy()
     pieces = None
     if collisions is not None:
@@ -795,7 +803,9 @@ def collect(
       material = None
       if seat_worth is not None:
         acting = np.flatnonzero(active)
-        _update_seat_worth(seat_worth, acting, seats[acting], obs["cells"][acting])
+        _update_seat_worth(
+          seat_worth, acting, seats[acting], obs["cells"][acting], config.headquarters_material
+        )
         material = _team_material(seat_worth, environments, seats)
       learner_rows = np.flatnonzero(active & ((opponent_team != seats % 2) | imitation))
       opponent_rows = np.flatnonzero(active & (opponent_team == seats % 2) & (not imitation))
@@ -1821,6 +1831,8 @@ def run_workers(args, workers, output, auxiliary=None):
     if config.terminal_material:
       # 口径都记在这一行里，事后翻日志才认得出哪一段跑的是哪套奖励。
       stats["terminal_material"] = config.terminal_material
+      if config.headquarters_material != 1.0:
+        stats["headquarters_material"] = config.headquarters_material
     if config.opening_plies and config.opening_weight != 1.0:
       # 加权之后 replay_loss 是按权重平均的，会比未加权低一截：那是口径变了，不是学会了。
       stats["opening_plies"] = config.opening_plies
