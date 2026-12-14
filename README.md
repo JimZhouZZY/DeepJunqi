@@ -226,7 +226,7 @@ python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --chec
 
 ```sh
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
-python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --greedy --device cuda
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --device cuda
 ```
 
 每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。
@@ -289,7 +289,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [开发交接记录](docs/two-dark-handoff.md) | 构建、验证、评测与文件来源 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
-| 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 搜索预算、分数权重与选择性续走的配对评测 |
+| 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 推理时搜索各参数的取值建议及其实验依据 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |

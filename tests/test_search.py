@@ -29,6 +29,7 @@ from junqi.agent import (
   pad_legal,
 )
 from junqi.arena import play_game
+from junqi.search import SearchPolicy
 
 
 class UniformPolicy:
@@ -320,6 +321,117 @@ def test_updated_policy_matches_the_regularized_objective():
     search.updated_policy(values, np.log(prior), np.log(magnet), network_kl=0, magnet_kl=0)
 
 
+def _after(state, action):
+  """按本席观测走完一手，返回绝对坐标下的占位与本席棋种。"""
+  rotation = np.asarray(board()["rotations"][state.seat])
+  source, target = divmod(int(action), CELLS)
+  source, target = int(rotation[source]), int(rotation[target])
+  owners = np.asarray(state.final["cells"][:, 1]).copy()
+  kinds = np.asarray(state.final["cells"][:, 2]).copy()
+  owners[target], kinds[target] = state.seat, kinds[source]
+  owners[source], kinds[source] = -1, -1
+  return owners, kinds
+
+
+def test_material_risk_averages_the_profitable_captures_over_the_sampled_worlds():
+  """按文档逐世界重算一遍：只有吃得划算的敌子记账，取本席最坏的那一笔。"""
+  from junqi.heuristics import exchange_values
+  from junqi.rewards import FOUR_DARK_PIECE_WORTH, FOUR_DARK_TEAM_WORTH
+
+  game = judge.game_from_layouts(judge.random_layouts(5), first=0, direction=1)
+  state = search.information_state(game, 8)
+  worlds = search.sample_worlds(state, 4, np.random.default_rng(0)).games
+  assert worlds
+  risks = search.candidate_material_risk(state, state.step_actions, worlds)
+  boards = [judge.snapshot(world)["board"][:, 1] for world in worlds]
+  table = -np.asarray(exchange_values(FOUR_DARK_PIECE_WORTH))
+
+  for index, action in enumerate(state.step_actions):
+    if not 0 <= int(action) < CELLS * CELLS:
+      assert risks[index] == 0.0
+      continue
+    owners, kinds = _after(state, action)
+    worst = 0.0
+    for enemy in range(SEATS):
+      if enemy % 2 == state.seat % 2:
+        continue
+      plain, sapper = (np.asarray(moves) for moves in search.position_moves(owners, enemy))
+      for target in np.flatnonzero((owners == state.seat) & (kinds >= 0)):
+        if int(kinds[target]) in (Kind.MINE, Kind.FLAG):
+          continue
+        for source in np.flatnonzero(owners == enemy):
+          if not sapper[source, target]:
+            continue
+          losses = []
+          for pieces in boards:
+            attacker = int(pieces[source])
+            engineer_only = not plain[source, target]
+            if attacker in (Kind.MINE, Kind.FLAG) or (engineer_only and attacker != Kind.ENGINEER):
+              losses.append(0.0)
+              continue
+            losses.append(min(float(table[attacker, int(kinds[target])]), 0.0))
+          worst = min(worst, float(np.mean(losses)))
+    assert risks[index] == pytest.approx(worst / FOUR_DARK_TEAM_WORTH)
+
+
+def test_material_risk_stays_within_one_capture_and_never_rewards_a_move():
+  from junqi.rewards import FOUR_DARK_PIECE_WORTH, FOUR_DARK_TEAM_WORTH
+
+  game = judge.game_from_layouts(judge.random_layouts(7), first=0, direction=1)
+  state = search.information_state(game, 8)
+  worlds = search.sample_worlds(state, 4, np.random.default_rng(1)).games
+  risks = search.candidate_material_risk(state, state.step_actions, worlds)
+  # 只数一次吃子，所以最多丢掉最贵的一枚，而且永远不会算成收益。
+  assert risks.max() <= 0
+  assert risks.min() >= -max(FOUR_DARK_PIECE_WORTH) / FOUR_DARK_TEAM_WORTH - 1e-12
+  # 开局整条前排都在对方够得着的范围里，于是这一项大半是共模，候选之间的差额很小。
+  assert risks.max() - risks.min() < -risks.min()
+
+
+def _tuned(policy, **options):
+  """复制一份搜索策略，只改给定的旋钮。"""
+  return SearchPolicy(
+    policy.policy,
+    rollouts=policy.rollouts,
+    depth=policy.depth,
+    worlds=policy.worlds,
+    max_candidates=policy.max_candidates,
+    record_values=True,
+    **options,
+  )
+
+
+def test_material_filter_drops_the_risky_candidates_and_weight_picks_the_safest():
+  game = judge.game_from_layouts(judge.random_layouts(11), first=0, direction=1)
+  state = search.information_state(game, 8)
+  base = SearchPolicy(UniformPolicy(), rollouts=8, depth=2, worlds=2, max_candidates=6)
+  probe = _tuned(base)
+  _, record = probe.distribution(state, np.random.default_rng(3))
+  risks = np.asarray(record["candidate_material"])
+  if risks.max() == risks.min():
+    pytest.skip("这个局面上候选之间没有子力差别")
+
+  spread = risks.max() - risks.min()
+  _, filtered = _tuned(base, material_filter=spread / 2).distribution(
+    state, np.random.default_rng(3)
+  )
+  assert filtered["material_dropped"] >= 1
+  kept = np.asarray(filtered["candidate_material"]) if "candidate_material" in filtered else risks
+  assert kept.min() >= risks.max() - spread / 2 - 1e-12
+
+  weights, weighted = _tuned(base, material_weight=1e6).distribution(
+    state, np.random.default_rng(3)
+  )
+  chosen = np.asarray(weighted["candidate_index"])[
+    int(np.argmax(np.asarray(weighted["candidate_posterior"])))
+  ]
+  assert weights[chosen] == weights.max()
+  material = np.asarray(weighted["candidate_material"])
+  assert (
+    material[np.flatnonzero(np.asarray(weighted["candidate_index"]) == chosen)[0]] == material.max()
+  )
+
+
 @pytest.mark.parametrize("direction", [1, -1])
 def test_combat_strata_follow_the_candidate_target_in_both_directions(direction):
   game = judge.game_from_layouts(
@@ -415,6 +527,49 @@ def test_greedy_search_cli_selects_top_moves_on_both_teams_and_in_rollouts(monke
     search.main(["--checkpoint", "test.pt", "--greedy", "--world-budget", "prune-reallocate"])
     load.assert_called_once()
     assert load.call_args.kwargs["temperature"] == 0
+
+
+def _cli_policy(monkeypatch, argv):
+  """跑一遍命令行，返回它构造出来的搜索策略和直接行棋队的温度。"""
+  built = {}
+
+  def verify(candidate, direct, **options):
+    built["search"] = candidate
+    return {}
+
+  monkeypatch.setattr(search, "evaluate_search", verify)
+  with patch("junqi.agent.CheckpointPolicy") as load:
+    load.return_value = UniformPolicy()
+    search.main(["--checkpoint", "test.pt", *argv])
+    built["temperature"] = load.call_args.kwargs["temperature"]
+  return built
+
+
+@pytest.mark.parametrize(
+  "argv,greedy,rollout,direct",
+  [
+    ([], True, 0.0, 0.0),
+    (["--greedy"], True, 0.0, 0.0),
+    (["--no-greedy"], False, 1.0, 1.0),
+    (["--rollout-temperature", "1.0"], True, 1.0, 0.0),
+    (["--no-greedy", "--rollout-temperature", "0"], False, 0.0, 1.0),
+    (["--direct-temperature", "0.5"], True, 0.0, 0.5),
+  ],
+)
+def test_temperatures_follow_greedy_unless_given_outright(
+  monkeypatch, argv, greedy, rollout, direct
+):
+  built = _cli_policy(monkeypatch, argv)
+  assert built["search"].greedy is greedy
+  assert built["search"].rollout_temperature == rollout
+  assert built["temperature"] == direct
+
+
+def test_search_policy_takes_the_top_move_unless_told_to_sample():
+  assert search.SearchPolicy(UniformPolicy()).rollout_temperature == 0.0
+  assert search.SearchPolicy(UniformPolicy(), greedy=False).rollout_temperature == 1.0
+  sampled = search.SearchPolicy(UniformPolicy(), rollout_temperature=0.7)
+  assert sampled.greedy and sampled.rollout_temperature == 0.7
 
 
 @pytest.mark.parametrize(

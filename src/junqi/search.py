@@ -44,6 +44,7 @@ from .agent import (
 
 DEFAULT_NODE_LIMIT = 4000
 IMMOBILE = (1 << Kind.MINE) | (1 << Kind.FLAG)
+_SAPPER_ONLY = np.eye(KINDS, dtype=bool)[Kind.ENGINEER]
 PIECES = SEATS * LAYOUT_SIZE
 HIDDEN = PIECES - LAYOUT_SIZE
 RULE_OPTIONS = ("immediate_no_move_elimination", "last_flag_draw", "allow_pass")
@@ -767,6 +768,99 @@ class BeliefSampler:
     return result
 
 
+# 子力威胁：不推演，只看对手下一手能不能吃掉本席的子，按候选集与世界频次取期望。
+@lru_cache(maxsize=1)
+def _material_exchange():
+  """`[进攻方棋种, 防守方棋种] -> 防守方队伍的子力净变化`，连同全队开局子力。
+
+  在函数里导入：`rewards` 会顺带拉起 torch，而只用规则裁判的工具不该为此付代价。
+  """
+  from .heuristics import exchange_values
+  from .rewards import FOUR_DARK_PIECE_WORTH, FOUR_DARK_TEAM_WORTH
+
+  table = -np.asarray(exchange_values(FOUR_DARK_PIECE_WORTH), dtype=np.float64)
+  return table, float(FOUR_DARK_TEAM_WORTH)
+
+
+def _kind_counts(worlds):
+  """这批世界上各格的棋种频次，形状 `[格数, 棋种]`。空格在任何世界里都是空的。"""
+  counts = np.zeros((CELLS, KINDS), dtype=np.int64)
+  for game in worlds:
+    pieces = judge.snapshot(game)["board"][:, 1]
+    cells = np.flatnonzero(pieces >= 0)
+    np.add.at(counts, (cells, pieces[cells]), 1)
+  return counts
+
+
+def _worst_threat(owners, kinds, counts, attackers, seat, table):
+  """走完一手之后，本席棋子在对手下一手里最坏的期望子力损失。"""
+  mine = np.flatnonzero((owners == seat) & (kinds >= 0))
+  worst = 0.0
+  if not mine.size:
+    return worst
+  for enemy in range(SEATS):
+    if enemy % 2 == seat % 2:
+      continue
+    held = np.flatnonzero(owners == enemy)
+    if not held.size:
+      continue
+    plain, sapper = (np.asarray(moves) for moves in position_moves(owners, enemy))
+    for target in mine:
+      defender = int(kinds[target])
+      # 地雷和军旗被吃本来就只能发生在对手主动碰它的时候，不算本席送子。
+      if IMMOBILE >> defender & 1:
+        continue
+      loss = np.minimum(table[:, defender], 0.0)
+      for source in held[np.flatnonzero(sapper[held, target])]:
+        # 走得通 plain 的格子谁都能来，只走得通 sapper 的那条路只有工兵拐得过去。
+        allowed = attackers if plain[source, target] else _SAPPER_ONLY
+        total = counts[source].sum()
+        if not total:
+          continue
+        # 不按能动的棋种归一：地雷和军旗压根不会出来吃人，那部分概率就是「没有威胁」。
+        worst = min(worst, float((counts[source] * allowed) @ loss / total))
+  return worst
+
+
+def candidate_material_risk(state, actions, worlds):
+  """每个候选走完之后，本席最坏的期望子力损失，除以全队开局子力。
+
+  只读本席观测与已验收的假想世界：落点和我方各子的位置来自本席观测，敌子的棋种分布
+  取这批世界上的频次——世界本身已经满足候选集与库存，不必再查一次候选位图。对手只会用
+  吃得划算的棋种动手，所以亏的那些棋种不计入期望；诈唬于是只按本席押上去的那枚子计价，
+  拿排长去唬人最多记 2/228。
+
+  返回值小于等于零，零表示没有敌子够得着本席任何一枚子。吃子走法按吃成了估算，
+  落点换成本席的棋子；吃不成的那一支由推演本身去算。
+  """
+  rotation = np.asarray(board()["rotations"][state.seat], dtype=np.int64)
+  table, team_worth = _material_exchange()
+  counts = _kind_counts(worlds)
+  # 世界已经按候选集与库存解出来了，所以棋种频次本身就是候选集之内的分布。
+  attackers = np.ones(KINDS, dtype=bool)
+  attackers[[Kind.MINE, Kind.FLAG]] = False
+  owners = np.asarray(state.final["cells"][:, 1], dtype=np.int16)
+  kinds = np.asarray(state.final["cells"][:, 2], dtype=np.int16)
+
+  risks = np.zeros(len(actions), dtype=np.float64)
+  for index, action in enumerate(actions):
+    action = int(action)
+    if not 0 <= action < CELLS * CELLS:
+      continue
+    source, target = divmod(action, CELLS)
+    source, target = int(rotation[source]), int(rotation[target])
+    moved_owners, moved_kinds = owners.copy(), kinds.copy()
+    moved_owners[target], moved_kinds[target] = state.seat, kinds[source]
+    moved_owners[source], moved_kinds[source] = -1, -1
+    risks[index] = _worst_threat(moved_owners, moved_kinds, counts, attackers, state.seat, table)
+  return risks / team_worth
+
+
+def _default_temperature(temperature, greedy):
+  """没有显式给温度时跟随 `greedy`：取首选为 0，按分布抽样为 1。"""
+  return (0.0 if greedy else 1.0) if temperature is None else float(temperature)
+
+
 # 搜索：每个候选走法在同一批世界上强制执行，随后四席都按行棋网络模拟。
 def updated_policy(values, log_prior, log_magnet, *, network_kl, magnet_kl):
   """磁镜像下降的单步闭式解：argmax <q, π> - α KL(π, ρ) - β KL(π, π_θ)。"""
@@ -883,18 +977,20 @@ class SearchPolicy:
     magnet_kl=0.002,
     prior_floor=0.01,
     max_candidates=16,
-    rollout_temperature=1.0,
+    rollout_temperature=None,
     draw_value=0.0,
     search_beta=1.0,
     beta_variance_scale=0.0,
     exchange_extension=0,
     quiet_prior_threshold=0.0,
     batch_size=1024,
-    greedy=False,
+    greedy=True,
     belief=None,
     stratify=False,
     world_budget="fixed",
     opponent_oracle=0.0,
+    material_weight=0.0,
+    material_filter=0.0,
     record_values=False,
   ):
     if rollouts < 1 or depth < 1 or worlds < 1 or max_candidates < 1 or batch_size < 1:
@@ -903,6 +999,8 @@ class SearchPolicy:
       raise ValueError("opponent oracle rate must be between zero and one")
     if not all(np.isfinite(x) and x >= 0 for x in (search_beta, beta_variance_scale)):
       raise ValueError("search beta and variance scale must be finite and nonnegative")
+    if not all(np.isfinite(x) and x >= 0 for x in (material_weight, material_filter)):
+      raise ValueError("material weight and filter must be finite and nonnegative")
     if exchange_extension < 0:
       raise ValueError("exchange extension must be nonnegative")
     if not 0 <= quiet_prior_threshold <= 1:
@@ -928,12 +1026,16 @@ class SearchPolicy:
     self.magnet_kl = magnet_kl
     self.prior_floor = prior_floor
     self.max_candidates = max_candidates
-    self.rollout_temperature = 0.0 if greedy else rollout_temperature
+    # 默认跟随 `greedy`：实战取首选时续走也取首选；显式给了温度就按给的来。
+    self.rollout_temperature = _default_temperature(rollout_temperature, greedy)
     self.draw_value = draw_value
     self.batch_size = batch_size
     self.greedy = greedy
     self.belief = belief or sample_worlds
     self.opponent_oracle = float(opponent_oracle)
+    # 子力威胁：`material_weight` 把它按自己的单位加进评分，`material_filter` 拿它淘汰候选。
+    self.material_weight = float(material_weight)
+    self.material_filter = float(material_filter)
     self.statistics = []
 
   def _root(self, state, logits):
@@ -1116,6 +1218,21 @@ class SearchPolicy:
       return values.reshape(len(active), len(batch))
 
     record["worlds"] = len(worlds)
+    material = np.zeros(len(prior))
+    if self.material_weight or self.material_filter or self.record_values:
+      material[candidates] = candidate_material_risk(state, state.step_actions[candidates], worlds)
+      record["material_spread"] = float(material[candidates].max() - material[candidates].min())
+    if self.material_filter:
+      # 只淘汰比最安全的候选还差一个门槛的走法，最安全的那一手永远留着。
+      risks = material[candidates]
+      keep = risks >= risks.max() - self.material_filter
+      record["material_dropped"] = int(len(candidates) - keep.sum())
+      candidates = candidates[keep]
+      record["candidates"] = len(candidates)
+      if len(candidates) == 1:
+        return finish(np.eye(len(prior))[candidates[0]], False)
+      # 候选少了，省下的推演分给留下来的。
+      per_action = max(1, self.rollouts // len(candidates))
     if self.world_budget == "fixed":
       if self.rollout_temperature == 0:
         per_action = len(worlds)
@@ -1133,8 +1250,9 @@ class SearchPolicy:
       )
     q = values.mean(axis=1)
     beta = _search_weight(q, self.search_beta, self.beta_variance_scale)
+    # 子力项不乘 beta：它的单位是全队子力，系数就是「一份子力折多少胜负概率」。
     posterior = updated_policy(
-      beta * q,
+      beta * q + self.material_weight * material[candidates],
       log_prior[candidates],
       log_magnet[candidates],
       network_kl=self.network_kl,
@@ -1149,6 +1267,7 @@ class SearchPolicy:
     if self.record_values:
       record["candidate_index"] = np.asarray(candidates, dtype=np.int64)
       record["candidate_value"] = np.asarray(q, dtype=np.float64)
+      record["candidate_material"] = np.asarray(material[candidates], dtype=np.float64)
       record["candidate_posterior"] = np.asarray(posterior, dtype=np.float64)
     probabilities = np.zeros(len(prior))
     probabilities[candidates] = posterior
@@ -1217,6 +1336,7 @@ class SearchPolicy:
       "changed_top_move": float(np.mean([row["changed"] for row in searched])) if searched else 0,
       "extended_paths": sum(row.get("extended", 0) for row in searched),
       "quiet_skips": sum(row.get("quiet_skip", False) for row in self.statistics),
+      "material_dropped": sum(row.get("material_dropped", 0) for row in self.statistics),
     }
 
 
@@ -1295,7 +1415,9 @@ def main(argv=None):
   )
   parser.add_argument("--allow-pass", action="store_true")
   parser.add_argument("--direction", type=int, choices=(1, -1), default=1, help="行棋方向")
-  parser.add_argument("--direct-temperature", type=float, default=1.0)
+  parser.add_argument(
+    "--direct-temperature", type=float, help="直接行棋队的实战温度，默认跟随 --greedy"
+  )
   parser.add_argument("--rollouts", type=int, default=256)
   parser.add_argument("--depth", type=int, default=16)
   parser.add_argument("--worlds", type=int, default=16)
@@ -1320,18 +1442,33 @@ def main(argv=None):
     default=0.0,
     help="模拟中按这个比率让对手看穿本席棋子的身份，零为关闭",
   )
+  parser.add_argument(
+    "--material-weight",
+    type=float,
+    default=0.0,
+    help="子力威胁在评分里的系数，单位是一份全队子力折多少胜负概率，零为关闭",
+  )
+  parser.add_argument(
+    "--material-filter",
+    type=float,
+    default=0.0,
+    help="比最安全的候选差这么多全队子力就淘汰，零为关闭",
+  )
   parser.add_argument("--prior-floor", type=float, default=0.01)
   parser.add_argument("--max-candidates", type=int, default=16)
-  parser.add_argument("--rollout-temperature", type=float, default=1.0)
+  parser.add_argument("--rollout-temperature", type=float, help="模拟续走的温度，默认跟随 --greedy")
   parser.add_argument("--draw-value", type=float, default=0.0)
   parser.add_argument("--batch-size", type=int, default=1024)
   parser.add_argument(
-    "--greedy", action="store_true", help="实战和模拟续走均选最终策略概率最高的合法走法"
+    "--greedy",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="实战和模拟续走均选最终策略概率最高的合法走法；--no-greedy 两处都按分布抽样",
   )
   parser.add_argument("--output", type=Path)
   args = parser.parse_args(argv)
-  if args.greedy:
-    args.direct_temperature = args.rollout_temperature = 0.0
+  args.direct_temperature = _default_temperature(args.direct_temperature, args.greedy)
+  args.rollout_temperature = _default_temperature(args.rollout_temperature, args.greedy)
 
   options = {
     name: getattr(args, name)
@@ -1346,6 +1483,8 @@ def main(argv=None):
       "exchange_extension",
       "quiet_prior_threshold",
       "opponent_oracle",
+      "material_weight",
+      "material_filter",
       "prior_floor",
       "max_candidates",
       "rollout_temperature",
