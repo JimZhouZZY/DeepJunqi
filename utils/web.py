@@ -204,6 +204,14 @@ def main():
   parser.add_argument("--search-candidates", type=int, default=8)
   parser.add_argument("--search-network-kl", type=float, default=0.05)
   parser.add_argument(
+    "--search-crowded-network-kl",
+    type=float,
+    default=0.0,
+    help="敌方满员时的信赖域系数，零为全程固定；按存子数插值回 --search-network-kl",
+  )
+  parser.add_argument("--search-crowded-pieces", type=int, default=49)
+  parser.add_argument("--search-settled-pieces", type=int, default=42)
+  parser.add_argument(
     "--belief",
     type=Path,
     metavar="PATH",
@@ -271,15 +279,20 @@ def main():
       belief = BeliefSampler.load(args.belief, args.device, precision=args.precision)
     for path in args.search_model:
       checkpoint = Path(path)
+      staged = f"→{args.search_crowded_network_kl:g}" if args.search_crowded_network_kl else ""
       label = (
         f"{checkpoint.name} · 搜索 {args.search_rollouts}×{args.search_depth}"
-        f" β={args.search_network_kl:g}{' · 信念' if belief is not None else ''}"
+        f" β={args.search_network_kl:g}{staged}"
+        f"{' · 信念' if belief is not None else ''}"
       )
       options = {
         "rollouts": args.search_rollouts,
         "depth": args.search_depth,
         "max_candidates": args.search_candidates,
         "network_kl": args.search_network_kl,
+        "crowded_network_kl": args.search_crowded_network_kl,
+        "crowded_pieces": args.search_crowded_pieces,
+        "settled_pieces": args.search_settled_pieces,
         "belief": belief,
       }
       app.add_model(RULESET, label, checkpoint, search=options)

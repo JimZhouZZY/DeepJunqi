@@ -881,6 +881,34 @@ def _outcome_value(value, draw_value):
   return probabilities[:, 2] - probabilities[:, 0] + draw_value * probabilities[:, 1]
 
 
+def enemy_pieces(state):
+  """场上两家敌席还剩多少枚棋子。队友与本席不计。
+
+  `owners` 是绝对席位编号，空格为 -1；四席按奇偶分队，所以异奇偶的就是敌方。
+  """
+  owners = np.asarray(state.final["cells"][:, 1])
+  return int(((owners >= 0) & (owners % 2 != state.seat % 2)).sum())
+
+
+def staged_network_kl(pieces, network_kl, crowded_kl, crowded_pieces, settled_pieces):
+  """按敌方存子数在两档信赖域之间取值；`crowded_kl` 为零表示不走这条曲线。
+
+  开局搜索几乎不改招（实测前一百手里只有 3.7% 改掉网络首选），这时把权重交回网络；
+  一旦开始交换，候选之间的估值很快就分得开，再让搜索说了算。
+  满员一侧留一段平台：开局数十手几乎不掉子，曲线不该在那里晃。残局一侧的平台是默认
+  取值的归属——200 局自对弈里约六成决策落在那里，与不开曲线时逐位相同。
+  系数是乘性的，中间按对数插值——线性会把大半个中局挤到低的一端。
+  """
+  if not crowded_kl:
+    return network_kl
+  if pieces >= crowded_pieces:
+    return crowded_kl
+  if pieces <= settled_pieces:
+    return network_kl
+  share = (crowded_pieces - pieces) / (crowded_pieces - settled_pieces)
+  return crowded_kl * (network_kl / crowded_kl) ** share
+
+
 def _search_weight(values, beta, variance_scale):
   """按候选跨世界均值之间的方差调节搜索权重。scale 是权重回到 beta 时的方差。"""
   if variance_scale == 0:
@@ -974,6 +1002,9 @@ class SearchPolicy:
     depth=16,
     worlds=16,
     network_kl=0.05,
+    crowded_network_kl=0.0,
+    crowded_pieces=49,
+    settled_pieces=42,
     magnet_kl=0.002,
     prior_floor=0.01,
     max_candidates=16,
@@ -1001,6 +1032,13 @@ class SearchPolicy:
       raise ValueError("search beta and variance scale must be finite and nonnegative")
     if not all(np.isfinite(x) and x >= 0 for x in (material_weight, material_filter)):
       raise ValueError("material weight and filter must be finite and nonnegative")
+    if not np.isfinite(crowded_network_kl) or crowded_network_kl < 0:
+      raise ValueError("crowded network KL must be finite and nonnegative")
+    if crowded_network_kl and network_kl <= 0:
+      # 两端都要取对数，残局那一端是零就没法插值了。
+      raise ValueError("staged network KL needs a positive network_kl at the settled end")
+    if crowded_network_kl and not crowded_pieces > settled_pieces >= 0:
+      raise ValueError("crowded_pieces must exceed settled_pieces, which must be nonnegative")
     if exchange_extension < 0:
       raise ValueError("exchange extension must be nonnegative")
     if not 0 <= quiet_prior_threshold <= 1:
@@ -1023,6 +1061,9 @@ class SearchPolicy:
     self.depth = depth
     self.worlds = worlds
     self.network_kl = network_kl
+    self.crowded_network_kl = float(crowded_network_kl)
+    self.crowded_pieces = int(crowded_pieces)
+    self.settled_pieces = int(settled_pieces)
     self.magnet_kl = magnet_kl
     self.prior_floor = prior_floor
     self.max_candidates = max_candidates
@@ -1148,7 +1189,14 @@ class SearchPolicy:
     ranked = order[prior[order] >= min(self.prior_floor, prior[order[0]])]
     candidates = np.sort(ranked)
     prior_choice = candidates[prior[candidates].argmax()]
+    network_kl = self.network_kl
     record = {"ply": len(state.actions), "legal": len(prior), "candidates": len(candidates)}
+    if self.crowded_network_kl:
+      pieces = enemy_pieces(state)
+      network_kl = staged_network_kl(
+        pieces, self.network_kl, self.crowded_network_kl, self.crowded_pieces, self.settled_pieces
+      )
+      record.update(enemy_pieces=pieces, network_kl=float(network_kl))
     self.statistics.append(record)
 
     def finish(probabilities, searched):
@@ -1244,7 +1292,7 @@ class SearchPolicy:
       if strata and len(worlds) > 4:
         # 分层输出按战果排序，先打乱，避免前四个世界只代表一端。
         rng.shuffle(worlds)
-      bonus = self.network_kl * log_prior + self.magnet_kl * log_magnet
+      bonus = network_kl * log_prior + self.magnet_kl * log_magnet
       candidates, values = self._allocate_worlds(
         candidates, worlds, count, bonus, draw, evaluate, record
       )
@@ -1255,7 +1303,7 @@ class SearchPolicy:
       beta * q + self.material_weight * material[candidates],
       log_prior[candidates],
       log_magnet[candidates],
-      network_kl=self.network_kl,
+      network_kl=network_kl,
       magnet_kl=self.magnet_kl,
     )
     record.update(
@@ -1422,6 +1470,18 @@ def main(argv=None):
   parser.add_argument("--depth", type=int, default=16)
   parser.add_argument("--worlds", type=int, default=16)
   parser.add_argument("--network-kl", type=float, default=0.05)
+  parser.add_argument(
+    "--crowded-network-kl",
+    type=float,
+    default=0.0,
+    help="敌方满员时的信赖域系数，零为全程固定；按存子数插值回 --network-kl",
+  )
+  parser.add_argument(
+    "--crowded-pieces", type=int, default=46, help="敌方存子不少于此数时一直用满员系数"
+  )
+  parser.add_argument(
+    "--settled-pieces", type=int, default=18, help="敌方存子不多于此数时回到 --network-kl"
+  )
   parser.add_argument("--magnet-kl", type=float, default=0.002)
   parser.add_argument("--search-beta", type=float, default=1.0, help="搜索均值分数的乘数")
   parser.add_argument(
@@ -1477,6 +1537,9 @@ def main(argv=None):
       "depth",
       "worlds",
       "network_kl",
+      "crowded_network_kl",
+      "crowded_pieces",
+      "settled_pieces",
       "magnet_kl",
       "search_beta",
       "beta_variance_scale",

@@ -26,7 +26,7 @@ python -m utils.web
 python -m utils.web --model "four-dark-v1=runs/checkpoint_6860.pt" --model "two-dark-v1=runs/checkpoint-update-8701-fp16.pt"
 ```
 
-`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 2.7 秒。
+`--search-model 路径` 预载带推理时搜索的四暗权重，可与 `--model` 同时使用。它在模型列表中以「文件名 · 搜索 64×8 β=0.05」出现，可指定给任意席位或用于分析。`--search-rollouts`、`--search-depth`、`--search-candidates` 和 `--search-network-kl` 调整搜索预算与更新幅度。`--search-crowded-network-kl` 开启按场上敌方存子数调节的信赖域：满员时用它，随存子减少按对数插值回 `--search-network-kl`，两端的平台由 `--search-crowded-pieces` 和 `--search-settled-pieces` 划定；开着时模型名里写成「β=0.05→0.6」。候选列表显示搜索后的出手概率，未进入搜索候选的走法为 0，胜和负估计仍来自行棋网络。标题旁注明模拟次数与耗时；只有一个候选、没有抽到相容局面或录入中含投降时不搜索，并注明原因。手动录入只在录入席自己的回合搜索，采样局面按本项目新局的退场与末旗规则重放。CPU 上 64×8 的一次搜索约 2.7 秒。
 
 `runs/web-models` 下的权重，文件名里的数字是断点的 `update`，和 Titan 的 `checkpoint_<update>.pt` 同一个口径。代数要自己加偏移：EIT 这条线是 `代数 = update + 380`（偏移写在 `utils/eit/migrate_rules_v2.py`，来自运行名 `eit-junqi-0380`）。棋盘的模型标签直接显示文件名，所以界面上看到的也是 update。
 

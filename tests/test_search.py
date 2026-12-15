@@ -1063,3 +1063,89 @@ def test_recorded_candidate_values_line_up_with_the_returned_distribution():
   # 估值与后验同长，且 changed 说的就是后验首选换没换。
   assert len(record["candidate_value"]) == len(index)
   assert np.isclose(record["value_spread"], np.ptp(record["candidate_value"]))
+
+
+def test_staged_network_kl_interpolates_between_two_plateaus():
+  """按存子数调信赖域：两端各是一段平台，中间按对数插值。"""
+
+  def kl(pieces):
+    return search.staged_network_kl(pieces, 0.05, 0.6, 49, 42)
+
+  # 关着的时候原样返回，和这条曲线的参数无关。
+  assert search.staged_network_kl(50, 0.05, 0.0, 49, 42) == 0.05
+  assert search.staged_network_kl(2, 0.05, 0.0, 49, 42) == 0.05
+  # 满员一侧的平台：开局数十手几乎不掉子，这一段一直是满员系数。
+  assert kl(50) == pytest.approx(0.6)
+  assert kl(49) == pytest.approx(0.6)
+  # 残局一侧的平台：42 枚往下一直是 network_kl，和不开曲线时相同。
+  assert kl(42) == pytest.approx(0.05)
+  assert kl(20) == pytest.approx(0.05)
+  assert kl(0) == pytest.approx(0.05)
+  # 中间严格单调下降；对数插值意味着每少一枚，系数乘同一个比例。
+  middle = [kl(p) for p in range(49, 41, -1)]
+  assert all(a > b for a, b in zip(middle, middle[1:]))
+  ratios = [b / a for a, b in zip(middle, middle[1:])]
+  assert all(r == pytest.approx(ratios[0]) for r in ratios)
+
+
+def test_staged_network_kl_defaults_leave_the_opening_to_the_network():
+  """默认平台是按 200 局自对弈定的：满员那一段只管开局，之后很快回到 network_kl。"""
+  policy = search.SearchPolicy(
+    UniformPolicy(), rollouts=8, depth=3, worlds=2, max_candidates=4, crowded_network_kl=0.6
+  )
+  assert (policy.crowded_pieces, policy.settled_pieces) == (49, 42)
+  # 开局两家敌席满员 50 枚，落在满员平台上。
+  full = 2 * sum(INVENTORY)
+  assert search.staged_network_kl(full, 0.05, 0.6, 49, 42) == pytest.approx(0.6)
+  # 存子掉到 42 枚（约第 150 手）就已经回到默认系数。
+  assert search.staged_network_kl(42, 0.05, 0.6, 49, 42) == pytest.approx(0.05)
+
+
+def test_enemy_pieces_counts_only_the_two_opposing_seats():
+  """敌方存子按席位奇偶数，队友和本席都不算；固定一席看，只会减不会增。"""
+  game = judge.game_from_layouts(judge.random_layouts(5), first=0)
+  full = 2 * sum(INVENTORY)
+  assert search.enemy_pieces(search.information_state(game, 8)) == full
+
+  rng = np.random.default_rng(11)
+  counts = []
+  while not game.done and len(counts) < 25:
+    if game.turn == 0:
+      counts.append(search.enemy_pieces(search.information_state(game, 8)))
+    game.step(int(rng.choice(game.legal_actions())))
+  # 同一视角下敌方存子单调不增，且不会越过满员。
+  assert counts[0] == full
+  assert all(a >= b for a, b in zip(counts, counts[1:]))
+  assert all(0 <= n <= full for n in counts)
+
+
+def test_search_policy_uses_the_staged_coefficient_at_full_strength():
+  """开着曲线时，满盘那一步用的是满员系数，而且记进了这一步的记录。"""
+  game, rng = next(random_positions([41], rate=0.4))
+  state = search.information_state(game, 8)
+  options = dict(rollouts=8, depth=3, worlds=2, max_candidates=4)
+
+  staged = search.SearchPolicy(UniformPolicy(), crowded_network_kl=0.6, **options)
+  staged.distribution(state, np.random.default_rng(3))
+  record = staged.statistics[-1]
+  pieces = search.enemy_pieces(state)
+  assert record["enemy_pieces"] == pieces
+  assert record["network_kl"] == pytest.approx(search.staged_network_kl(pieces, 0.05, 0.6, 49, 42))
+
+  # 关着的时候记录里不写这两项，行为也和原来一样。
+  fixed = search.SearchPolicy(UniformPolicy(), **options)
+  fixed.distribution(state, np.random.default_rng(3))
+  assert "enemy_pieces" not in fixed.statistics[-1]
+
+
+def test_search_policy_rejects_an_unusable_staged_curve():
+  """两端都要取对数，所以残局那一端必须是正的；平台次序也得对。"""
+  options = dict(rollouts=8, depth=3, worlds=2, max_candidates=4)
+  with pytest.raises(ValueError, match="settled end"):
+    search.SearchPolicy(UniformPolicy(), network_kl=0.0, crowded_network_kl=0.6, **options)
+  with pytest.raises(ValueError, match="crowded_pieces"):
+    search.SearchPolicy(
+      UniformPolicy(), crowded_network_kl=0.6, crowded_pieces=42, settled_pieces=49, **options
+    )
+  with pytest.raises(ValueError, match="crowded network KL"):
+    search.SearchPolicy(UniformPolicy(), crowded_network_kl=-1.0, **options)
