@@ -106,9 +106,16 @@ function renderAnalysisControls(done) {
 }
 
 function bindAnalysisToggle(update) {
+  const overlay = el("move-overlay");
+  let overlayWhenShown = overlay.checked;
   el("toggle-analysis").onclick = () => {
     analysisEnabled = !analysisEnabled;
-    if (!analysisEnabled) el("move-overlay").checked = false;
+    // 关闭分析时连同箭头一起收起；再打开时回到原先的勾选，不必重新勾一遍。
+    if (analysisEnabled) overlay.checked = overlayWhenShown;
+    else {
+      overlayWhenShown = overlay.checked;
+      overlay.checked = false;
+    }
     update();
   };
 }
@@ -192,6 +199,8 @@ async function startFourDark() {
   let reportFlagCells = [];
   const analyses = new Map();
   const pending = new Map();
+  let lookingBack = false;
+  let seekTimer;
   let observer;
 
   function coordinates(index) {
@@ -919,7 +928,7 @@ async function startFourDark() {
         ? seatsOnTeam
             .map((s) => (current.players[s].human ? "真人" : modelLabel(current.players[s].model)))
             .join(" / ")
-        : modelLabel(team);
+        : modelLabel(external ? el("external-model").value : team);
     }
   }
 
@@ -1054,6 +1063,12 @@ async function startFourDark() {
     renderHistory();
   }
 
+  // 录入席和真人席的分析模型由页面指定，可以中途更换；模型席用它自己的策略。
+  function analysisModel(frame) {
+    if (frame.mode === "external") return el("external-model").value;
+    return frame.players?.[frame.turn]?.human ? observer : null;
+  }
+
   // 分析请求可能与落子并行，丢弃已经过时的异步响应。
   async function analyze() {
     if (!analysisEnabled) return;
@@ -1067,8 +1082,12 @@ async function startFourDark() {
       return;
     const { id, ply } = frame;
     const activeReview = review;
-    const model = frame.players?.[frame.turn]?.human ? observer : null;
+    const model = analysisModel(frame);
     if (analyses.has(ply) || pending.get(frame) === model) return;
+    // 翻看棋谱会接连换步，而一次搜索要几秒：回看只留一个在途请求，回来后再补当前所看的一步。
+    const lookback = Boolean(activeReview) || ply !== current.ply;
+    if (lookback && lookingBack) return;
+    lookingBack ||= lookback;
     pending.set(frame, model);
     let result;
     try {
@@ -1079,8 +1098,11 @@ async function startFourDark() {
       result = { error: "分析暂不可用。 " + exception.message };
     } finally {
       if (pending.get(frame) === model) pending.delete(frame);
+      if (lookback) lookingBack = false;
     }
-    if (current?.id !== id || frames[ply] !== frame || (model && model !== observer)) return;
+    if (lookback && frames[viewedPly] !== frame) analyze();
+    if (current?.id !== id || frames[ply] !== frame || review !== activeReview) return;
+    if (!activeReview && model !== analysisModel(frame)) return;
     // Advancing and analyzing can overlap. Ignore a stale request rejected by the server.
     if (!result.error || activeReview || current.ply === ply) analyses.set(ply, result);
     if (viewedPly === ply) {
@@ -1104,9 +1126,13 @@ async function startFourDark() {
     closeMoveReport();
     viewedPly = ply;
     resetSelection();
+    // 上次没取到分析的局面，回到这一步时再试一次。
+    if (analyses.get(ply)?.error) analyses.delete(ply);
     render();
     schedule();
-    analyze();
+    // 滚轮和方向键会一路经过许多步，停下来才请求分析。
+    clearTimeout(seekTimer);
+    seekTimer = setTimeout(analyze, 120);
   }
 
   function reportError(message = "") {
@@ -1673,6 +1699,8 @@ async function startFourDark() {
         : null;
     const state = opening ? opening.state : await request("/api/games", options);
     if (ticket !== openingRequest) return;
+    // 在预览的同一盘棋上开始时，局面没有变，已有的分析继续有效。
+    const sameGame = state === current;
     playing = started = start;
     if (opening) liveOpening = opening;
     review = null;
@@ -1681,7 +1709,7 @@ async function startFourDark() {
     viewedPly = state.ply;
     setupPerspective(state);
     resetSelection();
-    analyses.clear();
+    if (!sameGame) analyses.clear();
     render();
     analyze();
     schedule();
@@ -1764,6 +1792,21 @@ async function startFourDark() {
       ensureFormation();
     }
     renderStartButton();
+  });
+  // 换分析模型只重算分析：对局、所看的步数和棋谱都留在原处。
+  function reanalyze() {
+    analyses.clear();
+    preview = pinned = null;
+    render();
+    analyze();
+  }
+  el("external-model").addEventListener("change", () => {
+    if (current?.mode === "external" && !review) reanalyze();
+  });
+  el("scenario-model").addEventListener("change", () => {
+    if (!review) return;
+    review = { ...review, model: el("scenario-model").value };
+    reanalyze();
   });
   el("import-formation").addEventListener("click", () => el("formation-file").click());
   el("formation-file").addEventListener("change", (event) => {
@@ -1918,17 +1961,23 @@ async function startFourDark() {
     bindModelPicker(config.models, (model) => {
       config.models.push(model);
       observer = model.id;
-      for (const ply of analyses.keys()) {
-        const frame = frames[ply];
-        if (frame?.players?.[frame.turn]?.human) analyses.delete(ply);
-      }
-      if (current) {
-        renderAnalysis();
-        analyze();
-      }
       players.add(model);
       addOption(model);
       el("external-model").value = el("scenario-model").value = model.id;
+      // 新模型随即成为分析模型；下拉框换了，面板里的分析也要跟着换。
+      if (review) {
+        review = { ...review, model: model.id };
+        reanalyze();
+      } else if (current?.mode === "external") {
+        reanalyze();
+      } else if (current) {
+        for (const ply of analyses.keys()) {
+          const frame = frames[ply];
+          if (frame?.players?.[frame.turn]?.human) analyses.delete(ply);
+        }
+        renderAnalysis();
+        analyze();
+      }
     });
     const scenarios = config.scenarios ?? [];
     // 没有预载棋谱时仍可进入「局面复盘」上传 JGS。

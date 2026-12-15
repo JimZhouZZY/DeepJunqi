@@ -7,7 +7,7 @@ from http.server import ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -29,6 +29,7 @@ from junqi import (
 from junqi.agent import make_policy
 from utils.web import Handler
 from utils.web_session import (
+  FourDarkSession,
   RequestError,
   Scenario,
   TwoDarkSession,
@@ -208,6 +209,25 @@ class TwoDarkWorkbenchTests(unittest.TestCase):
       self.assertEqual(game.request("restart", {}), opening)
       with self.assertRaises(ValueError):
         game.undo()
+
+  def test_rejected_setup_swap_keeps_the_previous_setup(self):
+    with TemporaryDirectory() as directory:
+      game = TwoDarkSession(session_dir=Path(directory))
+      opening = game.state()
+      own = [cell for cell in opening["cells"] if cell["owner"] == 0]
+      flag = next(cell["position"] for cell in own if cell["type"] == 3)
+      front = {}
+      for cell in own:
+        if cell["type"] not in (1, 3) and cell["position"] // 5 >= 2:
+          front.setdefault(cell["type"], cell["position"])
+      first, second = list(front.values())[:2]
+
+      # The flag may only stand in a headquarters; the referee refuses this setup.
+      with self.assertRaises(ValueError):
+        game.request("swap", {"from": flag, "to": first})
+      self.assertEqual(game.state(), opening)
+      swapped = game.request("swap", {"from": first, "to": second})
+      self.assertNotEqual(swapped["my_setup"], opening["my_setup"])
 
   def test_live_reuses_both_setups_after_changing_seats(self):
     app = Workbench([])
@@ -430,6 +450,48 @@ class WebTests(unittest.TestCase):
         state = self.app.update(session.id, "move", {"ply": ply, "action": state["legal"][0]})
       else:
         state = self.app.update(session.id, "advance", {"ply": ply})
+
+  def test_observer_analysis_leaves_the_session_free_for_the_human_move(self):
+    entered, release = Event(), Event()
+
+    class SlowPolicy(RankedPolicy):
+      def predict(self, view, actions, offsets):
+        entered.set()
+        release.wait(10)
+        return super().predict(view, actions, offsets)
+
+    app = Workbench([("slow", "慢策略", SlowPolicy()), ("model-1", "测试策略", self.policy)])
+    players = [{"human": True, "model": None}] + [{"human": False, "model": "model-1"}] * 3
+    opening = app.create({"mode": "live", "players": players, "seat": 0, "first": 0})
+    results = []
+    worker = Thread(
+      target=lambda: results.append(app.analysis(opening["id"], {"ply": 0, "model": "slow"}))
+    )
+    worker.start()
+    try:
+      self.assertTrue(entered.wait(10))
+      # The observer is still thinking; the human and the next model move regardless.
+      self.assertTrue(app.lock.acquire(timeout=1))
+      try:
+        state = app.update(opening["id"], "move", {"ply": 0, "action": opening["legal"][0]})
+        state = app.update(opening["id"], "advance", {"ply": 1})
+      finally:
+        app.lock.release()
+    finally:
+      release.set()
+      worker.join(10)
+    self.assertEqual(state["ply"], 2)
+    # The late answer still describes the position it was asked about.
+    self.assertEqual((results[0]["ply"], results[0]["seat"]), (0, 0))
+    self.assertTrue(all(move["action"] in opening["legal"] for move in results[0]["moves"]))
+    self.assertEqual(app.get(opening["id"]).state(), state)
+
+  def test_busy_games_outlive_a_run_of_new_openings(self):
+    options = {"mode": "live", "seat": 0, "players": [{"human": True}] * SEATS}
+    active = self.app.create(options)
+    for _ in range(80):
+      self.app.create(options)
+      self.assertEqual(self.app.get(active["id"]).id, active["id"])
 
   def test_start_uses_the_preview_layout_with_new_turn_order_and_players(self):
     options = {"mode": "live", "seat": 0, "players": [{"human": True}] * SEATS}
@@ -890,6 +952,34 @@ class ExternalTests(unittest.TestCase):
       self.app.update(game_id, "undo", {"ply": 0})
     self.assertEqual(stale.exception.status, 409)
     self.assertEqual(self.app.update(game_id, "undo", {"ply": 1}), opening)
+
+  def test_revisited_analysis_only_knows_the_reports_up_to_that_ply(self):
+    layouts = judge.random_layouts(73).tolist()
+    state = self.create(layouts[self.seat], self.seat)
+    game_id = state["id"]
+    for _ in range(SEATS):
+      state = self.app.update(game_id, "move", self.quiet_report(state))
+    self.assertEqual(state["turn"], self.seat)
+
+    # Search rebuilds what this seat knew from the reports, so they must stop at the ply.
+    with patch.object(FourDarkSession, "analysis", autospec=True, return_value={}) as analysis:
+      for ply in (0, SEATS):
+        self.app.update(game_id, "analysis", {"ply": ply})
+        session = analysis.call_args.args[0]
+        self.assertEqual((session.game.ply, len(session.reports)), (ply, ply))
+        self.assertIsNot(session.game, self.app.get(game_id).game)
+    self.assertEqual(self.app.get(game_id).state(), state)
+
+  def test_recorder_can_switch_the_analysis_model_mid_game(self):
+    other = RankedPolicy()
+    self.app.policies["model-2"] = other
+    opening = self.create(judge.random_layouts(73).tolist()[self.seat], self.seat)
+    result = self.app.update(opening["id"], "analysis", {"ply": 0, "model": "model-2"})
+    self.assertTrue(result["moves"])
+    self.assertTrue(hasattr(other, "view"))
+    self.assertFalse(hasattr(self.policy, "view"))
+    with self.assertRaises(RequestError):
+      self.app.update(opening["id"], "analysis", {"ply": 0, "model": "missing"})
 
   def test_new_workbench_games_default_to_orange_first_and_counterclockwise(self):
     for mode in ("external", "human", "watch"):

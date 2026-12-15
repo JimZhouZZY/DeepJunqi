@@ -159,22 +159,27 @@ class Handler(BaseHTTPRequestHandler):
         raise RequestError("找不到操作。", HTTPStatus.NOT_FOUND)
       data = self.read_json(_MAX_REPLAY_BODY if path == "/api/scenarios" else _MAX_BODY)
       app = self.server.app
-      with app.lock:
-        if path == "/api/layouts":
-          result = app.layouts(data)
-        elif path == "/api/scenarios":
-          result = app.import_replay(data)
-        elif scenario:
-          result = app.scenario_analysis(scenario[1], data)
-        elif match:
-          result = app.update(match[1], match[2], data)
-        else:
-          result = app.create(data)
+      # 分析自行取锁：只在取出局面时占用，计算期间其他请求照常处理。
+      if scenario:
+        result = app.scenario_analysis(scenario[1], data)
+      elif match and match[2] == "analysis":
+        result = app.analysis(match[1], data)
+      else:
+        with app.lock:
+          if path == "/api/layouts":
+            result = app.layouts(data)
+          elif path == "/api/scenarios":
+            result = app.import_replay(data)
+          elif match:
+            result = app.update(match[1], match[2], data)
+          else:
+            result = app.create(data)
       self.send_json(result)
     except RequestError as error:
       self.send_json({"error": str(error)}, error.status)
-    except (RuntimeError, ValueError) as error:
-      self.log_error("Workbench operation failed: %s", error)
+    except Exception as error:
+      # 未预料的异常也要答复；否则连接直接断开，页面只能看到一次莫名的网络错误。
+      self.log_error("Workbench operation failed: %r", error)
       self.send_json({"error": "策略运行失败，请查看服务日志。"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
