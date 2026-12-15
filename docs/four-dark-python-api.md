@@ -259,7 +259,9 @@ python -m junqi.search --checkpoint PATH
 
 `BeliefSampler(model, device, mix=0.05)` 按解码顺序并行生成一批世界。每确定一枚就调用与规则采样相同的约束传播，所以库存和碰子关系始终成立。网络概率与按剩余库存加权的分布以 `mix` 混合，任何相容世界都保留非零概率。某一枚的所有取值都走进死路时放弃该世界，计入 `unsolved`。规则采样复用该局面的初始约束补齐缺额，补入的世界计入搜索记录的 `fallback`。信念网络的历史窗口可以比行棋网络长，`SearchPolicy` 按两者中较长的一个向驱动要观测。
 
-真人复盘可以和自对弈混在一起训练。一局复盘里每一席的开局阵型都是现成的标签，所以 `utils/belief_replays.py` 把取帧包成一个来源对象注入 `belief_train.train_four_dark`，核心训练器不认识 JGS 的格式。`--replay-share` 是复盘帧在每一轮训练帧里占的份额，两边打散后一同反传。给了真人验证帧时，挑选最优权重的指标从自对弈的 `nll` 换成 `replay_nll`，报告里同时给出 `replay_accuracy` 和 `replay_labels`——部署时面对的就是这个分布。
+真人复盘可以和自对弈混在一起训练。一局复盘里每一席的开局阵型都是现成的标签，所以两者能产出完全同构的样本：`belief_train.record_frames` 同时供自对弈和复盘取帧，自对弈帧多一列按局切分用的 `game`。`--replays` 给档案目录，`--replay-index` 按划分取名字，`--replay-share` 是复盘帧在每一轮训练帧里占的份额，两边打散后一同反传。两份验证集地位相同，按来源分别命名：`--validation-games` 自对弈若干局，`--validation-replays` 一批真人复盘；`--select-on selfplay|replays` 指定按哪一份挑最优权重，不给时有复盘验证帧就按复盘——部署时面对的就是这个分布。两侧的取帧间隔同样各自成名，`--selfplay-sample-every` 与 `--replay-sample-every` 互不兼任默认值。每轮报告里自对弈一组记作 `nll`、`inventory_nll`、`accuracy`、`ambiguous_labels`，复盘一组记作 `replay_nll`、`replay_accuracy`、`replay_labels`；这两组键会原样写进检查点的 `validation` 块，续训时按它取最优值，所以不随命令行改名。
+
+档案格式不属于训练，所以读档的那一下由调用方指名：`--replay-reader 模块:函数` 给出一个接收路径、返回裁判记录的函数，`--replay-suffix` 给出档案扩展名（默认 `.jgs`）。`REPLAY_READERS` 给已有的解析器登记简名，展开后仍是 `模块:函数`，只有真用到时才导入：QQ 的 JGS 写 `--replay-reader jgs` 即可，等同于 `utils.import_replays:read_record`。换一种棋谱格式只要换这两个参数，训练侧不动。只给 `--replays` 而不指名读取器会直接报错，不会悄悄猜。
 
 信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 

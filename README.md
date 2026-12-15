@@ -220,16 +220,14 @@ python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --outp
 python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
 
-### 训练：信念与搜索
+### 训练：信念
 
-四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型。它读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。固定行棋策略下完整对局，以真实阵型作标签。
+四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型：读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。训练帧可以来自固定策略的自对弈，也可以来自真人棋谱——一局棋里每一席的开局阵型都是现成的标签，两边走同一段取帧，按 `--replay-share` 混进同一批反传，`--replay-reader` 指名谁把棋谱档案读成裁判记录，训练本身不认识任何棋谱格式。每轮重新取一批帧，验证集单独准备，报告负对数似然、按剩余库存猜测的基线和识别准确率；两份验证集地位相同，`--select-on` 指定按哪一份挑最优权重，不给时有真人验证帧就按真人。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。逐个参数见[信念网络](docs/four-dark-python-api.md#信念网络)。
 
 ```sh
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
-python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --device cuda
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --replays data/replays --replay-reader jgs --replay-share .75 --validation-replays data/replays-holdout --warm-start-encoder --device cuda
 ```
-
-每轮重新下一批对局，验证局单独生成，报告负对数似然、按剩余库存猜测的基线和识别准确率。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。
 
 ### 对战评估
 
@@ -243,6 +241,10 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 
 - **搜索相容世界**。固定本席布阵，根据公开走法、交战结果和各席棋种库存，为其余三席的暗子采样可能的身份。默认在规则约束下近似均匀采样；传入 `--belief` 时，由信念网络逐枚采样，缺额再由规则采样补充。裁判用**每份阵型重放棋谱**，只保留逐手公开事件和本席当前观测都吻合的世界。
 - **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。
+
+```sh
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --device cuda
+```
 
 [搜索可配置参数](docs/four-dark-python-api.md#搜索可配置参数)
 

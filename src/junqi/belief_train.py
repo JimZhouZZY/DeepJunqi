@@ -8,6 +8,7 @@ import math
 import os
 import sys
 from datetime import timedelta
+from importlib import import_module
 from itertools import count
 from pathlib import Path
 
@@ -38,6 +39,9 @@ CELLS, PIECE_KINDS = TWO.CELLS, TWO.PIECE_KINDS
 PIECES = len(TWO.DEPLOYMENT_CELLS)
 OBSERVATION_KEYS = ("cells", "history", "global", "piece_support", "capture_counts")
 PIECE_KEYS = ("cells", "domains", "battles")
+FRAME_KEYS = ("labels", *OBSERVATION_KEYS, *(f"piece_{key}" for key in PIECE_KEYS))
+SELECTION_METRICS = {"selfplay": "nll", "replays": "replay_nll"}
+REPLAY_READERS = {"jgs": "utils.import_replays:read_record"}
 
 
 def _average(values):
@@ -229,26 +233,175 @@ def collect_four_dark(policy, setup, history_length, *, games, sample_every, see
 
   frames = []
   for game in range(games):
-    record = judge.record_at(batch, game)
-    seat = int(rng.integers(SEATS))
-    order, _ = belief_frame(seat, record.get("direction", 1))
-    labels = np.asarray(record["layouts"], dtype=np.uint8).reshape(-1)[order]
-    phase = int(rng.integers(sample_every))
-    for turn, state in enumerate(information_states(record, seat, history_length)):
-      if turn % sample_every != phase:
-        continue
-      pieces = belief_inputs(state, build_constraints(state))
-      frames.append(
-        {
-          **{key: state.observation[key] for key in OBSERVATION_KEYS},
-          **{f"piece_{key}": pieces[key] for key in PIECE_KEYS},
-          "labels": labels,
-          "game": np.int64(game),
-        }
+    frames.extend(
+      record_frames(
+        judge.record_at(batch, game),
+        history_length,
+        sample_every=sample_every,
+        rng=rng,
+        game=game,
       )
+    )
   if not frames:
     raise ValueError("self-play yielded no belief samples")
-  return {key: np.stack([frame[key] for frame in frames]) for key in frames[0]}
+  return _stack_frames(frames, frames[0])
+
+
+def _stack_frames(frames, keys):
+  return {key: np.stack([frame[key] for frame in frames]) for key in keys}
+
+
+def record_frames(record, history_length, *, sample_every, rng, game=None):
+  """一局棋里随机一席的信念帧：输入只含该席可见的信息，标签是其余三席的真实阵型。
+
+  自对弈和真人复盘走的是同一段：两边的样本必须逐字段同构，才能混进同一批反传。
+  `game` 只有自对弈用得上，用来按局切开验证集；复盘不带这一列。
+  """
+  layouts = np.asarray(record["layouts"], dtype=np.uint8)
+  if layouts.shape != (SEATS, LAYOUT_SIZE):
+    raise ValueError("record layouts do not cover four seats")
+  seat = int(rng.integers(SEATS))
+  order, _ = belief_frame(seat, record.get("direction", 1))
+  labels = layouts.reshape(-1)[order]
+  phase = int(rng.integers(sample_every))
+
+  frames = []
+  for turn, state in enumerate(information_states(record, seat, history_length)):
+    if turn % sample_every != phase:
+      continue
+    pieces = belief_inputs(state, build_constraints(state))
+    frame = {
+      **{key: state.observation[key] for key in OBSERVATION_KEYS},
+      **{f"piece_{key}": pieces[key] for key in PIECE_KEYS},
+      "labels": labels,
+    }
+    if game is not None:
+      frame["game"] = np.int64(game)
+    frames.append(frame)
+  return frames
+
+
+def load_replay_reader(spec):
+  """按 `模块:函数` 取出读取器：传入一个路径，返回一份裁判记录。
+
+  训练不认识任何档案格式，由调用方在命令行上指名谁会读；`REPLAY_READERS` 里的简名
+  是已有解析器的快捷写法，展开后仍是 `模块:函数`，只有真用到时才导入。
+  """
+  module, _, name = REPLAY_READERS.get(spec, spec).partition(":")
+  if not module or not name:
+    names = ", ".join(sorted(REPLAY_READERS))
+    raise ValueError(f"expected MODULE:FUNCTION or one of [{names}], got {spec!r}")
+  return getattr(import_module(module), name)
+
+
+def replay_paths(source, index=None, split="train", *, suffix):
+  """复盘档案的路径清单：给了索引就按划分取名字，否则扫整个目录。"""
+  source = Path(source)
+  if index is None:
+    return sorted(source.glob(f"*{suffix}"))
+  names = json.loads(Path(index).read_text(encoding="utf-8"))["splits"][split]
+  return [source / (name if name.endswith(suffix) else f"{name}{suffix}") for name in names]
+
+
+def collect_replay_frames(load, paths, history_length, *, sample_every, seed, wanted=None):
+  """沿着打乱后的档案逐局取帧；给了 `wanted` 就攒够即停，否则全取。
+
+  `load` 把一个档案读成裁判记录，档案格式由调用方掌握。读不动的那一局直接跳过——
+  几万局的棋谱里总有个别残档，不该让整轮训练停下来。
+  """
+  rng = np.random.default_rng(seed)
+  frames = []
+  for position in rng.permutation(len(paths)):
+    try:
+      frames.extend(
+        record_frames(load(paths[position]), history_length, sample_every=sample_every, rng=rng)
+      )
+    except (ValueError, OSError, KeyError, IndexError):
+      continue
+    if wanted is not None and len(frames) >= wanted:
+      break
+  if not frames:
+    raise ValueError("replays yielded no belief frames")
+  return _stack_frames(frames if wanted is None else frames[:wanted], FRAME_KEYS)
+
+
+class ReplaySource:
+  """注入给 `train_four_dark` 的复盘来源。
+
+  训练帧每轮重抽：档案顺序、取样席位和相位都跟着种子变，同一批棋谱不会每轮都给出
+  同一批帧。验证帧只算一次就存住，按 rank 切开，合起来是完整那份。
+  """
+
+  def __init__(
+    self, load, paths, *, sample_every, validation_paths=(), seed=0, rank=0, world_size=1
+  ):
+    if not paths:
+      raise ValueError("no replay files to learn from")
+    self.load = load
+    self.paths = list(paths)
+    self.sample_every = sample_every
+    self.validation_paths = [
+      path for position, path in enumerate(validation_paths) if position % world_size == rank
+    ]
+    self.seed = seed
+    self._validation = None
+
+  def training(self, frames, seed, *, history_length):
+    return collect_replay_frames(
+      self.load,
+      self.paths,
+      history_length,
+      sample_every=self.sample_every,
+      seed=seed,
+      wanted=frames,
+    )
+
+  def validation(self, *, history_length):
+    if not self.validation_paths:
+      return None
+    if self._validation is None:
+      self._validation = collect_replay_frames(
+        self.load,
+        self.validation_paths,
+        history_length,
+        sample_every=self.sample_every,
+        seed=[self.seed, 0, 0, 4],
+      )
+    return self._validation
+
+
+def build_replay_source(args, load):
+  """按命令行装好复盘来源，并在 stderr 记一行规模，便于事后核对这一跑用了多少局。"""
+  rank = int(os.environ.get("RANK", "0"))
+  world_size = int(os.environ.get("WORLD_SIZE", "1"))
+  suffix = args.replay_suffix
+  held = (
+    [] if args.validation_replays is None else replay_paths(args.validation_replays, suffix=suffix)
+  )
+  source = ReplaySource(
+    load,
+    replay_paths(args.replays, args.replay_index, args.replay_split, suffix=suffix),
+    sample_every=args.replay_sample_every,
+    validation_paths=held[: args.validation_replay_games],
+    seed=args.seed,
+    rank=rank,
+    world_size=world_size,
+  )
+
+  print(
+    json.dumps(
+      {
+        "rank": rank,
+        "phase": "replay_source",
+        "training_games": len(source.paths),
+        "validation_games": len(source.validation_paths),
+        "replay_share": args.replay_share,
+      }
+    ),
+    file=sys.stderr,
+    flush=True,
+  )
+  return source
 
 
 def score_four_dark(model, data, rows, device):
@@ -378,7 +531,7 @@ def train_four_dark(args, replay_source=None):
       layout_setup,
       model.history_length,
       games=games,
-      sample_every=args.sample_every,
+      sample_every=args.selfplay_sample_every,
       seed=seed,
       allow_pass=args.allow_pass,
     )
@@ -407,8 +560,9 @@ def train_four_dark(args, replay_source=None):
   replay_validation = (
     None if replay_source is None else replay_source.validation(history_length=model.history_length)
   )
-  # 有真人验证帧就按它挑最优：那才是部署时真正面对的分布。
-  selection = "nll" if replay_validation is None else "replay_nll"
+  # 没指定就按真人验证帧挑最优：那才是部署时真正面对的分布。
+  select_on = args.select_on or ("selfplay" if replay_validation is None else "replays")
+  selection = SELECTION_METRICS[select_on]
   best_nll = math.inf
   if rank == 0 and args.best_output is not None and args.best_output.exists():
     previous_best = torch.load(args.best_output, map_location="cpu", weights_only=True)
@@ -569,7 +723,9 @@ def four_dark_parser():
   parser.add_argument("--rounds", type=int, default=1, help="每轮重新生成对局，0 为持续训练")
   parser.add_argument("--games", type=int, default=64, help="每轮的对局数")
   parser.add_argument("--validation-games", type=int, default=16)
-  parser.add_argument("--sample-every", type=int, default=4, help="取样席每隔几次决策取一个样本")
+  parser.add_argument(
+    "--selfplay-sample-every", type=int, default=4, help="自对弈每隔几次决策取一个样本"
+  )
   parser.add_argument("--epochs", type=int, default=1)
   parser.add_argument("--batch-size", type=int, default=64)
   parser.add_argument("--lr", type=float, default=1e-4)
@@ -579,6 +735,11 @@ def four_dark_parser():
   parser.add_argument("--min-lr", type=float, default=0)
   parser.add_argument("--start-round", type=int, help="已完成的轮数，下一轮以此为种子偏移")
   parser.add_argument("--best-output", type=Path, help="单独保存验证 NLL 最低的权重")
+  parser.add_argument(
+    "--select-on",
+    choices=tuple(SELECTION_METRICS),
+    help="按哪一份验证集挑最优权重，默认有复盘验证帧就按复盘",
+  )
   parser.add_argument("--width", type=int, default=384)
   parser.add_argument("--depth", type=int, default=6)
   parser.add_argument("--decoder-depth", type=int, default=4)
@@ -586,7 +747,19 @@ def four_dark_parser():
   parser.add_argument("--dropout", type=float, default=0.2)
   parser.add_argument("--history", type=int, default=64)
   parser.add_argument("--seed", type=int, default=1729)
+  parser.add_argument("--replays", type=Path, help="训练用复盘所在目录")
+  parser.add_argument(
+    "--replay-reader", help="把一个档案读成裁判记录的函数，写成 模块:函数，或 jgs 这样的简名"
+  )
+  parser.add_argument("--replay-suffix", default=".jgs", help="复盘档案的扩展名")
+  parser.add_argument("--replay-index", type=Path, help="dataset/index.json，按划分取名字")
+  parser.add_argument("--replay-split", default="train")
   parser.add_argument("--replay-share", type=float, default=0.0, help="每轮训练帧里复盘占的份额")
+  parser.add_argument(
+    "--replay-sample-every", type=int, default=4, help="复盘每隔几次决策取一个样本"
+  )
+  parser.add_argument("--validation-replays", type=Path, help="真人验证用的复盘目录")
+  parser.add_argument("--validation-replay-games", type=int, default=400)
   return parser
 
 
@@ -595,7 +768,9 @@ def validate_four_dark(parser, args):
   positive = (
     args.games,
     args.validation_games,
-    args.sample_every,
+    args.selfplay_sample_every,
+    args.replay_sample_every,
+    args.validation_replay_games,
     args.epochs,
     args.batch_size,
   )
@@ -615,17 +790,26 @@ def validate_four_dark(parser, args):
     parser.error("--output would overwrite an existing file")
   if not 0 <= args.replay_share < 1:
     parser.error("--replay-share must be in [0, 1)")
+  if args.replays is None and (args.replay_share or args.validation_replays is not None):
+    parser.error("--replay-share and --validation-replays need --replays")
+  if args.replays is not None and not args.replay_share and args.validation_replays is None:
+    parser.error("nothing to do with --replays: give --replay-share or --validation-replays")
+  if args.replays is not None and not args.replay_reader:
+    parser.error("--replays needs --replay-reader MODULE:FUNCTION to read the archives")
+  if args.select_on == "replays" and args.validation_replays is None:
+    parser.error("--select-on replays needs --validation-replays")
   return args
 
 
 def _four_dark_main(argv):
   parser = four_dark_parser()
   args = validate_four_dark(parser, parser.parse_args(argv))
-  if args.replay_share:
-    parser.error("--replay-share needs a replay source; use utils.belief_replays")
   try:
-    train_four_dark(args)
-  except (ValueError, OSError) as error:
+    source = None
+    if args.replays is not None:
+      source = build_replay_source(args, load_replay_reader(args.replay_reader))
+    train_four_dark(args, source)
+  except (ValueError, OSError, ImportError, AttributeError) as error:
     parser.error(str(error))
 
 

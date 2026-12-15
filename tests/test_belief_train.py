@@ -13,7 +13,22 @@ import torch
 from junqi import INVENTORY, KINDS, LAYOUT_SIZE, SEATS, judge, search
 from junqi.agent import inference_autocast, load_belief_model, pad_legal, tensor_observation
 from junqi.arena import play_game
-from junqi.belief_train import collect_four_dark, main, score_four_dark
+from junqi.belief_train import (
+  FRAME_KEYS,
+  REPLAY_READERS,
+  SELECTION_METRICS,
+  ReplaySource,
+  _merge_frames,
+  build_replay_source,
+  collect_four_dark,
+  collect_replay_frames,
+  four_dark_parser,
+  load_replay_reader,
+  main,
+  record_frames,
+  replay_paths,
+  score_four_dark,
+)
 from junqi.heuristics import HeuristicPolicy
 from junqi.networks import BELIEF_BATTLE_CODES, BELIEF_PIECES, AtaraxosBeliefNet
 
@@ -339,3 +354,168 @@ def test_the_learning_rate_halves_on_schedule_and_stops_at_the_floor(tmp_path):
   rates = [json.loads(line)["lr"] for line in output.getvalue().splitlines()]
   # 半衰期 1 轮：0.004 → 0.002 → 撞上地板，不再往下。
   assert rates == [0.004, 0.002, 0.002]
+
+
+# ---- 真人复盘混训：取帧与自对弈共用一段，档案格式由调用方指名 ----
+
+
+def read_replay(path):
+  """测试用的读取器：棋谱就是一份 JSON 裁判记录。"""
+  return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_replays(directory, seeds, plies=60):
+  """把裁判下出来的对局写成棋谱文件，返回路径和每局的记录。"""
+  paths, records = [], []
+  for seed in seeds:
+    rng = np.random.default_rng(seed)
+    game = judge.game_from_layouts(judge.random_layouts(seed))
+    while game.ply < plies and not game.done:
+      game.step(int(rng.choice(game.legal_actions())))
+    record = judge.record(game)
+    path = Path(directory) / f"junqi-{seed}.rec"
+    path.write_text(json.dumps(record, default=lambda value: value.tolist()), encoding="utf-8")
+    paths.append(path)
+    records.append(record)
+  return paths, records
+
+
+def test_labels_are_the_other_seats_true_layouts_in_decode_order(tmp_path):
+  paths, records = write_replays(tmp_path, [4])
+  seat = int(np.random.default_rng(3).integers(SEATS))
+  order, _ = search.belief_frame(seat, records[0].get("direction", 1))
+  expected = np.asarray(records[0]["layouts"], dtype=np.uint8).reshape(-1)[order]
+
+  frames = record_frames(read_replay(paths[0]), 8, sample_every=1, rng=np.random.default_rng(3))
+
+  assert frames
+  for frame in frames:
+    assert np.array_equal(frame["labels"], expected)
+    assert "game" not in frame
+
+
+def test_replay_frames_satisfy_the_candidate_and_inventory_checks(tmp_path):
+  paths, _ = write_replays(tmp_path, [4, 5, 6])
+  data = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[1, 2])
+
+  assert sorted(data) == sorted(FRAME_KEYS)
+  assert len({len(data[key]) for key in FRAME_KEYS}) == 1
+
+  # score_four_dark 会在真值与候选集或剩余库存冲突时抛错，跑通就等于逐枚核对过。
+  stats = score_four_dark(small_model(), data, np.arange(len(data["labels"])), torch.device("cpu"))
+  assert stats is not None
+  assert np.isfinite(float(stats[0].detach())) and 0 <= float(stats[2]) <= 1
+
+
+def test_replay_frames_merge_with_self_play_frames(tmp_path):
+  paths, _ = write_replays(tmp_path, [7, 8])
+  replay = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[3, 4])
+  selfplay = collect_four_dark(
+    UniformPolicy(), None, 8, games=2, sample_every=4, seed=[5], allow_pass=False
+  )
+
+  merged = _merge_frames(selfplay, replay)
+
+  assert len(merged["labels"]) == len(selfplay["labels"]) + len(replay["labels"])
+  assert "game" not in merged
+  assert score_four_dark(
+    small_model(), merged, np.arange(len(merged["labels"])), torch.device("cpu")
+  )
+
+
+def test_merge_refuses_frames_that_lack_the_observation(tmp_path):
+  paths, _ = write_replays(tmp_path, [9])
+  replay = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[6])
+  with pytest.raises(ValueError, match="replay frames lack"):
+    _merge_frames(replay, {"labels": replay["labels"]})
+
+
+def test_training_takes_what_was_asked_and_redraws_with_a_new_seed(tmp_path):
+  paths, _ = write_replays(tmp_path, [10, 11, 12, 13])
+  source = ReplaySource(read_replay, paths, sample_every=2)
+
+  first = source.training(9, [1], history_length=8)
+  again = source.training(9, [1], history_length=8)
+  other = source.training(9, [2], history_length=8)
+
+  assert len(first["labels"]) == 9
+  assert np.array_equal(first["labels"], again["labels"])
+  assert not np.array_equal(first["labels"], other["labels"])
+
+
+def test_validation_is_split_across_ranks_and_held_fixed(tmp_path):
+  paths, _ = write_replays(tmp_path, [14, 15, 16, 17])
+  shards = [
+    ReplaySource(read_replay, paths, sample_every=2, validation_paths=paths, rank=r, world_size=2)
+    for r in range(2)
+  ]
+
+  assert [len(shard.validation_paths) for shard in shards] == [2, 2]
+  assert not set(shards[0].validation_paths) & set(shards[1].validation_paths)
+  held = shards[0].validation(history_length=8)
+  assert held is not None
+  assert held["labels"] is shards[0].validation(history_length=8)["labels"]
+  assert ReplaySource(read_replay, paths, sample_every=2).validation(history_length=8) is None
+
+
+def test_names_come_from_the_split_when_an_index_is_given(tmp_path):
+  paths, _ = write_replays(tmp_path, [18, 19])
+  index = Path(tmp_path) / "index.json"
+  index.write_text('{"splits": {"train": ["junqi-18"], "holdout": ["junqi-19.rec"]}}', "utf-8")
+
+  assert replay_paths(tmp_path, index, "train", suffix=".rec") == [paths[0]]
+  assert replay_paths(tmp_path, index, "holdout", suffix=".rec") == [paths[1]]
+  assert sorted(replay_paths(tmp_path, suffix=".rec")) == sorted(paths)
+
+
+def test_the_reader_is_named_on_the_command_line(tmp_path):
+  assert load_replay_reader("test_belief_train:read_replay") is read_replay
+  with pytest.raises(ValueError, match="MODULE:FUNCTION"):
+    load_replay_reader("test_belief_train")
+
+  write_replays(tmp_path, [20])
+  argv = ["--checkpoint", "uniform", "--output", str(Path(tmp_path) / "out.pt")]
+  # 核心不认识任何档案格式：给了 --replays 就必须指名谁会读。
+  with pytest.raises(SystemExit):
+    main(argv + ["--replays", str(tmp_path), "--replay-share", "0.5"])
+
+
+def test_build_replay_source_splits_training_and_validation(tmp_path):
+  paths, _ = write_replays(tmp_path, [22, 23, 24])
+  index = Path(tmp_path) / "index.json"
+  index.write_text('{"splits": {"train": ["junqi-22", "junqi-23"]}}', "utf-8")
+  args = four_dark_parser().parse_args(
+    [
+      *("--checkpoint", "uniform", "--output", str(Path(tmp_path) / "out.pt")),
+      *("--replays", str(tmp_path), "--replay-index", str(index)),
+      *("--replay-reader", "test_belief_train:read_replay", "--replay-suffix", ".rec"),
+      *("--validation-replays", str(tmp_path), "--validation-replay-games", "2"),
+      *("--replay-share", "0.5", "--replay-sample-every", "3"),
+    ]
+  )
+
+  source = build_replay_source(args, load_replay_reader(args.replay_reader))
+
+  assert [path.name for path in source.paths] == ["junqi-22.rec", "junqi-23.rec"]
+  assert len(source.validation_paths) == 2
+  assert source.load is read_replay
+  # 两侧的取帧间隔各自成名，复盘这边只认自己那一个。
+  assert source.sample_every == 3
+  assert args.selfplay_sample_every == 4
+
+
+def test_a_short_reader_name_expands_before_the_import(monkeypatch):
+  monkeypatch.setitem(REPLAY_READERS, "probe", "test_belief_train:read_replay")
+  assert load_replay_reader("probe") is read_replay
+  # 本机的 JGS 解析器有个简名，展开后仍是 模块:函数。
+  assert ":" in REPLAY_READERS["jgs"]
+
+
+def test_which_validation_set_picks_the_best_weights_can_be_named(tmp_path):
+  argv = ["--checkpoint", "uniform", "--output", str(Path(tmp_path) / "out.pt")]
+  assert sorted(SELECTION_METRICS) == ["replays", "selfplay"]
+  assert four_dark_parser().parse_args(argv).select_on is None
+
+  # 按复盘挑最优，就得真有一份复盘验证帧。
+  with pytest.raises(SystemExit):
+    main(argv + ["--select-on", "replays"])
