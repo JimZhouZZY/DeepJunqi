@@ -176,6 +176,21 @@ $$
 p(a) \propto \exp\!\left(\frac{\beta Q_a+cM_a+k_n\log\pi(a)+k_m\log\rho(a)}{k_n+k_m}\right).
 $$
 
+`--crowded-network-kl` 不为零时 $k_n$ 不再是常数，而随场上敌方存子数 $n$ 变化（队友与本席不计，
+两席满员共 50 枚）。记满员一端的系数为 $k_n^{+}$、两个平台的边界为 $n^{+}$ 和 $n^{-}$：
+
+$$
+k_n(n)=\begin{cases}
+k_n^{+}, & n \ge n^{+},\\[2pt]
+k_n^{+}\left(\dfrac{k_n}{k_n^{+}}\right)^{\frac{n^{+}-n}{\,n^{+}-n^{-}}}, & n^{-} < n < n^{+},\\[2pt]
+k_n, & n \le n^{-}.
+\end{cases}
+$$
+
+中间一段在对数上线性，所以系数是成比例变化的；线性插值会把大半个中局挤到低的那一端。
+按手数分段也能做到类似的事，但存子数直接反映局面走到哪一步，换边、开局长短不同都不影响。
+开启后搜索记录里另外带上 `enemy_pieces` 和这一手实际用的 `network_kl`。
+
 $M_a$ 是 `candidate_material_risk` 给出的子力威胁，系数 $c$ 默认为零即不参与。它不做推演：把候选走完之后，列出下一手能吃到本席棋子的敌子，按该敌子在这批世界上的棋种频次取期望战果（世界本身已经满足候选集与库存），再对本席各子取最坏的一个，最后除以全队开局子力 228。地雷和军旗不会出来吃人，那部分概率算作没有威胁；对手只用吃得划算的棋种动手，亏的棋种不计入。战果到子力的换算表与启发式策略共用 `heuristics.exchange_values`，价值表取 `rewards.FOUR_DARK_PIECE_WORTH`。因为计价只看本席押上去的那枚子，拿小子去诈唬最多记 2/228，大子前压才会被记上账。
 
 `SearchPolicy(record_values=True)` 时，搜索记录里另外带上 `candidate_index`、`candidate_value`、`candidate_material` 和 `candidate_posterior`，供逐决策的调参与诊断使用；默认关闭，免得长跑时一路攒在内存里。 [四暗行棋搜索实验](four-dark-search.md) 的逐决策调参就是用它采集的。
@@ -183,6 +198,8 @@ $M_a$ 是 `candidate_material_risk` 给出的子力威胁，系数 $c$ 默认为
 ### 搜索可配置参数
 
 下表说明各参数做什么。各项取值的实验依据与当前建议见 [四暗行棋搜索实验](four-dark-search.md#当前取值建议)。
+
+表中各项都存成 `SearchPolicy` 的同名实例属性，并在每次 `distribution` 里读取，所以两手之间直接改 `policy.depth`、`policy.network_kl` 这类属性即可生效，不必重建实例——离线调参和按阶段换参数的实验都靠这一点。例外是 `greedy`：两处温度在构造时就按它定下来，之后要改得直接改 `rollout_temperature`。
 
 **推演预算与候选走法**
 

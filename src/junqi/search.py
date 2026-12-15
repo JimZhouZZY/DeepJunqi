@@ -1477,10 +1477,10 @@ def main(argv=None):
     help="敌方满员时的信赖域系数，零为全程固定；按存子数插值回 --network-kl",
   )
   parser.add_argument(
-    "--crowded-pieces", type=int, default=46, help="敌方存子不少于此数时一直用满员系数"
+    "--crowded-pieces", type=int, default=49, help="敌方存子不少于此数时一直用满员系数"
   )
   parser.add_argument(
-    "--settled-pieces", type=int, default=18, help="敌方存子不多于此数时回到 --network-kl"
+    "--settled-pieces", type=int, default=42, help="敌方存子不多于此数时回到 --network-kl"
   )
   parser.add_argument("--magnet-kl", type=float, default=0.002)
   parser.add_argument("--search-beta", type=float, default=1.0, help="搜索均值分数的乘数")
