@@ -502,6 +502,7 @@ def test_stratification_expands_only_the_world_pool_and_shares_the_selected_game
       worlds=4,
       rollouts=8,
       depth=1,
+      max_candidates=2,
       stratify=True,
       greedy=True,
       rollout_temperature=0,
@@ -653,13 +654,14 @@ def test_adaptive_budget_handles_incomplete_world_pool_without_extra_sampling():
 def test_greedy_plays_the_maximum_of_the_final_policy_after_search_changes_the_favorite():
   state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
   prior = np.zeros(len(state.step_actions))
-  prior[:2] = [0.8, 0.2]
+  prior[:2] = [0.999, 0.001]
   log_prior = np.log(prior, where=prior > 0, out=np.full_like(prior, -np.inf))
   policy = search.SearchPolicy(
     UniformPolicy(),
     greedy=True,
     worlds=1,
     rollouts=2,
+    max_candidates=2,
     belief=lambda state, count, rng: search.WorldSample([0], 1, 0, 0),
   )
   # 网络偏好第一手，推演后第二手更好；选择时直接映射回裁判动作编号。
@@ -671,6 +673,17 @@ def test_greedy_plays_the_maximum_of_the_final_policy_after_search_changes_the_f
     probabilities, _ = policy.distribution(state, rng)
     assert prior.argmax() == 0 and probabilities.argmax() == 1
     assert policy.choose(state, rng) == state.step_actions[probabilities.argmax()]
+
+
+def test_prior_floor_is_opt_in(monkeypatch):
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  logits = np.full(len(state.step_actions), -12.0)
+  logits[0] = 0.0
+  for argv, expected in [([], 16), (["--prior-floor", "0.01"], 1)]:
+    policy = _cli_policy(monkeypatch, argv)["search"]
+    policy.belief = lambda *_: search.WorldSample([], 0, 0, 0)
+    _, info = policy.distribution(state, None, root_logits=logits)
+    assert info["candidates"] == min(expected, len(logits))
 
 
 def test_greedy_rollout_does_not_repeat_the_same_world():

@@ -891,13 +891,9 @@ def enemy_pieces(state):
 
 
 def staged_network_kl(pieces, network_kl, crowded_kl, crowded_pieces, settled_pieces):
-  """按敌方存子数在两档信赖域之间取值；`crowded_kl` 为零表示不走这条曲线。
+  """按敌方存子数调整网络 KL 系数。
 
-  开局搜索几乎不改招（实测前一百手里只有 3.7% 改掉网络首选），这时把权重交回网络；
-  一旦开始交换，候选之间的估值很快就分得开，再让搜索说了算。
-  满员一侧留一段平台：开局数十手几乎不掉子，曲线不该在那里晃。残局一侧的平台是默认
-  取值的归属——200 局自对弈里约六成决策落在那里，与不开曲线时逐位相同。
-  系数是乘性的，中间按对数插值——线性会把大半个中局挤到低的一端。
+  两端使用固定值，区间内按对数插值。`crowded_kl` 为零时全程使用 `network_kl`。
   """
   if not crowded_kl:
     return network_kl
@@ -1006,7 +1002,7 @@ class SearchPolicy:
     crowded_pieces=49,
     settled_pieces=42,
     magnet_kl=0.002,
-    prior_floor=0.01,
+    prior_floor=0.0,
     max_candidates=16,
     rollout_temperature=None,
     draw_value=0.0,
@@ -1445,7 +1441,7 @@ def main(argv=None):
 
   parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
   parser.add_argument("--checkpoint", required=True, help="两队共用的行棋权重")
-  parser.add_argument("--belief", type=Path, help="信念网络权重，默认用规则相容的均匀采样")
+  parser.add_argument("--belief", type=Path, help="信念网络权重，默认按规则相容约束近似均匀采样")
   parser.add_argument(
     "--world-budget", choices=WORLD_BUDGETS, default="fixed", help="候选的世界推演预算分配"
   )
@@ -1514,7 +1510,9 @@ def main(argv=None):
     default=0.0,
     help="比最安全的候选差这么多全队子力就淘汰，零为关闭",
   )
-  parser.add_argument("--prior-floor", type=float, default=0.01)
+  parser.add_argument(
+    "--prior-floor", type=float, default=0.0, help="候选走法的最低先验概率，零表示只限制候选数"
+  )
   parser.add_argument("--max-candidates", type=int, default=16)
   parser.add_argument("--rollout-temperature", type=float, help="模拟续走的温度，默认跟随 --greedy")
   parser.add_argument("--draw-value", type=float, default=0.0)
