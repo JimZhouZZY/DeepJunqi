@@ -39,6 +39,7 @@ from .agent import (
   inference_autocast,
   pad_legal,
   select_rows,
+  softmax,
   validate_inference_precision,
 )
 
@@ -862,13 +863,16 @@ def _default_temperature(temperature, greedy):
 
 
 # 搜索：每个候选走法在同一批世界上强制执行，随后四席都按行棋网络模拟。
-def updated_policy(values, log_prior, log_magnet, *, network_kl, magnet_kl):
-  """磁镜像下降的单步闭式解：argmax <q, π> - α KL(π, ρ) - β KL(π, π_θ)。"""
+def _policy_logits(values, log_prior, log_magnet, network_kl, magnet_kl):
+  """追加采样的分差与最终选招使用同一份正则化评分。"""
   if network_kl < 0 or magnet_kl < 0 or network_kl + magnet_kl <= 0:
     raise ValueError("KL coefficients must be nonnegative with a positive sum")
-  scores = (values + magnet_kl * log_magnet + network_kl * log_prior) / (network_kl + magnet_kl)
-  weights = np.exp(scores - scores.max())
-  return weights / weights.sum()
+  return (values + magnet_kl * log_magnet + network_kl * log_prior) / (network_kl + magnet_kl)
+
+
+def updated_policy(values, log_prior, log_magnet, *, network_kl, magnet_kl):
+  """磁镜像下降的单步闭式解：argmax <q, π> - α KL(π, ρ) - β KL(π, π_θ)。"""
+  return softmax(_policy_logits(values, log_prior, log_magnet, network_kl, magnet_kl))
 
 
 def _outcome_value(value, draw_value):
@@ -914,6 +918,20 @@ def _search_weight(values, beta, variance_scale):
 
 
 WORLD_BUDGETS = ("fixed", "early-stop", "prune-reallocate")
+
+
+def _raptor_needs_more(logits, values, scale, candidates, prior_choice):
+  """首批推翻网络首选，且前两手的分差不超过一个配对标准误时追加一次。"""
+  count = values.shape[1]
+  if count < 2 or scale == 0:
+    return False
+  first, second = np.argsort(-logits, kind="stable")[:2]
+  if candidates[first] == prior_choice:
+    return False
+
+  # 先验和静态子力项在各世界间固定，只有同一世界内两手的推演差贡献方差。
+  paired = values[first] - values[second]
+  return logits[first] - logits[second] <= scale * paired.std(ddof=1) / np.sqrt(count)
 
 
 def _competitive_candidates(values, prior_bonus, beta, variance_scale):
@@ -1015,6 +1033,7 @@ class SearchPolicy:
     belief=None,
     stratify=False,
     world_budget="fixed",
+    raptor=False,
     opponent_oracle=0.0,
     material_weight=0.0,
     material_filter=0.0,
@@ -1041,7 +1060,10 @@ class SearchPolicy:
       raise ValueError("quiet prior threshold must be between zero and one")
     if world_budget not in WORLD_BUDGETS:
       raise ValueError(f"unknown world budget: {world_budget}")
+    if raptor and world_budget != "fixed":
+      raise ValueError("--raptor requires --world-budget fixed")
     self.world_budget = world_budget
+    self.raptor = raptor
     # 诊断用：把每个候选的搜索估值一并记进 statistics。默认关着，免得长跑时把它们一路攒在内存里。
     self.record_values = bool(record_values)
     self.stratify = stratify
@@ -1261,11 +1283,15 @@ class SearchPolicy:
       record["rollouts"] += len(games)
       return values.reshape(len(active), len(batch))
 
+    def assess_material(active, batch):
+      risks = candidate_material_risk(state, state.step_actions[active], batch)
+      record["material_spread"] = float(np.ptp(risks))
+      return risks
+
     record["worlds"] = len(worlds)
     material = np.zeros(len(prior))
     if self.material_weight or self.material_filter or self.record_values:
-      material[candidates] = candidate_material_risk(state, state.step_actions[candidates], worlds)
-      record["material_spread"] = float(material[candidates].max() - material[candidates].min())
+      material[candidates] = assess_material(candidates, worlds)
     if self.material_filter:
       # 只淘汰比最安全的候选还差一个门槛的走法，最安全的那一手永远留着。
       risks = material[candidates]
@@ -1277,10 +1303,12 @@ class SearchPolicy:
         return finish(np.eye(len(prior))[candidates[0]], False)
       # 候选少了，省下的推演分给留下来的。
       per_action = max(1, self.rollouts // len(candidates))
-    if self.world_budget == "fixed":
-      if self.rollout_temperature == 0:
-        per_action = len(worlds)
-      elif strata and per_action % len(worlds):
+
+    if self.raptor or (self.world_budget == "fixed" and self.rollout_temperature == 0):
+      # Raptor 的统计单位是世界，同一世界的重复续走不能当作独立样本。
+      values = evaluate(candidates, worlds)
+    elif self.world_budget == "fixed":
+      if strata and per_action % len(worlds):
         rng.shuffle(worlds)
       batch = [worlds[i % len(worlds)] for i in range(per_action)]
       values = evaluate(candidates, batch)
@@ -1292,16 +1320,35 @@ class SearchPolicy:
       candidates, values = self._allocate_worlds(
         candidates, worlds, count, bonus, draw, evaluate, record
       )
-    q = values.mean(axis=1)
-    beta = _search_weight(q, self.search_beta, self.beta_variance_scale)
-    # 子力项不乘 beta：它的单位是全队子力，系数就是「一份子力折多少胜负概率」。
-    posterior = updated_policy(
-      beta * q + self.material_weight * material[candidates],
-      log_prior[candidates],
-      log_magnet[candidates],
-      network_kl=network_kl,
-      magnet_kl=self.magnet_kl,
-    )
+
+    def estimate(samples):
+      q = samples.mean(axis=1)
+      beta = _search_weight(q, self.search_beta, self.beta_variance_scale)
+      # 子力项的单位是全队子力，不随推演权重缩放。
+      logits = _policy_logits(
+        beta * q + self.material_weight * material[candidates],
+        log_prior[candidates],
+        log_magnet[candidates],
+        network_kl,
+        self.magnet_kl,
+      )
+      return q, beta, logits
+
+    q, beta, logits = estimate(values)
+    if self.raptor and _raptor_needs_more(
+      logits, values, beta / (network_kl + self.magnet_kl), candidates, prior_choice
+    ):
+      extra = draw(len(worlds))
+      record["raptor_worlds"] = len(extra)
+      if extra:
+        # 只评估新增世界。保留首批候选，按实际采到的世界数合并两批。
+        values = np.hstack((values, evaluate(candidates, extra)))
+        record["worlds"] += len(extra)
+        if self.material_weight or self.record_values:
+          material[candidates] = assess_material(candidates, worlds + extra)
+        q, beta, logits = estimate(values)
+
+    posterior = softmax(logits)
     record.update(
       search_beta=float(beta),
       score_variance=float(np.var(q)),
@@ -1377,6 +1424,7 @@ class SearchPolicy:
       "world_rejected": sum(row["rejected"] for row in sampled) / max(1, attempts),
       "world_fallback": sum(row["fallback"] for row in sampled),
       "stratified_searches": sum(row["stratified"] for row in sampled),
+      "raptor_searches": sum("raptor_worlds" in row for row in searched),
       "changed_top_move": float(np.mean([row["changed"] for row in searched])) if searched else 0,
       "extended_paths": sum(row.get("extended", 0) for row in searched),
       "quiet_skips": sum(row.get("quiet_skip", False) for row in self.statistics),
@@ -1444,6 +1492,11 @@ def main(argv=None):
   parser.add_argument("--belief", type=Path, help="信念网络权重，默认按规则相容约束近似均匀采样")
   parser.add_argument(
     "--world-budget", choices=WORLD_BUDGETS, default="fixed", help="候选的世界推演预算分配"
+  )
+  parser.add_argument(
+    "--raptor",
+    action="store_true",
+    help="固定预算下，搜索改招且前两手分差不超过一个标准误时追加一批世界",
   )
   parser.add_argument("--stratify", action="store_true", help="按候选碰子战果分层选择相容世界")
   parser.add_argument("--belief-mix", type=float, default=0.05, help="混入库存均匀分布的比例")
@@ -1554,6 +1607,7 @@ def main(argv=None):
       "greedy",
       "stratify",
       "world_budget",
+      "raptor",
     )
   }
   try:

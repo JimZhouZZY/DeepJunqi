@@ -573,6 +573,124 @@ def test_search_policy_takes_the_top_move_unless_told_to_sample():
   assert sampled.greedy and sampled.rollout_temperature == 0.7
 
 
+def test_raptor_is_opt_in_and_preserves_explicit_options(monkeypatch):
+  assert not _cli_policy(monkeypatch, [])["search"].raptor
+  policy = _cli_policy(
+    monkeypatch, ["--raptor", "--depth", "8", "--rollouts", "64", "--no-greedy"]
+  )["search"]
+  assert policy.raptor and (policy.depth, policy.rollouts) == (8, 64)
+  assert not policy.greedy and policy.rollout_temperature == 1
+  for mode in ("early-stop", "prune-reallocate"):
+    with pytest.raises(ValueError, match="raptor"):
+      SearchPolicy(UniformPolicy(), raptor=True, world_budget=mode)
+    with pytest.raises(SystemExit):
+      _cli_policy(monkeypatch, ["--raptor", "--world-budget", mode])
+
+
+@pytest.mark.parametrize(
+  "first,second,prior,trigger",
+  [
+    ([0, 0], [0, 1], 8, True),  # 均值差恰好等于一个配对标准误
+    ([0, 1], [0, 0], 2, False),  # 网络和搜索首选一致
+    ([-0.8, 0.7], [-0.7, 0.8], 8, False),  # 两手同步波动，配对差几乎恒定
+    ([0], [1], 8, False),  # 单个世界无法估计标准误
+  ],
+)
+def test_raptor_uses_the_paired_gap_of_the_two_search_leaders(first, second, prior, trigger):
+  # 网络首选可能落到第三名，配对的两手必须按搜索评分定位。
+  values = np.array([first, second, [-1] * len(first)])
+  candidates = np.array([2, 4, 8])
+  assert bool(search._raptor_needs_more(values.mean(1), values, 1, candidates, prior)) == trigger
+
+
+@pytest.mark.parametrize("extra", [[], [2], [2, 3]])
+def test_raptor_pools_only_new_worlds_and_handles_short_draws(extra):
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  logits = np.full(len(state.step_actions), -100.0)
+  logits[:2] = [1.0, 0.0]
+  draw = Mock(
+    spec=[],
+    side_effect=[
+      search.WorldSample([0, 1], 2, 0, 0),
+      search.WorldSample(extra, 2, 2 - len(extra), 0),
+    ],
+  )
+  policy = SearchPolicy(
+    UniformPolicy(),
+    belief=draw,
+    raptor=True,
+    worlds=2,
+    rollouts=4,
+    max_candidates=2,
+    network_kl=0.1,
+    magnet_kl=0,
+    batch_size=3,
+    record_values=True,
+  )
+  # 首批第二手均值领先 0.25，扣除先验差后领先 0.15，标准误为 0.25。
+  results = np.array([[0, 0, 1, 1], [0, 0.5, 0, 0]])
+  seen = []
+
+  def simulate(state, games, forced, rng):
+    rows = (forced == state.step_actions[1]).astype(int)
+    seen.extend(zip(rows, games))
+    return results[rows, games]
+
+  with (
+    patch.object(policy, "_rollout", simulate),
+    patch.object(search, "candidate_material_risk", return_value=np.zeros(2)),
+  ):
+    prob, row = policy.distribution(state, np.random.default_rng(3), root_logits=logits)
+
+  n = 2 + len(extra)
+  assert [call.args[1] for call in draw.call_args_list] == [2, 2]
+  assert sorted(seen) == [(a, w) for a in range(2) for w in range(n)]
+  assert row["worlds"] == row["pool_size"] == n
+  assert row["raptor_worlds"] == len(extra) and row["rollouts"] == 2 * n
+  assert row["attempts"] == 4 and row["unsolved"] == 2 - len(extra)
+  assert policy.summary()["raptor_searches"] == 1
+  expected = results[:, :n].mean(1)
+  assert np.allclose(row["candidate_value"], expected)
+  assert np.allclose(
+    prob[:2], search.updated_policy(expected, logits[:2], np.zeros(2), network_kl=0.1, magnet_kl=0)
+  )
+  assert prob.argmax() == (0 if extra else 1)
+
+
+def test_raptor_uses_active_kl_and_keeps_the_filtered_candidates():
+  state = search.information_state(judge.game_from_layouts(judge.random_layouts(2)), 8)
+  logits = np.full(len(state.step_actions), -100.0)
+  logits[:3] = [1, 0.5, 0]
+  draw = Mock(spec=[], side_effect=[search.WorldSample(w, 2, 0, 0) for w in ([0, 1], [2, 3])])
+  policy = SearchPolicy(
+    UniformPolicy(),
+    belief=draw,
+    raptor=True,
+    worlds=2,
+    max_candidates=3,
+    crowded_network_kl=0.2,
+    magnet_kl=0,
+    material_filter=0.1,
+    material_weight=1,
+    record_values=True,
+  )
+  # 移除中间一手。第三手领先 0.3，按开局 KL 扣 0.2 后，落入 0.15 的标准误。
+  with (
+    patch.object(
+      search,
+      "candidate_material_risk",
+      side_effect=[np.array([0, -0.5, 0]), np.array([0, -0.2])],
+    ) as assess,
+    patch.object(policy, "_rollout", return_value=np.array([0, 0, 0.15, 0.45])),
+  ):
+    prob, row = policy.distribution(state, np.random.default_rng(3), root_logits=logits)
+  assert row["network_kl"] == 0.2 and row["raptor_worlds"] == 2
+  assert assess.call_args.args[2] == [0, 1, 2, 3]
+  assert row["candidate_index"].tolist() == [0, 2]
+  assert row["material_dropped"] == 1 and row["material_spread"] == 0.2
+  assert prob[1] == 0 and prob.argmax() == 0
+
+
 @pytest.mark.parametrize(
   "mode,clear_leader,requested,stages",
   [
