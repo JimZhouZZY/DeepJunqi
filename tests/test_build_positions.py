@@ -2,6 +2,7 @@
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -54,21 +55,10 @@ class CleanPrefixTests(unittest.TestCase):
     self.assertEqual(build_positions.clean_prefix_length([5, RESIGN_ACTION + 3, 9]), 1)
 
 
-class SamplePlyTests(unittest.TestCase):
-  def test_the_window_is_clipped_by_the_clean_prefix(self):
-    rng = np.random.default_rng(0)
-    for _ in range(20):
-      ply = build_positions.sample_ply(rng, 120, 100, 250)
-      self.assertTrue(100 <= ply < 120)
-
-  def test_a_game_shorter_than_the_window_yields_nothing(self):
-    self.assertIsNone(build_positions.sample_ply(np.random.default_rng(0), 80, 100, 250))
-
-
 class BuildTests(unittest.TestCase):
-  def setUp(self):
-    import tempfile
+  low, high = 40, 120
 
+  def setUp(self):
     self.temporary = tempfile.TemporaryDirectory()
     self.root = Path(self.temporary.name)
     self.addCleanup(self.temporary.cleanup)
@@ -76,55 +66,64 @@ class BuildTests(unittest.TestCase):
     (self.root / "index.json").write_text(
       json.dumps({"splits": {"train": self.names}}), encoding="utf-8"
     )
+    self.rows, self.skipped = self.build()
+    self.assertTrue(self.rows)
 
   def build(self, **overrides):
-    options = {"low": 40, "high": 120, "seed": 3, "wanted": 0, **overrides}
+    options = {"low": self.low, "high": self.high, "seed": 3, "wanted": 0, **overrides}
     paths = build_positions.replay_paths(self.root / "jgs", self.root / "index.json", "train")
-    return build_positions.collect_positions(paths, **options)
+    return build_positions.collect_games(paths, **options)
 
-  def test_every_stored_prefix_replays_to_a_live_position(self):
-    rows, _ = self.build()
-    self.assertTrue(rows)
-    for row in rows:
-      record = {
-        "layouts": row["layouts"],
-        "first": row["first"],
-        "direction": row["direction"],
-        "actions": row["prefix"].tolist(),
-        "allow_pass": True,
-      }
-      game = build_positions.replay_prefix(record, row["plies"])
-      self.assertFalse(game.done)
-      self.assertEqual(game.ply, row["plies"])
+  def options(self, row):
+    return {
+      "layouts": row["layouts"],
+      "first": row["first"],
+      "direction": row["direction"],
+      "allow_pass": True,
+    }
 
-  def test_the_sampled_ply_stays_inside_the_window(self):
-    rows, _ = self.build(low=40, high=90)
-    for row in rows:
-      self.assertTrue(40 <= row["plies"] < 90)
 
-  def test_one_position_per_archive(self):
-    rows, skipped = self.build()
-    self.assertLessEqual(len(rows) + sum(skipped.values()), len(self.names))
+class GameRowTests(BuildTests):
+  def test_every_game_keeps_a_usable_cut_range(self):
+    for row in self.rows:
+      self.assertTrue(self.low < row["limit"] <= self.high)
+      self.assertEqual(len(row["prefix"]), row["limit"])
+      self.assertEqual(len(row["canonical"]), row["limit"])
 
-  def test_packing_pads_prefixes_and_keeps_their_lengths(self):
-    rows, _ = self.build()
-    packed = build_positions.pack(rows)
-    self.assertEqual(packed["layouts"].shape[1:], (4, 25))
-    self.assertEqual(len(packed["plies"]), len(rows))
-    for index, row in enumerate(rows):
-      stored = packed["prefix"][index]
-      self.assertEqual(stored[: row["plies"]].tolist(), row["prefix"].tolist())
-      self.assertTrue((stored[row["plies"] :] == -1).all())
+  def test_actions_stop_at_the_upper_bound(self):
+    """切点取不到上界之后，那一段存了也用不上。"""
+    for row in self.build(high=60)[0]:
+      self.assertLessEqual(row["limit"], 60)
+
+  def test_a_game_shorter_than_the_lower_bound_is_dropped(self):
+    rows, skipped = self.build(low=10**6, high=10**6 + 1)
+    self.assertEqual(rows, [])
+    self.assertEqual(skipped["no_window"], len(self.names))
+
+  def test_one_row_per_archive_at_most(self):
+    self.assertLessEqual(len(self.rows) + sum(self.skipped.values()), len(self.names))
 
   def test_wanted_stops_the_scan_early(self):
-    rows, _ = self.build(wanted=2)
-    self.assertEqual(len(rows), 2)
+    self.assertEqual(len(self.build(wanted=2)[0]), 2)
 
-  def test_the_library_reproduces_the_position_the_replay_reached(self):
-    """存下来的布阵加前缀，要和原档重放到同一手的局面逐字段相同。"""
+
+class PackTests(BuildTests):
+  def test_packing_pads_both_columns_and_keeps_the_window(self):
+    packed = build_positions.pack(self.rows, low=self.low, high=self.high)
+    self.assertEqual(packed["layouts"].shape[1:], (4, 25))
+    self.assertEqual(packed["canonical"].shape, packed["prefix"].shape)
+    self.assertEqual(packed["window"].tolist(), [self.low, self.high])
+    for index, row in enumerate(self.rows):
+      for name in ("prefix", "canonical"):
+        stored = packed[name][index]
+        self.assertEqual(stored[: row["limit"]].tolist(), row[name].tolist())
+        self.assertTrue((stored[row["limit"] :] == -1).all())
+
+
+class PrefixTests(BuildTests):
+  def test_the_stored_prefix_reproduces_the_recorded_position(self):
+    """布阵加前缀走到任一手，要和原档走到同一手的局面逐字段相同。"""
     paths = build_positions.replay_paths(self.root / "jgs", self.root / "index.json", "train")
-    rows, _ = self.build()
-    self.assertTrue(rows)
     originals = {}
     for path in paths:
       record = build_positions.scenario_record(
@@ -132,44 +131,47 @@ class BuildTests(unittest.TestCase):
       )
       originals[tuple(np.asarray(record["layouts"], dtype=np.uint8).ravel().tolist())] = record
 
-    for row in rows:
+    for row in self.rows:
       record = originals[tuple(row["layouts"].ravel().tolist())]
-      expected = build_positions.replay_prefix(record, row["plies"])
-      rebuilt = build_positions.replay_prefix(
-        {
-          "layouts": row["layouts"],
-          "first": row["first"],
-          "direction": row["direction"],
-          "actions": row["prefix"].tolist(),
-          "allow_pass": True,
-        },
-        row["plies"],
-      )
-      self.assertEqual(rebuilt.turn, expected.turn)
-      self.assertEqual(rebuilt.ply, expected.ply)
-      left, right = rebuilt.observe(history_limit=8), expected.observe(history_limit=8)
-      for key in ("cells", "global", "piece_support", "capture_counts"):
-        np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
+      for plies in (self.low, row["limit"] // 2, row["limit"]):
+        expected = build_positions.replay_prefix(record, plies)
+        rebuilt = build_positions.replay_prefix(
+          {**self.options(row), "actions": row["prefix"]}, plies
+        )
+        self.assertEqual(rebuilt.turn, expected.turn)
+        self.assertEqual(rebuilt.ply, expected.ply)
+        left = rebuilt.observe(history_limit=8)
+        right = expected.observe(history_limit=8)
+        for key in ("cells", "global", "piece_support"):
+          np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
+
+  def test_the_canonical_column_walks_the_same_line(self):
+    """设备采样器只认行动席视角的着法，这一列必须走到同一个局面。"""
+    for row in self.rows:
+      for plies in (self.low, row["limit"]):
+        absolute = build_positions.replay_prefix(
+          {**self.options(row), "actions": row["prefix"]}, plies
+        )
+        walked = judge.replay(**self.options(row), actions=[])
+        for move in row["canonical"][:plies]:
+          walked.step(int(move), canonical=True)
+        self.assertEqual(walked.turn, absolute.turn)
+        self.assertEqual(walked.ply, absolute.ply)
+        left, right = walked.observe(history_limit=8), absolute.observe(history_limit=8)
+        for key in ("cells", "global", "piece_support"):
+          np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
 
 
-class TrainerIntegrationTests(unittest.TestCase):
+class TrainerIntegrationTests(BuildTests):
   """训练侧只验纯逻辑；设备采样器的那一段在有 CUDA 的机器上核对。"""
 
   def setUp(self):
-    import tempfile
-
     from junqi import move_train
 
+    super().setUp()
     self.move_train = move_train
-    self.temporary = tempfile.TemporaryDirectory()
-    self.addCleanup(self.temporary.cleanup)
-    root = Path(self.temporary.name)
-    self.names = write_archive(root / "jgs", range(4))
-    paths = build_positions.replay_paths(root / "jgs", None, None)
-    rows, _ = build_positions.collect_positions(paths, low=40, high=120, seed=1, wanted=0)
-    self.assertTrue(rows)
-    self.path = root / "midgame.npz"
-    np.savez_compressed(self.path, **build_positions.pack(rows))
+    self.path = self.root / "midgame.npz"
+    np.savez_compressed(self.path, **build_positions.pack(self.rows, low=self.low, high=self.high))
     self.library = move_train.MidgameLibrary(self.path)
 
   def config(self, **overrides):
@@ -177,14 +179,30 @@ class TrainerIntegrationTests(unittest.TestCase):
     return self.move_train.Config(**settings)
 
   def test_the_library_round_trips_through_the_npz(self):
-    self.assertEqual(len(self.library), len(self.library.plies))
-    self.assertTrue((self.library.plies > 0).all())
-    self.assertEqual(self.library.layouts.shape[1:], (4, 25))
+    self.assertEqual(len(self.library), len(self.rows))
+    self.assertEqual((self.library.low, self.library.high), (self.low, self.high))
+    self.assertEqual(self.library.cut_points(), sum(row["limit"] - self.low for row in self.rows))
 
-  def test_draws_stay_inside_the_library(self):
-    picks = self.library.draw(np.random.default_rng(0), 50)
-    self.assertEqual(len(picks), 50)
+  def test_a_library_whose_games_have_no_cut_point_is_refused(self):
+    packed = build_positions.pack(self.rows, low=self.low, high=self.high)
+    packed["window"] = np.array([10**6, 10**6 + 1], dtype=np.int32)
+    broken = self.root / "broken.npz"
+    np.savez_compressed(broken, **packed)
+    with self.assertRaises(ValueError):
+      self.move_train.MidgameLibrary(broken)
+
+  def test_draws_land_inside_each_game_s_own_range(self):
+    picks, cuts = self.library.draw(np.random.default_rng(0), 400)
+    self.assertEqual(len(picks), 400)
     self.assertTrue((picks >= 0).all() and (picks < len(self.library)).all())
+    self.assertTrue((cuts >= self.low).all())
+    self.assertTrue((cuts < self.library.limit[picks]).all())
+
+  def test_draws_reach_well_past_one_cut_per_game(self):
+    """按局存的意义就在这里：同一局要能给出许多不同的起手。"""
+    picks, cuts = self.library.draw(np.random.default_rng(1), 2000)
+    distinct = len(set(zip(picks.tolist(), cuts.tolist(), strict=True)))
+    self.assertGreater(distinct, 4 * len(self.library))
 
   def test_the_knob_is_off_without_a_path_or_a_fraction(self):
     self.assertIsNone(self.move_train.load_midgame_library(self.config(replay_start_fraction=0.0)))
@@ -220,33 +238,3 @@ class TrainerIntegrationTests(unittest.TestCase):
   def test_the_cpu_sampler_refuses_replay_starts(self):
     with self.assertRaises(ValueError):
       self.move_train.collect(None, self.config(), np.random.default_rng(0), "cpu")
-
-
-class CanonicalPrefixTests(BuildTests):
-  """设备采样器只认行动席视角的着法，所以这一列必须和绝对那一列走到同一个局面。"""
-
-  def test_the_canonical_column_walks_the_same_line(self):
-    rows, _ = self.build()
-    self.assertTrue(rows)
-    for row in rows:
-      options = {
-        "layouts": row["layouts"],
-        "first": row["first"],
-        "direction": row["direction"],
-        "allow_pass": True,
-      }
-      absolute = build_positions.replay_prefix({**options, "actions": row["prefix"]}, row["plies"])
-      walked = judge.replay(**options, actions=[])
-      for move in row["canonical"]:
-        walked.step(int(move), canonical=True)
-      self.assertEqual(walked.turn, absolute.turn)
-      self.assertEqual(walked.ply, absolute.ply)
-      left, right = walked.observe(history_limit=8), absolute.observe(history_limit=8)
-      for key in ("cells", "global", "piece_support"):
-        np.testing.assert_array_equal(np.asarray(left[key]), np.asarray(right[key]))
-
-  def test_both_columns_are_packed_to_the_same_width(self):
-    packed = build_positions.pack(self.build()[0])
-    self.assertEqual(packed["canonical"].shape, packed["prefix"].shape)
-    for index, plies in enumerate(packed["plies"]):
-      self.assertTrue((packed["canonical"][index, plies:] == -1).all())

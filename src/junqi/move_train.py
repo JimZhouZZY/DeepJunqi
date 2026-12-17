@@ -608,7 +608,11 @@ def _check_cuda_setup(config, setup):
 
 
 class MidgameLibrary:
-  """人类复盘的中局：布阵、首席、轮转方向，外加走到那一手的着法前缀。"""
+  """人类复盘按局存：布阵、首席、方向，外加整段着法和可切到第几手。
+
+  切点在建批时现抽，不在建库时定死。相邻切点共用同一段前缀，所以一局一条就覆盖了这一局
+  窗内的每一个切点——三万多局换来四百多万个起手局面，而把每个切点各存一份要上 GB。
+  """
 
   def __init__(self, path):
     with np.load(path) as data:
@@ -618,16 +622,29 @@ class MidgameLibrary:
       # 设备采样器吃的是行动席视角的着法；绝对着法留着给 CPU 核对。
       self.canonical = data["canonical"]
       self.prefix = data["prefix"]
-      self.plies = data["plies"]
-    if not len(self.plies):
+      self.limit = data["limit"]
+      self.low, self.high = (int(bound) for bound in data["window"])
+    if not len(self.limit):
       raise ValueError(f"empty midgame library: {path}")
+    if (self.limit <= self.low).any():
+      raise ValueError(f"midgame library holds games with no cut point: {path}")
 
   def __len__(self):
-    return len(self.plies)
+    return len(self.limit)
+
+  def cut_points(self):
+    """窗内一共有多少个起手局面。"""
+    return int((self.limit - self.low).sum())
 
   def draw(self, rng, count):
-    """抽 count 条，允许重复——库比一轮的局数小得多时本来就要重复用。"""
-    return rng.integers(len(self), size=count)
+    """抽 count 局，每局再抽一个切点；返回局号与切到第几手。
+
+    先抽局再抽切点，于是每局等权。按切点均匀会偏向长局，那是另一种口径，这里不取：
+    长局本来就少，给它们加权等于让残局挤掉中局。
+    """
+    picks = rng.integers(len(self), size=count)
+    spread = self.limit[picks] - self.low
+    return picks, self.low + (rng.random(count) * spread).astype(np.int32)
 
 
 @lru_cache(maxsize=2)
@@ -645,7 +662,7 @@ def load_midgame_library(config):
 
 
 def midgame_openings(library, rows, picks, layouts, first):
-  """把抽中的中局摆进这一轮的开局参数，返回逐局方向。
+  """把抽中的局摆进这一轮的开局参数，返回逐局方向。
 
   只改被选中的那几局；其余照旧从阵型池开局，所以方向上顺逆并存。
   """
@@ -656,13 +673,12 @@ def midgame_openings(library, rows, picks, layouts, first):
   return direction
 
 
-def replay_openings(batch, library, rows, picks, device):
-  """照着前缀把这几局走到位；不跑网络，也不记帧。
+def replay_openings(batch, library, rows, picks, plies, device):
+  """照着前缀把这几局走到切点；不跑网络，也不记帧。
 
   走完之后局面、历史、候选位和手数计数都是裁判自己推出来的，与原档逐字段相同。着法取
   库里的 canonical 一列：canonical 观测把行动席转到 0，到了这里已经读不回绝对席位。
   """
-  plies = library.plies[picks]
   for step in range(int(plies.max()) if len(plies) else 0):
     moves = np.full(batch.size, NO_ACTION, dtype=np.int32)
     live = plies > step
@@ -689,12 +705,12 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   first = np.arange(config.envs) % SEATS
   # 一部分局从人类复盘的中局开打；随机数在这里一次抽完，不打断后面的顺序。
   midgame = load_midgame_library(config)
-  rows = picks = None
+  rows = picks = cuts = None
   direction = 1
   if midgame is not None:
     count = round(config.envs * config.replay_start_fraction)
     rows = rng.choice(config.envs, count, replace=False)
-    picks = midgame.draw(rng, count)
+    picks, cuts = midgame.draw(rng, count)
     direction = midgame_openings(midgame, rows, picks, layouts, first)
   batch = CudaBatch(
     layouts,
@@ -706,7 +722,7 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
     direction=direction,
   )
   if midgame is not None:
-    replay_openings(batch, midgame, rows, picks, device)
+    replay_openings(batch, midgame, rows, picks, cuts, device)
   rollout = Rollout()
   moves = torch.empty(config.envs, dtype=torch.int32, device=device)
   collisions = torch.zeros_like(moves) if config.reward_penalty_scale else None

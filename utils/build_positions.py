@@ -1,9 +1,11 @@
-"""从人类复盘里抽中局，建成自对弈的开局库。
+"""把人类复盘建成自对弈的开局库。
 
-训练默认从空盘开局，于是中残局只能靠自己走到。这里把复盘重放到指定手数，把当时的
-布阵和已走的着法存下来；训练时照着这段前缀走一遍就回到同一个局面，再从那里接着自
-对弈。存前缀而不存盘面，是因为裁判重放出来的局面连历史、候选位和手数计数都是自洽
-的，自己拼一份反而容易漏。
+训练默认从空盘开局，于是中残局只能靠自己走到。这里按局存下布阵与整段着法；训练时抽
+一局、再抽一个切点，照着走到那里就回到当时的局面，从那里接着自对弈。存着法而不存盘面，
+是因为裁判重放出来的局面连历史、候选位和手数计数都是自洽的，自己拼一份反而容易漏。
+
+按局存而不按局面存，是因为相邻切点共用同一段前缀：第 200 手的前缀包含第 150 手的。
+一局一条能覆盖这一局所有的切点，而把每个切点各存一份要上 GB。
 
 库里带着真人的布阵，不要提交到仓库。
 """
@@ -43,14 +45,6 @@ def clean_prefix_length(actions):
   return len(actions)
 
 
-def sample_ply(rng, limit, low, high):
-  """在取样窗与干净前缀的交集里取一手，取不到返回 None。"""
-  start, stop = low, min(limit, high)
-  if stop <= start:
-    return None
-  return int(rng.integers(start, stop))
-
-
 def replay_prefix(record, plies):
   """按裁判的规则重放前 `plies` 手，返回局面；中途不合法就抛错。"""
   options = {key: record[key] for key in RULE_KEYS if key in record}
@@ -75,16 +69,30 @@ def canonical_prefix(record, plies):
   return moves
 
 
-def collect_positions(paths, *, low, high, seed, wanted):
-  """沿着打乱后的档案逐局取一个中局，攒够即停。
+def game_row(record, *, low, high):
+  """一局的库条目；窗里没有切点就返回 None。
 
-  一局只取一个点：同一局相邻两手几乎是同一个局面，都收进去等于给那一局加权。
+  着法只留到上界为止——切点取不到那之后，后面那段存了也用不上。
   """
-  rng = np.random.default_rng(seed)
-  order = rng.permutation(len(paths))
-  rows, skipped = [], {"unreadable": 0, "no_window": 0, "illegal": 0, "clockwise": 0}
+  limit = min(clean_prefix_length(record["actions"]), high)
+  if limit <= low:
+    return None
+  return {
+    "layouts": np.asarray(record["layouts"], dtype=np.uint8),
+    "first": int(record["first"]),
+    "direction": int(record.get("direction", 1)),
+    "prefix": np.asarray(record["actions"][:limit], dtype=np.int32),
+    "canonical": np.asarray(canonical_prefix(record, limit), dtype=np.int32),
+    "limit": limit,
+  }
 
-  for index in order:
+
+def collect_games(paths, *, low, high, seed, wanted):
+  """沿着打乱后的档案逐局收，攒够即停；`wanted` 为 0 表示全收。"""
+  rng = np.random.default_rng(seed)
+  rows, skipped = [], {"unreadable": 0, "no_window": 0, "illegal": 0}
+
+  for index in rng.permutation(len(paths)):
     if wanted and len(rows) >= wanted:
       break
     path = paths[index]
@@ -96,45 +104,36 @@ def collect_positions(paths, *, low, high, seed, wanted):
     if record.get("ruleset", RULESET) != RULESET:
       skipped["unreadable"] += 1
       continue
-
-    plies = sample_ply(rng, clean_prefix_length(record["actions"]), low, high)
-    if plies is None:
-      skipped["no_window"] += 1
-      continue
     try:
-      game = replay_prefix(record, plies)
+      row = game_row(record, low=low, high=high)
     except Exception:
       skipped["illegal"] += 1
       continue
-    if game.done:
+    if row is None:
       skipped["no_window"] += 1
       continue
-
-    rows.append(
-      {
-        "layouts": np.asarray(record["layouts"], dtype=np.uint8),
-        "first": int(record["first"]),
-        "direction": int(record.get("direction", 1)),
-        "prefix": np.asarray(record["actions"][:plies], dtype=np.int32),
-        "canonical": np.asarray(canonical_prefix(record, plies), dtype=np.int32),
-        "plies": plies,
-      }
-    )
+    rows.append(row)
   return rows, skipped
 
 
-def pack(rows):
-  """摊成定长数组：前缀右侧补 -1，长度单独存。"""
-  width = max(row["plies"] for row in rows)
-  moves = {name: np.full((len(rows), width), -1, dtype=np.int32) for name in ("prefix", "canonical")}
+def pack(rows, *, low, high):
+  """摊成定长数组：着法右侧补 -1，可切到第几手单独存。
+
+  窗也一起存：切点是训练时抽的，库自己带着合法范围，省得两头的参数对不上。
+  """
+  width = max(row["limit"] for row in rows)
+  moves = {
+    name: np.full((len(rows), width), -1, dtype=np.int32) for name in ("prefix", "canonical")
+  }
   for index, row in enumerate(rows):
     for name, stored in moves.items():
-      stored[index, : row["plies"]] = row[name]
+      stored[index, : row["limit"]] = row[name]
   return {
     "layouts": np.stack([row["layouts"] for row in rows]),
     "first": np.array([row["first"] for row in rows], dtype=np.uint8),
     "direction": np.array([row["direction"] for row in rows], dtype=np.int8),
-    "plies": np.array([row["plies"] for row in rows], dtype=np.int32),
+    "limit": np.array([row["limit"] for row in rows], dtype=np.int32),
+    "window": np.array([low, high], dtype=np.int32),
     **moves,
   }
 
@@ -158,7 +157,7 @@ def main():
   # 反复取。定在 25–250，39,781 局里 92.7% 有窗，起手中位 68 手。
   parser.add_argument("--low", type=int, default=25, help="取样窗下界，默认 25 手")
   parser.add_argument("--high", type=int, default=250, help="取样窗上界，默认 250 手")
-  parser.add_argument("--count", type=int, default=10000, help="要多少条，默认一万")
+  parser.add_argument("--count", type=int, default=0, help="最多收多少局，默认全收")
   parser.add_argument("--seed", type=int, default=0)
   args = parser.parse_args()
 
@@ -166,25 +165,26 @@ def main():
     raise SystemExit("expected 0 <= low < high")
 
   paths = replay_paths(args.source, args.index, args.split)
-  rows, skipped = collect_positions(
+  rows, skipped = collect_games(
     paths, low=args.low, high=args.high, seed=args.seed, wanted=args.count
   )
   if not rows:
-    raise SystemExit("no usable positions")
+    raise SystemExit("no usable games")
 
   output = Path(args.output)
   output.parent.mkdir(parents=True, exist_ok=True)
-  np.savez_compressed(output, **pack(rows))
+  np.savez_compressed(output, **pack(rows, low=args.low, high=args.high))
 
-  plies = np.array([row["plies"] for row in rows])
+  limits = np.array([row["limit"] for row in rows])
   summary = {
     "source": str(args.source),
     "split": args.split if args.index else None,
     "archives": len(paths),
-    "positions": len(rows),
+    "games": len(rows),
+    "cut_points": int((limits - args.low).sum()),
     "window": [args.low, args.high],
     "seed": args.seed,
-    "median_plies": int(np.median(plies)),
+    "median_limit": int(np.median(limits)),
     "skipped": skipped,
     "seats": SEATS,
   }
