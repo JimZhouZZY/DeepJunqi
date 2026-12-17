@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from junqi import PASS_ACTION, RULESET, SEATS, judge
+from junqi import PASS_ACTION, RULESET, SEATS, judge, transform_action
 from utils.import_replays import decode_jgs, scenario_record
 
 # 裁判认识的规则项；`metadata` 是导入器加的，重放时要摘掉。
@@ -31,12 +31,14 @@ RULE_KEYS = (
 
 
 def clean_prefix_length(actions):
-  """这一局能用到第几手：第一次跳过为止。
+  """这一局能用到第几手：第一次不是走子的记录为止。
 
-  QQ 把超时记成跳过，而超时让出的那一手不是任何人的本意，之后的局面都带着这个让步。
+  QQ 把超时记成跳过，把中途退出记成认输，两者让出的那一手都不是任何人的本意，之后的
+  局面一路带着这个让步。认输还另有一层：它编的是绝对席位，换到行动席视角没有对应的着
+  法，设备采样器也认不出来。棋盘上的着法都排在 PASS_ACTION 之前，比一下就够。
   """
   for ply, action in enumerate(actions):
-    if action == PASS_ACTION:
+    if action >= PASS_ACTION:
       return ply
   return len(actions)
 
@@ -56,6 +58,21 @@ def replay_prefix(record, plies):
   for action in record["actions"][:plies]:
     game.step(int(action))
   return game
+
+
+def canonical_prefix(record, plies):
+  """把前 `plies` 手逐一换算成行动席视角的着法。
+
+  设备采样器吃的是 canonical 着法，而 canonical 观测把行动席转到 0，所以在那边读不回
+  绝对席位——行动席只能在这里、重放的时候记下来。退场会让轮转跳席，硬算也不行。
+  """
+  options = {key: record[key] for key in RULE_KEYS if key in record}
+  game = judge.replay(**{**options, "actions": []})
+  moves = []
+  for action in record["actions"][:plies]:
+    moves.append(transform_action(int(action), (SEATS - game.turn) % SEATS))
+    game.step(int(action))
+  return moves
 
 
 def collect_positions(paths, *, low, high, seed, wanted):
@@ -99,6 +116,7 @@ def collect_positions(paths, *, low, high, seed, wanted):
         "first": int(record["first"]),
         "direction": int(record.get("direction", 1)),
         "prefix": np.asarray(record["actions"][:plies], dtype=np.int32),
+        "canonical": np.asarray(canonical_prefix(record, plies), dtype=np.int32),
         "plies": plies,
       }
     )
@@ -108,15 +126,16 @@ def collect_positions(paths, *, low, high, seed, wanted):
 def pack(rows):
   """摊成定长数组：前缀右侧补 -1，长度单独存。"""
   width = max(row["plies"] for row in rows)
-  prefix = np.full((len(rows), width), -1, dtype=np.int32)
+  moves = {name: np.full((len(rows), width), -1, dtype=np.int32) for name in ("prefix", "canonical")}
   for index, row in enumerate(rows):
-    prefix[index, : row["plies"]] = row["prefix"]
+    for name, stored in moves.items():
+      stored[index, : row["plies"]] = row[name]
   return {
     "layouts": np.stack([row["layouts"] for row in rows]),
     "first": np.array([row["first"] for row in rows], dtype=np.uint8),
     "direction": np.array([row["direction"] for row in rows], dtype=np.int8),
-    "prefix": prefix,
     "plies": np.array([row["plies"] for row in rows], dtype=np.int32),
+    **moves,
   }
 
 

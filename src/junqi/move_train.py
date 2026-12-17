@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from dataclasses import asdict, dataclass, fields
+from functools import lru_cache
 from itertools import count
 from pathlib import Path
 
@@ -103,6 +104,8 @@ class Config:
   length_penalty: float = 0.0
   terminal_material: float = 0.0
   headquarters_material: float = 1.0
+  replay_start_library: str = ""
+  replay_start_fraction: float = 0.0
   opening_plies: int = 0
   opening_weight: float = 1.0
   allow_pass: bool = False
@@ -604,6 +607,79 @@ def _check_cuda_setup(config, setup):
     raise ValueError("CUDA judge requires human setups and pure Ataraxos self-play")
 
 
+class MidgameLibrary:
+  """人类复盘的中局：布阵、首席、轮转方向，外加走到那一手的着法前缀。"""
+
+  def __init__(self, path):
+    with np.load(path) as data:
+      self.layouts = data["layouts"]
+      self.first = data["first"]
+      self.direction = data["direction"]
+      # 设备采样器吃的是行动席视角的着法；绝对着法留着给 CPU 核对。
+      self.canonical = data["canonical"]
+      self.prefix = data["prefix"]
+      self.plies = data["plies"]
+    if not len(self.plies):
+      raise ValueError(f"empty midgame library: {path}")
+
+  def __len__(self):
+    return len(self.plies)
+
+  def draw(self, rng, count):
+    """抽 count 条，允许重复——库比一轮的局数小得多时本来就要重复用。"""
+    return rng.integers(len(self), size=count)
+
+
+@lru_cache(maxsize=2)
+def _load_midgame(path):
+  return MidgameLibrary(path)
+
+
+def load_midgame_library(config):
+  """按配置取中局库；占比为零或没给路径就返回 None，整条路径回到原样。"""
+  if not config.replay_start_fraction or not config.replay_start_library:
+    return None
+  if not 0.0 < config.replay_start_fraction <= 1.0:
+    raise ValueError("replay start fraction must fall in (0, 1]")
+  return _load_midgame(config.replay_start_library)
+
+
+def midgame_openings(library, rows, picks, layouts, first):
+  """把抽中的中局摆进这一轮的开局参数，返回逐局方向。
+
+  只改被选中的那几局；其余照旧从阵型池开局，所以方向上顺逆并存。
+  """
+  direction = np.ones(len(layouts), dtype=np.int8)
+  layouts[rows] = library.layouts[picks]
+  first[rows] = library.first[picks]
+  direction[rows] = library.direction[picks]
+  return direction
+
+
+def replay_openings(batch, library, rows, picks, device):
+  """照着前缀把这几局走到位；不跑网络，也不记帧。
+
+  走完之后局面、历史、候选位和手数计数都是裁判自己推出来的，与原档逐字段相同。着法取
+  库里的 canonical 一列：canonical 观测把行动席转到 0，到了这里已经读不回绝对席位。
+  """
+  plies = library.plies[picks]
+  for step in range(int(plies.max()) if len(plies) else 0):
+    moves = np.full(batch.size, NO_ACTION, dtype=np.int32)
+    live = plies > step
+    moves[rows[live]] = library.canonical[picks[live], step]
+    batch.step(torch.as_tensor(moves, device=device))
+
+
+def midgame_seat_worth(batch, headquarters_material):
+  """按当前盘面给四席各记一次子力：每席的棋种只在它自己的观测里是明的。"""
+  worth = np.empty((batch.size, SEATS), dtype=np.float32)
+  for seat in range(SEATS):
+    observed, _, _ = batch.read(viewer=seat)
+    kinds = observed["cells"][:, :, 2].cpu().numpy()
+    worth[:, seat] = rewards.four_dark_seat_worth(kinds, headquarters_material)
+  return worth
+
+
 def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   _check_cuda_setup(config, setup)
   # 与 CPU 采样器按相同顺序消耗阵型和对手分配的随机数。
@@ -611,6 +687,15 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   layouts = setup.sample_layouts(rng, config.envs)
   assign_opponents(config, rng)
   first = np.arange(config.envs) % SEATS
+  # 一部分局从人类复盘的中局开打；随机数在这里一次抽完，不打断后面的顺序。
+  midgame = load_midgame_library(config)
+  rows = picks = None
+  direction = 1
+  if midgame is not None:
+    count = round(config.envs * config.replay_start_fraction)
+    rows = rng.choice(config.envs, count, replace=False)
+    picks = midgame.draw(rng, count)
+    direction = midgame_openings(midgame, rows, picks, layouts, first)
   batch = CudaBatch(
     layouts,
     first,
@@ -618,19 +703,22 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
     device=device,
     library=config.cuda_judge_library,
     allow_pass=config.allow_pass,
+    direction=direction,
   )
+  if midgame is not None:
+    replay_openings(batch, midgame, rows, picks, device)
   rollout = Rollout()
   moves = torch.empty(config.envs, dtype=torch.int32, device=device)
   collisions = torch.zeros_like(moves) if config.reward_penalty_scale else None
   frames = []
   frame_lengths = []
   pending_rows = 0
-  # 开局各席满员，之后每席在轮到自己时把自己的子力刷新一次。
-  seat_worth = (
-    np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
-    if config.terminal_material
-    else None
-  )
+  # 各席在轮到自己时刷新自己的子力；开局满员，中局开打则按当下盘面先数一遍。
+  seat_worth = None
+  if config.terminal_material:
+    seat_worth = np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    if midgame is not None:
+      seat_worth[rows] = midgame_seat_worth(batch, config.headquarters_material)[rows]
   model.eval()
 
   with torch.inference_mode():
@@ -739,6 +827,9 @@ def collect(
   """Freeze one policy for one batch of complete games, with no mid-episode resets."""
   if config.cuda_judge_library:
     return collect_gpu(model, config, rng, device, deadline, setup, profile)
+  # 中局开打只接在设备采样器上；这里宁可拦住，也不要把它当没配置过。
+  if load_midgame_library(config) is not None:
+    raise ValueError("replay starts require the CUDA sampler")
 
   opponent = opponent if opponent is not None else make_policy(config.opponent, device=device)
   if imitation and teacher is None:
