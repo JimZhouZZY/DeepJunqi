@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from dataclasses import asdict, dataclass, fields
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import count
 from pathlib import Path
 
@@ -615,19 +615,26 @@ class MidgameLibrary:
   """
 
   def __init__(self, path):
+    self.path = path
     with np.load(path) as data:
       self.layouts = data["layouts"]
       self.first = data["first"]
       self.direction = data["direction"]
-      # 设备采样器吃的是行动席视角的着法；绝对着法留着给 CPU 核对。
+      # 设备采样器吃的是行动席视角的着法。绝对着法只有核对时才用，每个 rank 一份要三十多
+      # 兆，所以放着不读，要的时候再去取。
       self.canonical = data["canonical"]
-      self.prefix = data["prefix"]
       self.limit = data["limit"]
       self.low, self.high = (int(bound) for bound in data["window"])
     if not len(self.limit):
       raise ValueError(f"empty midgame library: {path}")
     if (self.limit <= self.low).any():
       raise ValueError(f"midgame library holds games with no cut point: {path}")
+
+  @cached_property
+  def prefix(self):
+    """绝对着法，给 CPU 裁判核对用；训练这条路不碰它。"""
+    with np.load(self.path) as data:
+      return data["prefix"]
 
   def __len__(self):
     return len(self.limit)

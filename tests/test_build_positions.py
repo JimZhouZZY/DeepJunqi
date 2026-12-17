@@ -238,3 +238,13 @@ class TrainerIntegrationTests(BuildTests):
   def test_the_cpu_sampler_refuses_replay_starts(self):
     with self.assertRaises(ValueError):
       self.move_train.collect(None, self.config(), np.random.default_rng(0), "cpu")
+
+  def test_the_absolute_column_is_only_read_when_asked_for(self):
+    """每个 rank 一份要三十多兆，训练这条路不该碰它。"""
+    library = self.move_train.MidgameLibrary(self.path)
+    self.assertNotIn("prefix", vars(library))
+    library.draw(np.random.default_rng(0), 16)
+    self.assertNotIn("prefix", vars(library))
+    np.testing.assert_array_equal(
+      library.prefix[0][: self.rows[0]["limit"]], self.rows[0]["prefix"]
+    )
