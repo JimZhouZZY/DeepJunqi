@@ -154,7 +154,9 @@ def main():
   parser.add_argument("--index", help="划分索引，省略则扫整个目录")
   parser.add_argument("--split", default="train", help="用哪个划分，默认 train")
   parser.add_argument("--output", required=True, help="写到哪个 npz")
-  parser.add_argument("--low", type=int, default=100, help="取样窗下界，默认 100 手")
+  # 下界 25 已经走出开局，上界 250 之后只有 13.7% 的人类对局还活着，再往后同一批长局会被
+  # 反复取。定在 25–250，39,781 局里 92.7% 有窗，起手中位 68 手。
+  parser.add_argument("--low", type=int, default=25, help="取样窗下界，默认 25 手")
   parser.add_argument("--high", type=int, default=250, help="取样窗上界，默认 250 手")
   parser.add_argument("--count", type=int, default=10000, help="要多少条，默认一万")
   parser.add_argument("--seed", type=int, default=0)
