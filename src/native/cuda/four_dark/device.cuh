@@ -26,6 +26,8 @@ struct DeviceGame {
   unsigned short support[seats][cells];
   unsigned char remaining[seats][seats][kinds];
   unsigned char alive[seats], revealed_flags[seats], turn, first, done;
+  // 轮转方向：负值逆时针，其余顺时针。零初始化的状态与旧入口都落在顺时针一侧。
+  signed char direction;
   int winner, ply, quiet_plies;
   DeviceEvent events[history_capacity];
   unsigned char allow_pass, passes[seats];

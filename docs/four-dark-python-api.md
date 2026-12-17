@@ -102,6 +102,8 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `Game`, `Batch`, and the four-dark `judge.CudaBatch` accept `allow_pass=True`. With it, `PASS_ACTION == CELLS**2` is a distinct legal action, invariant under rotation and reflection. CPU legal masks gain one slot and enabled CPU replay records carry `allow_pass: true`. A pass uses `-1` for both coordinates in `history`. Use `pass_history` for its actor. The `Game.pass_remaining` property uses absolute seat order, and canonical observations rotate the quota and history actor alongside other seat data.
 
+`judge.CudaBatch` also accepts `direction`, either one value for the batch or one per game, so a single batch can hold clockwise self-play beside counterclockwise replay positions. Clockwise batches keep using the original entry point; counterclockwise needs a CUDA judge rebuilt with `initialize_directed`, and an older shared library raises instead of rotating the wrong way. Two-dark seats rotate the same way in both directions, so it only accepts the default.
+
 A pass uses one of the seat's five passes but does not count toward `QUIET_LIMIT` (71), the number of consecutive quiet moves that draws the game. With passes enabled the judge follows the platform no-move rule described in [淘汰、胜负和和棋](four-dark-rules.md#淘汰胜负和和棋). `game.step(RESIGN_ACTION + seat)` retires any living seat on the CPU judge. It is never listed among the legal actions, rotates with the seat under `transform_action`, and is stored in replay records like any other action. `last_flag_draw` now defaults to false everywhere: capturing the last flag wins.
 
 允许跳过时，若只有跳过合法则直接跳过。没有跳过策略头的模型按剩余额度计算跳过分数。温度为 1 时，满额跳过的权重为最佳普通走法的 1/100，随额度线性减少。带跳过策略头的 Ataraxos 会在该分数上加学习到的修正值。搜索还会对入选的跳过动作进行推演和重新评分。

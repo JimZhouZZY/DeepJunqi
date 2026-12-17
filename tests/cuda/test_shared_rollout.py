@@ -204,3 +204,52 @@ def test_rollout_rejects_access_from_another_cuda_stream(cuda_game):
         batch.reset_at([0, 1], layouts, [0, 1])
   batch.step(actions)
   batch.check()
+
+
+@pytest.mark.parametrize("direction", [-1, [1, -1]])
+def test_four_dark_counterclockwise_matches_cpu(direction):
+  """逆时针轮转：设备裁判与 CPU 裁判逐手同走，席位顺序和合法着法都要一致。
+
+  参数里一个是整批逆时针，一个是同批混着两种方向——复盘局面接进自对弈时就是后者。
+    设备的读数在当前行动席的视角下，所以 CPU 这边也按 canonical 口径取着法。
+  """
+  library = os.environ.get("JUNQI_FOUR_CUDA_LIBRARY", judge.rollout_library_path())
+  if not torch.cuda.is_available() or not Path(library).is_file():
+    pytest.skip("需要四暗 CUDA 裁判")
+  device = torch.device("cuda", torch.cuda.current_device())
+
+  seeds, firsts = (23, 29), (0, 2)
+  layouts = np.stack([judge.random_layouts(seed) for seed in seeds])
+  directions = np.broadcast_to(np.asarray(direction), (len(seeds),))
+  batch = judge.CudaBatch(
+    layouts,
+    first=np.asarray(firsts),
+    history_limit=2,
+    direction=direction,
+    library=library,
+  )
+  games = [
+    judge.game_from_layouts(layout, first, direction=int(value))
+    for layout, first, value in zip(layouts, firsts, directions, strict=True)
+  ]
+
+  # 合法着法由当前席位的子力决定，所以两边逐手相同就说明设备裁判轮到了同一席。
+  seen = [[game.turn] for game in games]
+  for _ in range(24):
+    _, legal, counts = batch.read()
+    moves = np.full(len(games), NO_ACTION, dtype=np.int32)
+    for index, game in enumerate(games):
+      if game.done:
+        continue
+      device_actions = legal[index, : counts[index]].tolist()
+      assert device_actions == game.legal_actions(canonical=True).tolist()
+      moves[index] = device_actions[0]
+      game.step(int(moves[index]), canonical=True)
+      seen[index].append(game.turn)
+    if all(game.done for game in games):
+      break
+    batch.step(torch.as_tensor(moves, device=device))
+
+  # 开局四席都在，所以第一次轮转必然正好迈出一个方向；再往后可能跨过被淘汰的席位。
+  for order, value in zip(seen, directions, strict=True):
+    assert order[1] == (order[0] + int(value)) % 4, "轮转方向与请求的不一致"

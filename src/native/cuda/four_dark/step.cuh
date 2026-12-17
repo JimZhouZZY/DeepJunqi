@@ -380,9 +380,14 @@ __device__ inline unsigned short placement_support(const DeviceBoard &board, int
   return support;
 }
 
+// 下一个该轮到的席位。负方向按 `seats - 1` 前进，避免对负数取模。
+__device__ inline int next_seat(const DeviceGame &game, int seat) {
+  return (seat + (game.direction < 0 ? seats - 1 : 1)) % seats;
+}
+
 __device__ inline bool advance_turn(DeviceGame &game, const DeviceBoard &board, int candidate) {
   while (!game.alive[candidate]) {
-    candidate = (candidate + 1) % seats;
+    candidate = next_seat(game, candidate);
   }
   game.turn = candidate;
   return game.allow_pass || step_detail::update_turn_support(game, board, candidate);
@@ -428,7 +433,7 @@ __device__ inline void apply_pass(DeviceGame &game, const DeviceBoard &board) {
   if (++game.passes[actor] == DeviceGame::pass_limit) {
     eliminate(game, actor, event);
   }
-  settle_turn(game, board, (actor + 1) % seats, event);
+  settle_turn(game, board, next_seat(game, actor), event);
   event.winner = game.winner;
 }
 
@@ -481,7 +486,7 @@ __device__ inline bool apply_move(DeviceGame &game, const DeviceBoard &board, in
   if (game.allow_pass) {
     eliminate_blocked_fighters(game, board, attacker_seat, defender_seat, event);
   }
-  if (!settle_turn(game, board, (attacker_seat + 1) % seats, event)) {
+  if (!settle_turn(game, board, next_seat(game, attacker_seat), event)) {
     return false;
   }
   event.winner = game.winner;
