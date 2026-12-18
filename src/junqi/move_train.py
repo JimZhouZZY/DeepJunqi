@@ -120,6 +120,19 @@ class TimeBudgetReached(Exception):
   """The current complete-game update did not fit the requested time budget."""
 
 
+def visible_device_index(local_rank):
+  """本地序号落在哪张卡上。卡比 rank 少时按可见卡数取模，几个 rank 共用一张。
+
+  集群上同事要用卡时，把 CUDA_VISIBLE_DEVICES 收窄就能接着跑：rank 数不动，
+  world_size 不动，断点照常精确恢复；每个 rank 的 envs 也不动，所以每轮的局数
+  和代数轴的含义都不受影响，只是慢，并且每张卡要吃下多个 rank 的显存。
+  """
+  count = torch.cuda.device_count()
+  if count <= 0:
+    raise ValueError("CUDA requested but no device is visible")
+  return local_rank % count
+
+
 class Workers:
   """Small collective operations around complete, rank-local trajectories."""
 
@@ -132,7 +145,7 @@ class Workers:
       if not torch.cuda.is_available():
         raise ValueError("CUDA requested but not available")
       if self.size > 1:
-        self.device = torch.device("cuda", self.local_rank)
+        self.device = torch.device("cuda", visible_device_index(self.local_rank))
       torch.cuda.set_device(self.device.index if self.device.index is not None else 0)
 
   def reduce(self, values, op, dtype=torch.float64):
@@ -151,8 +164,14 @@ class Workers:
 
   # 每个 rank 采集自己的完整对局，仅优化时同步梯度。
   def initialize(self):
-    if self.size > 1:
-      dist.init_process_group(backend="nccl" if self.device.type == "cuda" else "gloo")
+    if self.size <= 1:
+      return
+    # NCCL 不许两个 rank 落在同一张卡上（"Duplicate GPU detected"），所以卡被收窄、
+    # 几个 rank 共用一张时改走 gloo。梯度同步会经过主机内存，但这里一次更新的时间
+    # 由自对弈采集主导，换来的是 world_size 不变、断点照常精确恢复。
+    shared = self.device.type == "cuda" and self.size > torch.cuda.device_count()
+    backend = "gloo" if shared or self.device.type != "cuda" else "nccl"
+    dist.init_process_group(backend=backend)
 
   def close(self):
     if self.size > 1:
@@ -2127,9 +2146,9 @@ class SegmentConfig:
 
 
 def device_for_rank():
-  local_rank = int(os.environ.get("LOCAL_RANK", 0))
-  torch.cuda.set_device(local_rank)
-  return torch.device("cuda", local_rank)
+  index = visible_device_index(int(os.environ.get("LOCAL_RANK", 0)))
+  torch.cuda.set_device(index)
+  return torch.device("cuda", index)
 
 
 def _load_library(path):
