@@ -8,7 +8,16 @@ version = "0.1.0"
 description = "四暗四国与双人暗棋的规则引擎、自博弈训练与对局分析"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["junqi", "luzhanqi", "imperfect-information", "self-play", "reinforcement-learning"]
 dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/JimZhouZZY/DeepJunqi"
+Repository = "https://github.com/JimZhouZZY/DeepJunqi"
+Documentation = "https://github.com/JimZhouZZY/DeepJunqi#readme"
+Weights = "https://huggingface.co/JimZhouZZY/DeepJunqi"
 
 [project.optional-dependencies]
 train = ["torch>=2.5"]

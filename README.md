@@ -6,18 +6,23 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 **四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/four-dark-rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
-![四暗军棋界面](docs/four-dark-ui.png)
-![双暗军棋界面](docs/two-dark-ui.png)
+![四暗军棋界面](docs/assets/four-dark-ui.png)
+![双暗军棋界面](docs/assets/two-dark-ui.png)
 
 ## 战力
 
 下图展示**四暗行棋**模型的 Elo 随累计训练代数的变化。阴影表示各模型 Elo 的 95% 置信区间。
 
-![四暗战力图](docs/elo-by-generation.png)
+![四暗战力图](docs/assets/elo-by-generation.png)
 
-共评测 357 个模型，累计第 9,016 代的 Elo 排名第一（2,207.5）。[完整战力表](docs/four-dark-elo.md)
+图与表出自 2026-12-08 那一轮联赛：357 个模型、1,016,736 盘，第 396 代固定为 1,500 Elo，
+其中累计第 9,016 代排名第一（2,207.5）。[完整战力表](docs/four-dark-elo.md)
 
-布局胜率表记录本轮补赛中各布局的出场次数、胜和负及实战胜率。[布局胜率 CSV](docs/layout-rates.csv)
+训练此后继续到第 18,118 代。最近一轮联赛换了锚点，改以强启发策略为 1,500 Elo，162 个选手
+打了 156,492 盘，覆盖第 396 至 15,444 代，当前最高是第 14,812 代（2,268.5，得分率 0.764）。
+两轮的锚点和样本量都不同，分数不能直接相比。
+
+布局胜率表记录本轮补赛中各布局的出场次数、胜和负及实战胜率。[布局胜率 CSV](docs/assets/layout-rates.csv)
 
 ## 项目架构
 
@@ -287,6 +292,24 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 ```
 
 双暗的启发式教师按敌子身份候选估计交换收益，并结合夺旗、护旗与行棋进展选招。它为双暗行棋提供模仿标签，也可作为固定评测对手。[双暗教师与训练](docs/two-dark-warm-start.md)
+
+## 模型权重
+
+训练好的权重发布在 Hugging Face，仓库与本仓库互指：
+**[JimZhouZZY/DeepJunqi](https://huggingface.co/JimZhouZZY/DeepJunqi)**。
+
+| 文件 | 内容 | 参数量 |
+| --- | --- | ---: |
+| `four-dark/move-gen18118.pt` | 四暗行棋网络，累计第 18,118 代 | 14.76 M |
+| `four-dark/belief-v4.pt` | 四暗信念网络，复盘占比 0.75 | 24.51 M |
+| `four-dark/belief-v3.pt` | 上一版信念网络，工作台默认装载 | 24.51 M |
+
+权重只含模型与配置，不含优化器状态，可直接用于推理与 `--warm-start`，续训要用训练机上的
+完整断点。加载方式见[工作台与复盘](docs/four-dark-workbench.md)。
+
+行棋网络由本仓库的 `junqi.move_train` 自博弈训练，并叠加了一项权重约 0.0022 的人类复盘监督。
+复盘语料含他人昵称与私有布阵，不公开；读取复盘的适配层也不在本仓库内，所以公开代码可以复现
+训练算法本身，不能逐位复现这一批权重。
 
 ## 相关文档
 
