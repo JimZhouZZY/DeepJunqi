@@ -309,4 +309,4 @@ python -m junqi.search --checkpoint PATH
 
 #### Alex_JEPA
 
-四暗信念训练可用 `--alex-jepa` 增加跨视角表征监督，`--probe-rank` 可独立开启有效秩诊断。训练目标、参数和验证指标见 [Alex_JEPA 专题](four-dark-alex-JEPA.md)。
+四暗信念训练可用 `--alex-jepa` 增加跨视角表征监督，`--probe-rank` 可独立开启有效秩诊断。训练目标、参数和验证指标见 [Alex_JEPA 专题](four-dark-alex-jepa.md)。
