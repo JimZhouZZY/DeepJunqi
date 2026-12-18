@@ -32,7 +32,34 @@ from junqi.move_train import (
   resolved_config,
   run,
   source_uniform_log_prior,
+  visible_device_index,
 )
+
+
+class VisibleDeviceTests(unittest.TestCase):
+  def test_ranks_spread_over_the_cards_that_are_visible(self):
+    """卡够时一人一张；卡少时按可见卡数取模，几个 rank 共用一张。"""
+    for count, expected in (
+      (8, [0, 1, 2, 3, 4, 5, 6, 7]),
+      (4, [0, 1, 2, 3, 0, 1, 2, 3]),
+      (1, [0] * 8),
+    ):
+      with patch("torch.cuda.device_count", return_value=count):
+        self.assertEqual([visible_device_index(rank) for rank in range(8)], expected)
+
+  def test_every_card_carries_the_same_number_of_ranks(self):
+    """收窄到整除的张数时负载必须均分，否则某张卡会先爆显存。"""
+    for count in (1, 2, 4, 8):
+      with patch("torch.cuda.device_count", return_value=count):
+        loads = [0] * count
+        for rank in range(8):
+          loads[visible_device_index(rank)] += 1
+        self.assertEqual(set(loads), {8 // count})
+
+  def test_no_visible_card_is_an_error_not_a_silent_zero(self):
+    with patch("torch.cuda.device_count", return_value=0):
+      with self.assertRaises(ValueError):
+        visible_device_index(0)
 
 
 class TrainingTests(unittest.TestCase):
