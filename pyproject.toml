@@ -17,7 +17,7 @@ dependencies = ["numpy>=1.24"]
 Homepage = "https://github.com/JimZhouZZY/DeepJunqi"
 Repository = "https://github.com/JimZhouZZY/DeepJunqi"
 Documentation = "https://github.com/JimZhouZZY/DeepJunqi#readme"
-Weights = "https://huggingface.co/JimZhouZZY/DeepJunqi"
+Weights = "https://huggingface.co/jimzhouzzy2006/DeepJunqi"
 
 [project.optional-dependencies]
 train = ["torch>=2.5"]

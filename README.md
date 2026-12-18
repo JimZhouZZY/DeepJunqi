@@ -296,20 +296,28 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 ## 模型权重
 
 训练好的权重发布在 Hugging Face，仓库与本仓库互指：
-**[JimZhouZZY/DeepJunqi](https://huggingface.co/JimZhouZZY/DeepJunqi)**。
+**[jimzhouzzy2006/DeepJunqi](https://huggingface.co/jimzhouzzy2006/DeepJunqi)**。
 
 | 文件 | 内容 | 参数量 |
 | --- | --- | ---: |
-| `four-dark/move-gen18118.pt` | 四暗行棋网络，累计第 18,118 代 | 14.76 M |
-| `four-dark/belief-v4.pt` | 四暗信念网络，复盘占比 0.75 | 24.51 M |
-| `four-dark/belief-v3.pt` | 上一版信念网络，工作台默认装载 | 24.51 M |
+| `junqi-policy-gen18118-obs256.pt` | 四暗行棋网络，累计第 18,118 代 | 14,764,419 |
+| `junqi-belief-v4-best.pt` | 四暗信念网络，复盘占比 0.75 | 24,505,743 |
+| `junqi-belief-v3-best.pt` | 上一版信念网络，工作台默认装载 | 24,505,743 |
 
-权重只含模型与配置，不含优化器状态，可直接用于推理与 `--warm-start`，续训要用训练机上的
-完整断点。加载方式见[工作台与复盘](docs/four-dark-workbench.md)。
+同一仓库里还有更早一批（第 11,916 代与 v2-best）。权重为 fp32，只含模型与配置，不含优化器
+状态，可直接用于推理与 `--warm-start`，续训要用训练机上的完整断点。加载方式见[工作台与复盘](docs/four-dark-workbench.md)。
+
+```sh
+hf download jimzhouzzy2006/DeepJunqi junqi-policy-gen18118-obs256.pt --local-dir weights
+python -m junqi.arena --ruleset four-dark-v1 \
+  --candidate weights/junqi-policy-gen18118-obs256.pt --opponent greedy --pairs 8 --seed 42
+```
 
 行棋网络由本仓库的 `junqi.move_train` 自博弈训练，并叠加了一项权重约 0.0022 的人类复盘监督。
 复盘语料含他人昵称与私有布阵，不公开；读取复盘的适配层也不在本仓库内，所以公开代码可以复现
 训练算法本身，不能逐位复现这一批权重。
+
+代码按 Apache-2.0 发布；Hugging Face 上的权重沿用该仓库既有的 CC BY-NC-SA 4.0。
 
 ## 相关文档
 
