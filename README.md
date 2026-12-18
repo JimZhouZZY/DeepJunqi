@@ -48,7 +48,9 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>elo.py · 等级分<br/>monitor.py / titan/ · 训练与监控"]
+    data["import_layouts.py / import_replays.py · 阵型与棋谱导入"]
+    positions["build_positions.py · 四暗自博弈起点库"]
+    ops["monitor.py / adaptive_eval.py · 快照评测与对手更新<br/>evaluation/ · 双暗评测与诊断<br/>two_dark_page/ · 训练曲线"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
@@ -61,7 +63,7 @@ flowchart TD
     agent["agent.py · 策略装配、输入适配与权重推理"]
     nets["networks.py · 行棋、布阵与信念网络"]
     heur["heuristics.py · 四暗策略与双暗教师"]
-    ckpt["checkpoint.py · 权重、优化器与断点"]
+    ckpt["checkpoint.py · 训练数据读写与断点"]
     judge["judge.py / 原生接口 · 局面、合法动作与推进"]
     joint --> move & setup & rewards
     move & setup --> rewards
@@ -74,6 +76,9 @@ flowchart TD
     move & arena --> judge
   end
   elo --> arena
+  positions --> data & ckpt
+  data --> judge & ckpt
+  ui --> data
   ui --> agent & judge
   ops --> arena
 ```
@@ -213,6 +218,8 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train -
 ```sh
 python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
 ```
+
+四暗 CUDA 自博弈可从真人棋谱中途接管。用 `python -m utils.build_positions --source data/replays/train --output runs/positions.npz` 建库，训练时通过 `--replay-start-library runs/positions.npz` 指定起点库。`--replay-start-fraction` 控制接管对局的比例，默认为 0。裁判重放接管前的棋步，PPO 只采集接管后的决策。
 
 固定行棋权重后，可通过换边对局训练布阵策略。默认使用 Transformer，`--architecture tabular` 可选择表格策略。后续行棋训练通过 `--setup-policy` 读取布阵权重或阵型池。
 

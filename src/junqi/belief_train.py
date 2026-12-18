@@ -30,7 +30,7 @@ from .agent import (
   tensor_observation,
 )
 from .arena import checkpoint_setups
-from .checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save
+from .checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save, replay_paths
 from .networks import AtaraxosBeliefNet, AtaraxosMoveNet, TwoDarkBeliefNet
 from .search import belief_frame, belief_inputs, build_constraints, information_states
 
@@ -292,15 +292,6 @@ def load_replay_reader(spec):
     names = ", ".join(sorted(REPLAY_READERS))
     raise ValueError(f"expected MODULE:FUNCTION or one of [{names}], got {spec!r}")
   return getattr(import_module(module), name)
-
-
-def replay_paths(source, index=None, split="train", *, suffix):
-  """复盘档案的路径清单：给了索引就按划分取名字，否则扫整个目录。"""
-  source = Path(source)
-  if index is None:
-    return sorted(source.glob(f"*{suffix}"))
-  names = json.loads(Path(index).read_text(encoding="utf-8"))["splits"][split]
-  return [source / (name if name.endswith(suffix) else f"{name}{suffix}") for name in names]
 
 
 def collect_replay_frames(load, paths, history_length, *, sample_every, seed, wanted=None):

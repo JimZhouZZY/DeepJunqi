@@ -1,7 +1,6 @@
 """局面库：从裁判生成的合成对局建，不用真人复盘。"""
 
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,10 +8,9 @@ from pathlib import Path
 import numpy as np
 
 from junqi import PASS_ACTION, RESIGN_ACTION, judge
+from tests.test_import_replays import encode_jgs, scripted_game
 from utils import build_positions
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_import_replays import encode_jgs  # noqa: E402
+from utils.import_replays import read_record
 
 
 def playout(seed, *, plies=320, direction=-1):
@@ -84,6 +82,14 @@ class BuildTests(unittest.TestCase):
 
 
 class GameRowTests(BuildTests):
+  def test_rejects_inconsistent_result_even_after_the_cut(self):
+    # 只取前四手，仍需核验切点后的终局声明。
+    path = self.root / "invalid.jgs"
+    path.write_bytes(encode_jgs(scripted_game(plies=8), end=4))
+    rows, skipped = build_positions.collect_games([path], low=1, high=4, seed=0, wanted=0)
+    self.assertEqual(rows, [])
+    self.assertEqual(skipped["illegal"], 1)
+
   def test_every_game_keeps_a_usable_cut_range(self):
     for row in self.rows:
       self.assertTrue(self.low < row["limit"] <= self.high)
@@ -126,18 +132,14 @@ class PrefixTests(BuildTests):
     paths = build_positions.replay_paths(self.root / "jgs", self.root / "index.json", "train")
     originals = {}
     for path in paths:
-      record = build_positions.scenario_record(
-        build_positions.decode_jgs(path.read_bytes()), path.stem
-      )
+      record = read_record(path)
       originals[tuple(np.asarray(record["layouts"], dtype=np.uint8).ravel().tolist())] = record
 
     for row in self.rows:
       record = originals[tuple(row["layouts"].ravel().tolist())]
       for plies in (self.low, row["limit"] // 2, row["limit"]):
-        expected = build_positions.replay_prefix(record, plies)
-        rebuilt = build_positions.replay_prefix(
-          {**self.options(row), "actions": row["prefix"]}, plies
-        )
+        expected = judge.replay(**{**record, "actions": record["actions"][:plies]})
+        rebuilt = judge.replay(**self.options(row), actions=row["prefix"][:plies].tolist())
         self.assertEqual(rebuilt.turn, expected.turn)
         self.assertEqual(rebuilt.ply, expected.ply)
         left = rebuilt.observe(history_limit=8)
@@ -149,9 +151,7 @@ class PrefixTests(BuildTests):
     """设备采样器只认行动席视角的着法，这一列必须走到同一个局面。"""
     for row in self.rows:
       for plies in (self.low, row["limit"]):
-        absolute = build_positions.replay_prefix(
-          {**self.options(row), "actions": row["prefix"]}, plies
-        )
+        absolute = judge.replay(**self.options(row), actions=row["prefix"][:plies].tolist())
         walked = judge.replay(**self.options(row), actions=[])
         for move in row["canonical"][:plies]:
           walked.step(int(move), canonical=True)

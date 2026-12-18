@@ -1,14 +1,4 @@
-"""把人类复盘建成自对弈的开局库。
-
-训练默认从空盘开局，于是中残局只能靠自己走到。这里按局存下布阵与整段着法；训练时抽
-一局、再抽一个切点，照着走到那里就回到当时的局面，从那里接着自对弈。存着法而不存盘面，
-是因为裁判重放出来的局面连历史、候选位和手数计数都是自洽的，自己拼一份反而容易漏。
-
-按局存而不按局面存，是因为相邻切点共用同一段前缀：第 200 手的前缀包含第 150 手的。
-一局一条能覆盖这一局所有的切点，而把每个切点各存一份要上 GB。
-
-库里带着真人的布阵，不要提交到仓库。
-"""
+"""从真人棋谱构建四暗自博弈起点库，按局保留布阵和可供训练接管的走子前缀。"""
 
 import argparse
 import json
@@ -16,20 +6,9 @@ from pathlib import Path
 
 import numpy as np
 
-from junqi import PASS_ACTION, RULESET, SEATS, judge, transform_action
-from utils.import_replays import decode_jgs, scenario_record
-
-# 裁判认识的规则项；`metadata` 是导入器加的，重放时要摘掉。
-RULE_KEYS = (
-  "layouts",
-  "first",
-  "actions",
-  "ruleset",
-  "immediate_no_move_elimination",
-  "direction",
-  "last_flag_draw",
-  "allow_pass",
-)
+from junqi import PASS_ACTION, SEATS, transform_action
+from junqi.checkpoint import replay_paths, write_json
+from utils.import_replays import decode_jgs, verify_replay
 
 
 def clean_prefix_length(actions):
@@ -45,44 +24,22 @@ def clean_prefix_length(actions):
   return len(actions)
 
 
-def replay_prefix(record, plies):
-  """按裁判的规则重放前 `plies` 手，返回局面；中途不合法就抛错。"""
-  options = {key: record[key] for key in RULE_KEYS if key in record}
-  game = judge.replay(**{**options, "actions": []})
-  for action in record["actions"][:plies]:
-    game.step(int(action))
-  return game
-
-
-def canonical_prefix(record, plies):
-  """把前 `plies` 手逐一换算成行动席视角的着法。
-
-  设备采样器吃的是 canonical 着法，而 canonical 观测把行动席转到 0，所以在那边读不回
-  绝对席位——行动席只能在这里、重放的时候记下来。退场会让轮转跳席，硬算也不行。
-  """
-  options = {key: record[key] for key in RULE_KEYS if key in record}
-  game = judge.replay(**{**options, "actions": []})
-  moves = []
-  for action in record["actions"][:plies]:
-    moves.append(transform_action(int(action), (SEATS - game.turn) % SEATS))
-    game.step(int(action))
-  return moves
-
-
-def game_row(record, *, low, high):
-  """一局的库条目；窗里没有切点就返回 None。
-
-  着法只留到上界为止——切点取不到那之后，后面那段存了也用不上。
-  """
+def game_row(record, actors, *, low, high):
+  """从已核验的棋谱提取可用前缀。退场会改变轮转，行动席须取自裁判。"""
   limit = min(clean_prefix_length(record["actions"]), high)
   if limit <= low:
     return None
+  prefix = record["actions"][:limit]
+  canonical = [
+    transform_action(action, -seat % SEATS)
+    for action, seat in zip(prefix, actors[:limit], strict=True)
+  ]
   return {
     "layouts": np.asarray(record["layouts"], dtype=np.uint8),
     "first": int(record["first"]),
     "direction": int(record.get("direction", 1)),
-    "prefix": np.asarray(record["actions"][:limit], dtype=np.int32),
-    "canonical": np.asarray(canonical_prefix(record, limit), dtype=np.int32),
+    "prefix": np.asarray(prefix, dtype=np.int32),
+    "canonical": np.asarray(canonical, dtype=np.int32),
     "limit": limit,
   }
 
@@ -97,18 +54,17 @@ def collect_games(paths, *, low, high, seed, wanted):
       break
     path = paths[index]
     try:
-      record = scenario_record(decode_jgs(path.read_bytes()), path.stem)
-    except Exception:
+      replay = decode_jgs(path.read_bytes())
+    except (OSError, ValueError):
       skipped["unreadable"] += 1
       continue
-    if record.get("ruleset", RULESET) != RULESET:
-      skipped["unreadable"] += 1
-      continue
+    actors = []
     try:
-      row = game_row(record, low=low, high=high)
-    except Exception:
+      verify_replay(replay, actors=actors)
+    except ValueError:
       skipped["illegal"] += 1
       continue
+    row = game_row(replay.record, actors, low=low, high=high)
     if row is None:
       skipped["no_window"] += 1
       continue
@@ -136,15 +92,6 @@ def pack(rows, *, low, high):
     "window": np.array([low, high], dtype=np.int32),
     **moves,
   }
-
-
-def replay_paths(source, index, split, *, suffix=".jgs"):
-  """档案清单：给了索引就按划分取名字，否则扫整个目录。"""
-  source = Path(source)
-  if index is None:
-    return sorted(source.glob(f"*{suffix}"))
-  names = json.loads(Path(index).read_text(encoding="utf-8"))["splits"][split]
-  return [source / (name if name.endswith(suffix) else f"{name}{suffix}") for name in names]
 
 
 def main():
@@ -188,9 +135,7 @@ def main():
     "skipped": skipped,
     "seats": SEATS,
   }
-  output.with_suffix(".json").write_text(
-    json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8"
-  )
+  write_json(output.with_suffix(".json"), summary, ensure_ascii=False, indent=1)
   print(json.dumps(summary, ensure_ascii=False))
 
 

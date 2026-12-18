@@ -1,4 +1,4 @@
-"""行棋与布阵断点协议，以及完整恢复所需的随机状态。"""
+"""训练数据读写、断点协议与完整恢复所需的随机状态。"""
 
 import json
 import os
@@ -12,6 +12,15 @@ from . import RULESET
 CHECKPOINT_VERSION = 1
 SETUP_FORMAT = "junqi-ataraxos-setup-v1"
 PASS_POLICY_PREFIX = "pass_policy."
+
+
+def replay_paths(source, index=None, split="train", *, suffix=".jgs"):
+  """建库与信念训练按同一索引划分读取棋谱，未指定索引时扫描目录。"""
+  source = Path(source)
+  if index is None:
+    return sorted(source.glob(f"*{suffix}"))
+  names = json.loads(Path(index).read_text(encoding="utf-8"))["splits"][split]
+  return [source / (name if name.endswith(suffix) else f"{name}{suffix}") for name in names]
 
 
 def atomic_write(path, writer, *, binary=False):
