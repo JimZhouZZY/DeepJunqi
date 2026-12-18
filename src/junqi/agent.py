@@ -141,8 +141,11 @@ def _four_dark_mirror():
   return cells, np.append(seats, -1), np.append(mirrored_masks, -1)
 
 
-def _mirror_four_dark_observation(view, cells, seats, masks):
-  """左右镜像 canonical 观测；单局和带批次维的观测共用同一套索引。"""
+def four_dark_model_view(view, direction):
+  """将指定席位的 canonical 观测转入模型坐标，单局与批量共用。"""
+  if direction == 1:
+    return view
+  cells, seats, masks = _four_dark_mirror()
   reflected = dict(view)
   cell_order = cells[:CELLS]
   seat_order = seats[:SEATS]
@@ -197,10 +200,9 @@ def four_dark_policy_inputs(game, history_length):
     return view, actions, actions
 
   # 转到本席朝北后做左右镜像，交换东、西。队伍归属与历史时间顺序保持原样。
-  cells, seats, masks = _four_dark_mirror()
-  mirrored_actions = _mirror_four_dark_actions(actions, cells)
+  mirrored_actions = _mirror_four_dark_actions(actions, _four_dark_mirror()[0])
   order = np.argsort(mirrored_actions)
-  view = _mirror_four_dark_observation(view, cells, seats, masks)
+  view = four_dark_model_view(view, game.direction)
   return view, mirrored_actions[order], actions[order]
 
 
@@ -211,10 +213,9 @@ def four_dark_batch_policy_inputs(observation, ids, direction):
   """
   if direction == 1:
     return observation, ids
-  cells, seats, masks = _four_dark_mirror()
   return (
-    _mirror_four_dark_observation(observation, cells, seats, masks),
-    _mirror_four_dark_actions(ids, cells),
+    four_dark_model_view(observation, direction),
+    _mirror_four_dark_actions(ids, _four_dark_mirror()[0]),
   )
 
 

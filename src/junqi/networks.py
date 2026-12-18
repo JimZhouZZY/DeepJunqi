@@ -660,13 +660,15 @@ class AtaraxosBeliefNet(nn.Module):
     one_hot = F.one_hot(kinds.long(), KINDS + 1)[..., :KINDS]
     return self.previous(one_hot.to(self.previous.weight.dtype))
 
-  def forward(self, observation, pieces, kinds):
+  def forward(self, observation, pieces, kinds, *, return_tokens=False):
     """教师强制：`kinds` 是解码顺序上的真实棋种，返回每一枚的棋种评分。"""
     memory, tokens = self.encode(observation, pieces)
     features = tokens + self._previous(F.pad(kinds[:, :-1], (1, 0), value=KINDS))
     for block in self.blocks:
       features, _ = block(features, memory)
-    return self.head(self.output_norm(features))
+    logits = self.head(self.output_norm(features))
+    # 附加监督只读取注入真实棋种之前的表征。
+    return (logits, tokens) if return_tokens else logits
 
   def next_logits(self, memory, tokens, previous, index, caches):
     """逐枚解码：`previous` 是上一枚已定的棋种，首枚传 `KINDS`；`caches` 原地更新。"""

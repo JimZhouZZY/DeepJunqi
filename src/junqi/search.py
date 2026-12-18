@@ -243,6 +243,12 @@ def information_states(record, seat, history_length, plies=None):
   `plies` 限定要取的步数（该步之前的局面），必须轮到 `seat` 行棋；
   缺省时取该席的全部决策点。
   """
+  for _, state in replay_decisions(record, seat, history_length, plies):
+    yield state
+
+
+def replay_decisions(record, seat, history_length, plies=None):
+  """供可信的取帧流程同步读取不同视角。game 会随迭代推进，不能传入策略。"""
   direction = record.get("direction", 1)
   trace = InformationTrace(seat, record["layouts"][seat], record["first"], direction, record)
   game = _new_game(record["layouts"], record["first"], direction, record)
@@ -253,7 +259,7 @@ def information_states(record, seat, history_length, plies=None):
     if wanted is None and acting or wanted is not None and ply in wanted:
       if not acting:
         raise ValueError(f"seat {seat} does not move at ply {ply}")
-      yield trace.state(game, *four_dark_policy_inputs(game, history_length))
+      yield game, trace.state(game, *four_dark_policy_inputs(game, history_length))
     if ply < len(actions):
       trace.before(game)
       game.step(int(actions[ply]))

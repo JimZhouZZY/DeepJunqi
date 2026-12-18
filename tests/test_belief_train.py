@@ -17,8 +17,11 @@ from junqi.belief_train import (
   FRAME_KEYS,
   REPLAY_READERS,
   SELECTION_METRICS,
+  Alex_JEPA,
   ReplaySource,
+  _enemy_tokens,
   _merge_frames,
+  _PieceSpectrum,
   build_replay_source,
   collect_four_dark,
   collect_replay_frames,
@@ -28,9 +31,10 @@ from junqi.belief_train import (
   record_frames,
   replay_paths,
   score_four_dark,
+  uncertain_enemies,
 )
 from junqi.heuristics import HeuristicPolicy
-from junqi.networks import BELIEF_BATTLE_CODES, BELIEF_PIECES, AtaraxosBeliefNet
+from junqi.networks import BELIEF_BATTLE_CODES, BELIEF_PIECES, AtaraxosBeliefNet, AtaraxosMoveNet
 
 SMALL = dict(width=32, history_length=8, depth=1, decoder_depth=2, heads=2)
 
@@ -405,6 +409,65 @@ def test_replay_frames_satisfy_the_candidate_and_inventory_checks(tmp_path):
   stats = score_four_dark(small_model(), data, np.arange(len(data["labels"])), torch.device("cpu"))
   assert stats is not None
   assert np.isfinite(float(stats[0].detach())) and 0 <= float(stats[2]) <= 1
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_alex_jepa_aligns_enemy_views_without_changing_student_inputs(direction):
+  game = judge.game_from_layouts(judge.random_layouts(11), first=3, direction=direction)
+  for _ in range(40):
+    game.step(int(game.legal_actions()[0]))
+  record = judge.record(game)
+  plain = record_frames(record, 8, sample_every=1, rng=np.random.default_rng(2))
+  frames = record_frames(record, 8, sample_every=1, rng=np.random.default_rng(2), teacher_history=6)
+  assert len(plain) == len(frames) > 1
+  model = Alex_JEPA(
+    small_model(), AtaraxosMoveNet(width=16, depth=2, heads=2, history_length=6), "final"
+  )
+  for frame, original in zip(frames, plain, strict=True):
+    for key in FRAME_KEYS:
+      np.testing.assert_array_equal(frame[key], original[key])
+    cells = _enemy_tokens(torch.from_numpy(frame["piece_cells"][None]).long())[0]
+    owners = torch.from_numpy(frame["teacher_cells"][:, :, 2])
+    actual = owners.gather(1, model.rotations.gather(1, cells.clamp_min(0)))
+    expected = _enemy_tokens(torch.from_numpy(frame["labels"][None]))[0]
+    np.testing.assert_array_equal(actual[cells >= 0], expected[cells >= 0])
+
+
+@pytest.mark.parametrize("target", ["middle", "final", "residual"])
+def test_alex_jepa_only_trains_predictor_and_predecoder_features(tmp_path, target):
+  paths, _ = write_replays(tmp_path, [3, 6])
+  data = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[3], teacher_history=6)
+  model = small_model()
+  teacher = AtaraxosMoveNet(width=16, depth=2, heads=2, history_length=6)
+  learner = Alex_JEPA(model, teacher, target)
+  rows = np.arange(3)
+  ar, _, _, _, loss = score_four_dark(learner, data, rows, "cpu")
+  plain = {key: data[key] for key in FRAME_KEYS}
+  torch.testing.assert_close(ar, score_four_dark(model, plain, rows, "cpu")[0])
+  data["teacher_cells"] = data["teacher_cells"].copy()
+  data["teacher_cells"][..., 2] = -1
+  changed = score_four_dark(learner, data, rows, "cpu")
+  torch.testing.assert_close(ar, changed[0])
+  assert torch.isfinite(loss) and not torch.equal(loss, changed[-1])
+  loss.backward()
+  assert model.encoder.cell_projection.weight.grad.abs().sum() > 0
+  assert learner.predictor[0].weight.grad.abs().sum() > 0
+  assert model.previous.weight.grad is None and model.head.weight.grad is None
+  assert all(p.grad is None for p in learner.teacher.parameters())
+  assert len(teacher.layers) == 2
+
+
+def test_piece_rank_removes_slot_bias_and_skips_allies_dead_and_identified():
+  pieces = {k: torch.full((4, BELIEF_PIECES), v) for k, v in (("cells", 1), ("domains", 3))}
+  pieces["cells"][:, 0] = -1
+  pieces["domains"][:, -1] = 1
+  assert uncertain_enemies(pieces).sum() == 4 * 48
+  tokens = torch.arange(BELIEF_PIECES).view(1, -1, 1).expand(4, -1, 2).float().clone()
+  tokens[:, :, 0] += torch.tensor([1, -1, 1, -1])[:, None]
+  tokens[:, [0, 30, -1], 1] += torch.arange(4)[:, None]
+  spectrum = _PieceSpectrum(2, "cpu")
+  spectrum.add(tokens, pieces)
+  assert spectrum.report()["rank_fraction"] == pytest.approx(0.5, abs=0.001)
 
 
 def test_replay_frames_merge_with_self_play_frames(tmp_path):

@@ -7,6 +7,7 @@ import json
 import math
 import os
 import sys
+from copy import deepcopy
 from datetime import timedelta
 from importlib import import_module
 from itertools import count
@@ -18,9 +19,10 @@ import torch.distributed as dist
 from torch.nn import functional as F
 from torch.nn.parallel import DistributedDataParallel
 
-from . import INVENTORY, KINDS, LAYOUT_SIZE, NO_ACTION, SEATS, Batch, judge
+from . import INVENTORY, KINDS, LAYOUT_SIZE, NO_ACTION, SEATS, Batch, board, judge
 from .agent import (
   FOUR_DARK_BELIEF_FORMAT,
+  four_dark_model_view,
   load_belief_model,
   load_move_model,
   load_setup_policy,
@@ -32,7 +34,7 @@ from .agent import (
 from .arena import checkpoint_setups
 from .checkpoint import BOARD_XY, LEGACY_ZERO, atomic_save, replay_paths
 from .networks import AtaraxosBeliefNet, AtaraxosMoveNet, TwoDarkBeliefNet
-from .search import belief_frame, belief_inputs, build_constraints, information_states
+from .search import belief_frame, belief_inputs, build_constraints, replay_decisions
 
 TWO = judge.two_dark
 CELLS, PIECE_KINDS = TWO.CELLS, TWO.PIECE_KINDS
@@ -209,7 +211,9 @@ def train_two_dark(args):
 
 
 # 四暗：完整对局后重放棋谱取样，教师强制训练自回归信念网络。
-def collect_four_dark(policy, setup, history_length, *, games, sample_every, seed, allow_pass):
+def collect_four_dark(
+  policy, setup, history_length, *, games, sample_every, seed, allow_pass, teacher_history=None
+):
   """用同一行棋策略下完整对局，再从每局随机一席的决策点取样。
 
   网络输入只含该席可见的信息；标签是其余三席的真实初始阵型，按解码顺序排列。
@@ -240,6 +244,7 @@ def collect_four_dark(policy, setup, history_length, *, games, sample_every, see
         sample_every=sample_every,
         rng=rng,
         game=game,
+        teacher_history=teacher_history,
       )
     )
   if not frames:
@@ -251,7 +256,17 @@ def _stack_frames(frames, keys):
   return {key: np.stack([frame[key] for frame in frames]) for key in keys}
 
 
-def record_frames(record, history_length, *, sample_every, rng, game=None):
+def _teacher_frame(game, seat, history_length):
+  """两名敌席只看到各自合法的观测。顺序与解码器的第一、第三席一致。"""
+  views = []
+  for relative in (1, 3):
+    viewer = (seat + relative * game.direction) % SEATS
+    view = judge.observe_for(game, viewer, history_limit=history_length, canonical=True)
+    views.append(four_dark_model_view(view, game.direction))
+  return {f"teacher_{key}": np.stack([v[key] for v in views]) for key in OBSERVATION_KEYS}
+
+
+def record_frames(record, history_length, *, sample_every, rng, game=None, teacher_history=None):
   """一局棋里随机一席的信念帧：输入只含该席可见的信息，标签是其余三席的真实阵型。
 
   自对弈和真人复盘走的是同一段：两边的样本必须逐字段同构，才能混进同一批反传。
@@ -266,7 +281,7 @@ def record_frames(record, history_length, *, sample_every, rng, game=None):
   phase = int(rng.integers(sample_every))
 
   frames = []
-  for turn, state in enumerate(information_states(record, seat, history_length)):
+  for turn, (position, state) in enumerate(replay_decisions(record, seat, history_length)):
     if turn % sample_every != phase:
       continue
     pieces = belief_inputs(state, build_constraints(state))
@@ -277,6 +292,8 @@ def record_frames(record, history_length, *, sample_every, rng, game=None):
     }
     if game is not None:
       frame["game"] = np.int64(game)
+    if teacher_history is not None:
+      frame.update(_teacher_frame(position, seat, teacher_history))
     frames.append(frame)
   return frames
 
@@ -294,7 +311,9 @@ def load_replay_reader(spec):
   return getattr(import_module(module), name)
 
 
-def collect_replay_frames(load, paths, history_length, *, sample_every, seed, wanted=None):
+def collect_replay_frames(
+  load, paths, history_length, *, sample_every, seed, wanted=None, teacher_history=None
+):
   """沿着打乱后的档案逐局取帧；给了 `wanted` 就攒够即停，否则全取。
 
   `load` 把一个档案读成裁判记录，档案格式由调用方掌握。读不动的那一局直接跳过——
@@ -305,7 +324,13 @@ def collect_replay_frames(load, paths, history_length, *, sample_every, seed, wa
   for position in rng.permutation(len(paths)):
     try:
       frames.extend(
-        record_frames(load(paths[position]), history_length, sample_every=sample_every, rng=rng)
+        record_frames(
+          load(paths[position]),
+          history_length,
+          sample_every=sample_every,
+          rng=rng,
+          teacher_history=teacher_history,
+        )
       )
     except (ValueError, OSError, KeyError, IndexError):
       continue
@@ -313,7 +338,7 @@ def collect_replay_frames(load, paths, history_length, *, sample_every, seed, wa
       break
   if not frames:
     raise ValueError("replays yielded no belief frames")
-  return _stack_frames(frames if wanted is None else frames[:wanted], FRAME_KEYS)
+  return _stack_frames(frames if wanted is None else frames[:wanted], frames[0])
 
 
 class ReplaySource:
@@ -337,7 +362,7 @@ class ReplaySource:
     self.seed = seed
     self._validation = None
 
-  def training(self, frames, seed, *, history_length):
+  def training(self, frames, seed, *, history_length, teacher_history=None):
     return collect_replay_frames(
       self.load,
       self.paths,
@@ -345,6 +370,7 @@ class ReplaySource:
       sample_every=self.sample_every,
       seed=seed,
       wanted=frames,
+      teacher_history=teacher_history,
     )
 
   def validation(self, *, history_length):
@@ -395,7 +421,103 @@ def build_replay_source(args, load):
   return source
 
 
-def score_four_dark(model, data, rows, device):
+def _enemy_tokens(values):
+  """按解码席位分组，取两名敌席，保留各自的 25 个初始阵位。"""
+  return values.unflatten(1, (SEATS - 1, LAYOUT_SIZE))[:, ::2]
+
+
+def uncertain_enemies(pieces):
+  # 不看教师强制前缀。实战中尚未确定的存活敌子才需要预测。
+  domains = _enemy_tokens(pieces["domains"])
+  return (_enemy_tokens(pieces["cells"]) >= 0) & ((domains & (domains - 1)) != 0)
+
+
+class Alex_JEPA(torch.nn.Module):
+  """仅训练时，从本席棋子 token 预测冻结行棋网络在棋子所属席看到的表征。"""
+
+  def __init__(self, belief, teacher, target):
+    super().__init__()
+    if not isinstance(teacher, AtaraxosMoveNet):
+      raise ValueError("Alex_JEPA requires an Ataraxos move checkpoint")
+    self.belief = belief
+    self.target = target
+    if target == "middle":
+      # 生成自博弈的策略仍使用完整网络。
+      teacher = deepcopy(teacher)
+      teacher.layers = teacher.layers[: max(1, len(teacher.layers) // 2)]
+      teacher.norm = torch.nn.LayerNorm(teacher.width, elementwise_affine=False)
+    self.teacher = teacher.eval().requires_grad_(False)
+    width = belief.config["width"]
+    # 预测头的初始化不改变基线的 dropout 随机序列。
+    with torch.random.fork_rng(devices=[]):
+      self.predictor = torch.nn.Sequential(
+        torch.nn.Linear(width, width), torch.nn.GELU(), torch.nn.Linear(width, teacher.width)
+      )
+    # 两边都已统一为顺时针模型坐标，只需把东、西两席各自转到北方。
+    rotations = np.asarray(board()["rotations"], dtype=np.int64)
+    self.register_buffer("rotations", torch.from_numpy(rotations[[-1, -3]]), persistent=False)
+
+  @torch.no_grad()
+  def targets(self, views, cells):
+    # views 的前两维为样本和敌席。按同一枚棋子的当前格取目标，阵亡格稍后屏蔽。
+    obs = {key: value.flatten(0, 1) for key, value in views.items()}
+    locations = self.rotations[None].expand(len(cells), -1, -1).gather(2, cells.clamp_min(0))
+
+    def encode(view):
+      memory = self.teacher._encode(view)[:, 1:]
+      index = locations.flatten(0, 1).unsqueeze(-1).expand(-1, -1, memory.size(-1))
+      return memory.gather(1, index).reshape(*cells.shape, -1)
+
+    full = encode(obs)
+    if self.target != "residual":
+      return full
+    # 对照视图抹去教师自己未公开的棋种及其候选位，保留其他输入。
+    board_cells = obs["cells"].clone()
+    hidden = (board_cells[..., 1] == 0) & (board_cells[..., 3] < 0)
+    board_cells[..., 2].masked_fill_(hidden, -1)
+    masked = dict(obs, cells=board_cells, piece_support=obs["piece_support"].masked_fill(hidden, 0))
+    return full - encode(masked)
+
+  def forward(self, observation, pieces, labels, views):
+    logits, tokens = self.belief(observation, pieces, labels, return_tokens=True)
+    predicted = self.predictor(_enemy_tokens(tokens))
+    target = self.targets(views, _enemy_tokens(pieces["cells"]))
+    valid = uncertain_enemies(pieces)
+    distance = 1 - F.cosine_similarity(predicted, target, dim=-1)
+    return logits, (distance * valid).sum() / valid.sum().clamp_min(1)
+
+
+class _PieceSpectrum:
+  """累计验证集表征的二阶矩，按阵位去均值，避免固定阵位嵌入虚增有效秩。"""
+
+  def __init__(self, width, device):
+    self.count = torch.zeros(2, LAYOUT_SIZE, 1, device=device)
+    self.total = torch.zeros(2, LAYOUT_SIZE, width, device=device)
+    self.gram = torch.zeros(width, width, device=device)
+
+  def add(self, tokens, pieces):
+    mask = uncertain_enemies(pieces).unsqueeze(-1)
+    values = _enemy_tokens(tokens.detach()).float() * mask
+    self.count += mask.sum(0)
+    self.total += values.sum(0)
+    flat = values.flatten(0, 2)
+    self.gram.addmm_(flat.T, flat)
+
+  def report(self):
+    if dist.is_initialized():
+      for value in (self.count, self.total, self.gram):
+        dist.all_reduce(value)
+    sums = (self.total / self.count.clamp_min(1).sqrt()).flatten(0, 1)
+    covariance = (self.gram - sums.T @ sums).cpu().double().numpy()
+    spectrum = np.linalg.eigvalsh(covariance).clip(min=0)
+    if not spectrum.sum():
+      return {"effective_rank": 0.0, "rank_fraction": 0.0}
+    p = spectrum[spectrum > 0] / spectrum.sum()
+    rank = float(np.exp(-(p * np.log(p)).sum()))
+    return {"effective_rank": rank, "rank_fraction": rank / len(spectrum)}
+
+
+def score_four_dark(model, data, rows, device, *, spectrum=None):
   """返回交叉熵、按剩余库存猜测的基线、准确率和参与统计的棋子数。
 
   候选集与同席已用尽的库存先屏蔽，只统计仍有多个可选棋种的棋子。
@@ -406,7 +528,15 @@ def score_four_dark(model, data, rows, device):
     for key in PIECE_KEYS
   }
   labels = torch.as_tensor(data["labels"][rows].astype(np.int64), device=device)
-  logits = model(observation, pieces, labels)
+  auxiliary = None
+  if "teacher_cells" in data:
+    views = tensor_observation({k: data[f"teacher_{k}"][rows] for k in OBSERVATION_KEYS}, device)
+    logits, auxiliary = model(observation, pieces, labels, views)
+  elif spectrum is not None:
+    logits, tokens = model(observation, pieces, labels, return_tokens=True)
+    spectrum.add(tokens, pieces)
+  else:
+    logits = model(observation, pieces, labels)
 
   # 解码顺序上每席 25 枚相连，排在前面的同席棋子占用的库存不再可选。
   placed = F.one_hot(labels, KINDS).reshape(len(rows), SEATS - 1, LAYOUT_SIZE, KINDS)
@@ -424,12 +554,13 @@ def score_four_dark(model, data, rows, device):
   target = labels[ambiguous]
   weights = (stock * allowed)[ambiguous].float()
   guess = weights.gather(1, target[:, None]).squeeze(1) / weights.sum(dim=1)
-  return (
+  scores = (
     F.cross_entropy(filtered.float(), target),
     -guess.log().mean(),
     (filtered.argmax(-1) == target).float().mean(),
     len(target),
   )
+  return scores if auxiliary is None else (*scores, auxiliary)
 
 
 def _warm_start_encoder(model, source):
@@ -498,12 +629,19 @@ def train_four_dark(args, replay_source=None):
   else:
     model = AtaraxosBeliefNet(**config).to(device)
   optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+  learner = model
+  teacher_history = None
+  if args.alex_jepa:
+    learner = Alex_JEPA(model, getattr(policy, "model", None), args.alex_jepa).to(device)
+    teacher_history = learner.teacher.history_length
+    # 新预测头从随机初始化开始，主干沿用原学习率。
+    optimizer.add_param_group({"params": learner.predictor.parameters(), "scale": 10})
   train_model = (
     DistributedDataParallel(
-      model, device_ids=[device.index], broadcast_buffers=False, find_unused_parameters=True
+      learner, device_ids=[device.index], broadcast_buffers=False, find_unused_parameters=True
     )
     if distributed
-    else model
+    else learner
   )
   validation_setup = (
     load_setup_policy(args.validation_setup, device) if args.validation_setup else setup
@@ -516,7 +654,7 @@ def train_four_dark(args, replay_source=None):
     dist.all_reduce(tensor)
     return tensor.tolist()
 
-  def collect(games, seed, layout_setup):
+  def collect(games, seed, layout_setup, teacher_history=None):
     return collect_four_dark(
       policy,
       layout_setup,
@@ -525,18 +663,24 @@ def train_four_dark(args, replay_source=None):
       sample_every=args.selfplay_sample_every,
       seed=seed,
       allow_pass=args.allow_pass,
+      teacher_history=teacher_history,
     )
 
-  def evaluate(data):
+  def evaluate(data, prefix=""):
     values = []
+    spectrum = _PieceSpectrum(config["width"], device) if args.probe_rank else None
     rows = np.arange(len(data["labels"]))
     with torch.no_grad():
       for begin in range(0, len(rows), args.batch_size):
-        stats = score_four_dark(model, data, rows[begin : begin + args.batch_size], device)
+        stats = score_four_dark(
+          model, data, rows[begin : begin + args.batch_size], device, spectrum=spectrum
+        )
         if stats is not None:
           values.append([float(value) for value in stats])
     if not values:
       raise ValueError("validation games contained no ambiguous pieces")
+    if spectrum is not None:
+      diagnostics.update({prefix + k: v for k, v in spectrum.report().items()})
     return _average(values)
 
   # 验证局与训练局用不同的种子生成，每轮训练局都是新下的。
@@ -565,7 +709,7 @@ def train_four_dark(args, replay_source=None):
     if args.lr_half_life:
       lr = max(args.min_lr, lr * 2 ** (-(round_index - 1) / args.lr_half_life))
     for group in optimizer.param_groups:
-      group["lr"] = lr
+      group["lr"] = lr * group.get("scale", 1)
     rng = np.random.default_rng([args.seed, rank, round_index, 2])
     if distributed:
       print(
@@ -573,14 +717,15 @@ def train_four_dark(args, replay_source=None):
         file=sys.stderr,
         flush=True,
       )
-    data = collect(args.games, [args.seed, rank, round_index, 1], setup)
+    data = collect(args.games, [args.seed, rank, round_index, 1], setup, teacher_history)
     share = 0.0 if replay_source is None else args.replay_share
     if share:
       # share 就是复盘帧在这一轮训练帧里占的份额，两边混在一起打散后一同反传。
       wanted = int(round(len(data["labels"]) * share / (1 - share)))
       if wanted:
+        options = {} if teacher_history is None else {"teacher_history": teacher_history}
         extra = replay_source.training(
-          wanted, [args.seed, rank, round_index, 3], history_length=model.history_length
+          wanted, [args.seed, rank, round_index, 3], history_length=model.history_length, **options
         )
         data = _merge_frames(data, extra)
     samples = len(data["labels"])
@@ -597,6 +742,7 @@ def train_four_dark(args, replay_source=None):
       )
     model.train()
     losses = []
+    jepa_losses = []
     for _ in range(args.epochs):
       order = rng.permutation(samples)[:usable]
       for begin in range(0, len(order), args.batch_size):
@@ -609,11 +755,20 @@ def train_four_dark(args, replay_source=None):
         if stats is None:
           continue
         optimizer.zero_grad(set_to_none=True)
-        stats[0].backward()
+        loss = stats[0]
+        if args.alex_jepa:
+          loss = loss + args.jepa_weight * stats[4]
+          jepa_losses.append(stats[4].detach())
+        loss.backward()
+        if args.alex_jepa:
+          torch.nn.utils.clip_grad_norm_(
+            learner.predictor.parameters(), 1.0, error_if_nonfinite=True
+          )
         torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
         optimizer.step()
         losses.append([stats[0].item(), stats[3]])
     model.eval()
+    diagnostics = {}
     (nll, inventory, accuracy), labels = evaluate(validation)
     nll_sum, inventory_sum, accuracy_sum, labels, samples, used, train_sum, train_labels = (
       reduce_sum(
@@ -631,7 +786,7 @@ def train_four_dark(args, replay_source=None):
     )
     replay_report = {}
     if replay_validation is not None:
-      (held_nll, _, held_accuracy), held_labels = evaluate(replay_validation)
+      (held_nll, _, held_accuracy), held_labels = evaluate(replay_validation, "replay_")
       held_nll_sum, held_accuracy_sum, held_labels = reduce_sum(
         [held_nll * held_labels, held_accuracy * held_labels, held_labels]
       )
@@ -650,8 +805,14 @@ def train_four_dark(args, replay_source=None):
       "inventory_nll": float(inventory_sum / labels),
       "accuracy": float(accuracy_sum / labels),
       "ambiguous_labels": int(labels),
+      **diagnostics,
       **replay_report,
     }
+    if args.alex_jepa:
+      total, batches = reduce_sum([torch.stack(jepa_losses).sum().item(), len(jepa_losses)])
+      report.update(
+        alex_jepa=args.alex_jepa, jepa_loss=total / batches, jepa_weight=args.jepa_weight
+      )
     if rank != 0:
       continue
     checkpoint = {
@@ -705,6 +866,15 @@ def four_dark_parser():
   parser.add_argument("--setup", type=Path, help="四席共用的布阵策略或阵型池，默认随机合法阵型")
   parser.add_argument("--validation-setup", type=Path, help="验证专用阵型池")
   parser.add_argument("--initial", type=Path, help="从已有信念权重继续训练，沿用其网络配置")
+  parser.add_argument(
+    "--alex-jepa",
+    nargs="?",
+    const="final",
+    choices=("middle", "final", "residual"),
+    help="Alex_JEPA 跨视角监督，指定冻结行棋网络的目标表征",
+  )
+  parser.add_argument("--jepa-weight", type=float, default=0.25, help="跨视角余弦距离的权重")
+  parser.add_argument("--probe-rank", action="store_true", help="报告验证集未知敌子表征的有效秩")
   parser.add_argument(
     "--warm-start-encoder", action="store_true", help="编码器沿用行棋网络的结构与权重"
   )
@@ -769,6 +939,8 @@ def validate_four_dark(parser, args):
     parser.error("rounds must be nonnegative; other training sizes and lr must be positive")
   if args.initial is not None and args.warm_start_encoder:
     parser.error("--initial already fixes the encoder; drop --warm-start-encoder")
+  if not math.isfinite(args.jepa_weight) or args.jepa_weight <= 0:
+    parser.error("--jepa-weight must be positive and finite")
   if not all(math.isfinite(x) for x in (args.lr, args.lr_half_life, args.min_lr)):
     parser.error("learning-rate settings must be finite")
   if args.lr_half_life < 0 or not 0 <= args.min_lr <= args.lr:

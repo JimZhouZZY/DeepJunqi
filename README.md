@@ -236,6 +236,8 @@ python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/l
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --replays data/replays --replay-reader jgs --replay-share .75 --validation-replays data/replays-holdout --warm-start-encoder --device cuda
 ```
 
+四暗信念训练可选 [Alex_JEPA](docs/four-dark-python-api.md#alex_jepa)，从本席可见的棋面和历史预测敌方视角下的棋子表征。加上 `--alex-jepa` 开启跨视角监督，`--probe-rank` 记录验证集表征的有效秩。搜索仍使用标准信念权重。
+
 ### 对战评估
 
 ```sh

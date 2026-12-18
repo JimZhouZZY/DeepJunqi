@@ -306,3 +306,51 @@ python -m junqi.search --checkpoint PATH
 信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 
 顺时针与逆时针对局都可搜索，逆时针模拟由 `agent.four_dark_batch_policy_inputs` 镜像输入。命令行换边评测逐盘进行，搜索内部按 `batch_size` 分批推理。`information_state` 从头重放，连续跟踪可用 `InformationTrace`。搜索默认把和棋计为 0，训练用的静默与长度罚分单独计算。
+
+#### Alex_JEPA
+
+`belief_train.Alex_JEPA` 为四暗信念模型提供可选的跨视角监督。例如，一枚暗子从后排连续调动到前线，本席可以观察它的路线与交战结果，持子席还知道它的棋种。训练时，学生从本席可见的信息预测冻结行棋网络在持子席视角下为这枚棋子生成的向量，学习其中与身份推断有关的线索。
+
+```mermaid
+flowchart LR
+  view["本席观测与历史"] --> enc["信念编码器"]
+  enc --> piece["75 枚棋子 token"]
+  enc --> dec["自回归解码器"]
+  piece --> dec
+  dec --> ar["棋种交叉熵"]
+  piece --> pred["训练用预测头"]
+  pred --> dist["余弦距离"]
+  enemy["同一时刻的持子席观测"] --> frozen["冻结行棋编码器"]
+  frozen -->|同一枚敌子，停止梯度| dist
+  ar --> loss["联合损失"]
+  dist --> loss
+```
+
+**取帧与对齐**　`search.replay_decisions` 在同一次重放中提供当前裁判和本席信息状态。训练器分别读取两名敌席当时各自可见的棋面，将逆时针局面镜像到统一的顺时针坐标，再按当前格点把棋子映射到持子席视角。学生输入保持不变。预测头读取注入真实棋种前缀之前的棋子 token，无法借用解码器已知的身份标签。
+
+**训练目标**　设 $U$ 为存活、属于敌方且根据本席规则候选仍有多种可能的棋子集合。$z_p$ 是学生的棋子表征，$t_p$ 是对应的教师目标。预测头 $P$ 由两个线性层和中间的 GELU 组成。以 v4 和同宽的行棋模型为例，输入和输出均为 384 维。
+
+$$
+\mathcal L = \mathcal L_{\mathrm{AR}} +
+\frac{\lambda}{\max(1, |U|)}
+\sum_{p\in U}\left[1-\cos\left(P(z_p),\operatorname{stopgrad}(t_p)\right)\right].
+$$
+
+辅助损失只更新预测头和产生棋子表征的上游参数。自回归损失继续训练编码器和解码器。预测头学习率为主干的 10 倍。验证和最佳权重选择沿用原有 NLL。检查点只保存信念网络的模型参数，重新用 `--initial` 启动会重新初始化预测头。相容世界采样和行棋推演流程保持不变。
+
+| 参数 | 行为 |
+| --- | --- |
+| `--alex-jepa` | 默认关闭。单独指定时等同于 `--alex-jepa final`，需要 `--checkpoint` 指向四暗 Ataraxos 行棋权重。 |
+| `--alex-jepa middle` | 取冻结编码器前半段的输出，做无仿射参数的层归一化。8 层模型取第 4 层。 |
+| `--alex-jepa final` | 取冻结编码器最后一层归一化后的格点表征。 |
+| `--alex-jepa residual` | 在持子席观测中遮掉己方尚未公开的棋种及其候选位图，以完整观测与遮蔽观测的末层表征之差为目标。 |
+| `--jepa-weight` | 辅助损失权重 $\lambda$，默认 0.25。 |
+| `--probe-rank` | 独立开启表征诊断，基线与各实验组均可使用。 |
+
+```sh
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --initial runs/ataraxos/belief.pt --alex-jepa final --probe-rank --device cuda --rounds 8 --output runs/ataraxos/alex-jepa.pt
+```
+
+**表征诊断**　验证时按敌席和初始阵位分别减去未知存活敌子的平均表征，消除固定阵位嵌入的直接贡献。以中心化表征的协方差特征值占比 $p_i$ 计算有效秩 $r=\exp(-\sum_i p_i\log p_i)$。自博弈验证记录 `effective_rank` 和 `rank_fraction`，后者为 $r$ 除以表征宽度。真人复盘对应字段带 `replay_` 前缀。
+
+有效秩衡量表征变化分散在多少个方向上。比较时固定验证集和取样方式，同时检查自由采样时未知敌子的身份概率。噪声也能提高有效秩，单凭该指标无法判断棋力或历史推断能力。
