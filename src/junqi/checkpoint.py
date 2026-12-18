@@ -1,4 +1,4 @@
-"""行棋与布阵断点协议，以及完整恢复所需的随机状态。"""
+"""训练数据读写、断点协议与完整恢复所需的随机状态。"""
 
 import json
 import os
@@ -11,7 +11,16 @@ from . import RULESET
 
 CHECKPOINT_VERSION = 1
 SETUP_FORMAT = "junqi-ataraxos-setup-v1"
-_PASS_POLICY_PREFIX = "pass_policy."
+PASS_POLICY_PREFIX = "pass_policy."
+
+
+def replay_paths(source, index=None, split="train", *, suffix=".jgs"):
+  """建库与信念训练按同一索引划分读取棋谱，未指定索引时扫描目录。"""
+  source = Path(source)
+  if index is None:
+    return sorted(source.glob(f"*{suffix}"))
+  names = json.loads(Path(index).read_text(encoding="utf-8"))["splits"][split]
+  return [source / (name if name.endswith(suffix) else f"{name}{suffix}") for name in names]
 
 
 def atomic_write(path, writer, *, binary=False):
@@ -256,7 +265,7 @@ def move_checkpoint_weights(checkpoint):
     not isinstance(pass_policy, dict)
     or not pass_policy
     or any(
-      not isinstance(key, str) or not key.startswith(_PASS_POLICY_PREFIX) or key in base
+      not isinstance(key, str) or not key.startswith(PASS_POLICY_PREFIX) or key in base
       for key in pass_policy
     )
   ):
@@ -303,7 +312,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
       {
         key: value
         for key, value in weights.items()
-        if not key.startswith(("quiet_draw_value.", _PASS_POLICY_PREFIX))
+        if not key.startswith(("quiet_draw_value.", PASS_POLICY_PREFIX))
       }
       if quiet_head is not None or pass_policy is not None
       else weights
@@ -316,7 +325,7 @@ def checkpoint_state(model, optimizer, config, rng, workers, update, plies):
     state["quiet_draw_value"] = quiet_head.state_dict()
   if pass_policy is not None:
     state["pass_policy"] = {
-      key: value for key, value in weights.items() if key.startswith(_PASS_POLICY_PREFIX)
+      key: value for key, value in weights.items() if key.startswith(PASS_POLICY_PREFIX)
     }
   return state
 

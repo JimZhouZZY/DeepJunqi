@@ -110,7 +110,12 @@ def _combat_results():
   return combat_outcomes()
 
 
-def _exchange_values(values):
+def exchange_values(values):
+  """按给定的棋种价值表给出 `[进攻方棋种, 防守方棋种] -> 进攻方的子力净收益`。
+
+  各算法的价值表可以不同，这张换算表是共用的：攻方胜得防守方的价值，同归各减一次，
+  守方胜则攻方白丢自己。防守方的净变化取相反数。
+  """
   outcomes = _combat_results()
   return np.where(
     outcomes == Outcome.ATTACKER_WINS,
@@ -121,7 +126,7 @@ def _exchange_values(values):
 
 @lru_cache(maxsize=1)
 def _capture_payoff():
-  return _exchange_values(_PIECE_VALUE)
+  return exchange_values(_PIECE_VALUE)
 
 
 @lru_cache(maxsize=1)
@@ -317,7 +322,7 @@ class _StrongEvaluator:
     for kind in range(Kind.REGIMENT, Kind.MARSHAL + 1):
       stronger = self.probabilities[enemies, kind : Kind.MARSHAL + 1].sum()
       self.values[kind] += 7.0 / (1.0 + stronger)
-    self.exchange = _exchange_values(self.values)
+    self.exchange = exchange_values(self.values)
     self.positive_exchange = np.maximum(self.exchange, 0)
     self.positive_exchange[:, Kind.FLAG] = 0
     self.survives = (self.outcomes == Outcome.ATTACKER_WINS).astype(np.float64)

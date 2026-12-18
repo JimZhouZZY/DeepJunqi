@@ -6,8 +6,8 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 **四暗军棋**由四人参赛，对面两席为队友。开局时各席只知道自己的布阵，之后可以利用公开战果和司令阵亡后的亮旗信息判断局势。军旗被夺或无棋可走的席位退场，只剩一队在场时该队获胜，两队同时退场判和。连续 70 步无碰撞判和。[四暗规则](docs/four-dark-rules.md) · [JJ 四国军棋](https://www.jj.cn/news/320/20110927135600018503.shtml)
 
-![四暗军棋界面](docs/four-dark-ui.png)
-![双暗军棋界面](docs/two-dark-ui.png)
+![四暗军棋界面](docs/assets/four-dark-ui.png)
+![双暗军棋界面](docs/assets/two-dark-ui.png)
 
 ## 战力
 
@@ -15,7 +15,7 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 下图展示双暗 v12 正式训练的 Elo 随训练更新数的变化。阴影表示逐点近似 95% 区间。
 
-![双暗 v12 战力图](docs/two-dark-elo-by-update.png)
+![双暗 v12 战力图](docs/assets/two-dark-elo-by-update.png)
 
 共列出 309 个 checkpoint，第 16,750 次更新的 Elo 排名第一（1,653.0）。[完整战力表](docs/two-dark-elo.md)
 
@@ -23,11 +23,16 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 下图展示**四暗行棋**模型的 Elo 随累计训练代数的变化。阴影表示各模型 Elo 的 95% 置信区间。
 
-![四暗战力图](docs/elo-by-generation.png)
+![四暗战力图](docs/assets/elo-by-generation.png)
 
-共评测 357 个模型，累计第 9,016 代的 Elo 排名第一（2,207.5）。[完整战力表](docs/four-dark-elo.md)
+图与表出自 2026-12-08 那一轮联赛：357 个模型、1,016,736 盘，第 396 代固定为 1,500 Elo，
+其中累计第 9,016 代排名第一（2,207.5）。[完整战力表](docs/four-dark-elo.md)
 
-布局胜率表记录本轮补赛中各布局的出场次数、胜和负及实战胜率。[布局胜率 CSV](docs/layout-rates.csv)
+训练此后继续到第 18,118 代。最近一轮联赛换了锚点，改以强启发策略为 1,500 Elo，162 个选手
+打了 156,492 盘，覆盖第 396 至 15,444 代，当前最高是第 14,812 代（2,268.5，得分率 0.764）。
+两轮的锚点和样本量都不同，分数不能直接相比。
+
+布局胜率表记录本轮补赛中各布局的出场次数、胜和负及实战胜率。[布局胜率 CSV](docs/assets/layout-rates.csv)
 
 ## 项目架构
 
@@ -58,24 +63,26 @@ flowchart TD
   subgraph tools["展示、数据与实验工具 · utils"]
     elo["elo.py · 联赛、续赛与评分"]
     ui["web.py / assets/web_ui/ · 双暗与四暗共用工作台<br/>web_session.py · 双暗与四暗的对局、实战录入和分析；replay.py · 四暗离线棋谱"]
-    ops["import_layouts.py · 阵型导入<br/>adaptive_eval.py · 冻结对手评测<br/>evaluation/ · 阵型库、里程碑评测、遥测与诊断<br/>monitor.py / titan/ / eit/ · 训练与监控"]
+    data["import_layouts.py / import_replays.py · 阵型与棋谱导入"]
+    positions["build_positions.py · 四暗自博弈起点库"]
+    ops["monitor.py / adaptive_eval.py · 快照评测与对手更新<br/>evaluation/ · 双暗评测与诊断<br/>two_dark_page/ · 训练曲线"]
   end
   subgraph core["策略、对局与训练 · src/junqi"]
     arena["arena.py · 对局与换边评估"]
-    search["search.py · 四暗推理时搜索：相容世界采样、截断模拟与单步策略更新"]
+    search["search.py · 四暗推理时搜索<br/>搜索相容世界 · 搜索行棋决策"]
     joint["joint_train.py · 双暗联合训练"]
-    belief["belief_train.py · 双暗暗子身份预测训练"]
+    belief["belief_train.py · 信念训练：双暗逐子身份预测，四暗自回归阵型预测"]
     rewards["rewards.py · 双暗与四暗的终局收益、和棋罚分及四暗长度扣分"]
     move["move_train.py · 行棋训练与 CPU / CUDA 自博弈采样"]
     setup["setup_train.py · 布阵训练"]
     agent["agent.py · 策略装配、输入适配与权重推理"]
     nets["networks.py · 行棋、布阵与信念网络"]
     heur["heuristics.py · 四暗策略与双暗教师"]
-    ckpt["checkpoint.py · 权重、优化器与断点"]
+    ckpt["checkpoint.py · 训练数据读写与断点"]
     judge["judge.py / 原生接口 · 局面、合法动作与推进"]
     joint --> move & setup & rewards
     move & setup --> rewards
-    belief --> arena & agent & nets & judge
+    belief --> arena & search & agent & nets & judge
     move & setup & arena --> agent
     arena --> search
     search --> agent & judge & move
@@ -84,6 +91,9 @@ flowchart TD
     move & arena --> judge
   end
   elo --> arena
+  positions --> data & ckpt
+  data --> judge & ckpt
+  ui --> data
   ui --> agent & judge
   ops --> arena
 ```
@@ -173,7 +183,7 @@ python -m junqi.joint_train --output-dir runs/two-dark-joint --envs 32 --updates
 信念模型估计每枚存活敌子属于各个棋种的概率。固定已有行棋策略生成自博弈棋谱，以开局布阵中的真实身份作标签。模型从行动方可见的棋面和走子历史学习，在裁判给出的候选棋种中预测身份。只有仍有多个候选的敌子参与训练和验证。
 
 ```sh
-python -m junqi.belief_train --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
+python -m junqi.belief_train --ruleset two-dark-v1 --checkpoint runs/two-dark-joint/latest.pt --output runs/two-dark-joint/belief.pt
 ```
 
 示例使用联合训练权重中的布阵策略生成开局。如果使用单独训练的行棋权重，则加上 `--layout-library runs/two-dark/layouts.npz` 指定阵型来源。验证按整局划分，对照候选棋种等概率猜测的基线，报告负对数似然和身份识别准确率。[信念训练说明](docs/two-dark-handoff.md#固定局面诊断和信念训练)
@@ -224,11 +234,24 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/demo/train -
 python -m junqi.move_train --ruleset four-dark-v1 --architecture ataraxos --output-dir runs/ataraxos --device cuda --envs 16 --updates 8
 ```
 
+四暗 CUDA 自博弈可从真人棋谱中途接管。用 `python -m utils.build_positions --source data/replays/train --output runs/positions.npz` 建库，训练时通过 `--replay-start-library runs/positions.npz` 指定起点库。`--replay-start-fraction` 控制接管对局的比例，默认为 0。裁判重放接管前的棋步，PPO 只采集接管后的决策。
+
 固定行棋权重后，可通过换边对局训练布阵策略。默认使用 Transformer，`--architecture tabular` 可选择表格策略。后续行棋训练通过 `--setup-policy` 读取布阵权重或阵型池。
 
 ```sh
 python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --checkpoint runs/demo/train/latest.pt --pairs 4 --iterations 1
 ```
+
+### 训练：信念
+
+四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型：读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。训练帧可以来自固定策略的自对弈，也可以来自真人棋谱——一局棋里每一席的开局阵型都是现成的标签，两边走同一段取帧，按 `--replay-share` 混进同一批反传，`--replay-reader` 指名谁把棋谱档案读成裁判记录，训练本身不认识任何棋谱格式。每轮重新取一批帧，验证集单独准备，报告负对数似然、按剩余库存猜测的基线和识别准确率；两份验证集地位相同，`--select-on` 指定按哪一份挑最优权重，不给时有真人验证帧就按真人。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。逐个参数见[信念网络](docs/four-dark-python-api.md#信念网络)。
+
+```sh
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
+python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --replays data/replays --replay-reader jgs --replay-share .75 --validation-replays data/replays-holdout --warm-start-encoder --device cuda
+```
+
+四暗信念训练可加 `--alex-jepa`，从本席观测预测敌方视角下的棋子表征。训练方法和诊断指标见 [Alex_JEPA](docs/four-dark-alex-jepa.md)。
 
 ### 对战评估
 
@@ -237,6 +260,17 @@ python -m junqi.arena --ruleset four-dark-v1 --candidate runs/demo/train/latest.
 ```
 
 四对换边共八局，报告胜、和、负及配对置信区间。`--diagnostics` 补充静默和棋局数与最长静默段的中位数。候选和对手均可使用权重路径或内置策略名。
+
+### 推理时搜索
+
+- **搜索相容世界**。固定本席布阵，根据公开走法、交战结果和各席棋种库存，为其余三席的暗子采样可能的身份。默认在规则约束下近似均匀采样；传入 `--belief` 时，由信念网络逐枚采样，缺额再由规则采样补充。裁判用**每份阵型重放棋谱**，只保留逐手公开事件和本席当前观测都吻合的世界。
+- **搜索行棋决策**。落子前，让行棋网络提出的候选走法在同一批相容世界中分别试走，随后各席根据自己的观测续走。模拟到终局时按实际赛果计分，到深度上限时用价值头估分。搜索汇总每个候选的平均得分，结合原策略概率和走法先验选择落子。
+
+```sh
+python -m junqi.search --checkpoint runs/ataraxos/latest.pt --belief runs/ataraxos/belief.pt --device cuda
+```
+
+[搜索可配置参数](docs/four-dark-python-api.md#搜索可配置参数)
 
 ## Elo
 
@@ -269,6 +303,34 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 
 双暗的启发式教师按敌子身份候选估计交换收益，并结合夺旗、护旗与行棋进展选招。它为双暗行棋提供模仿标签，也可作为固定评测对手。[双暗教师与训练](docs/two-dark-warm-start.md)
 
+## 模型权重
+
+训练好的权重发布在 Hugging Face，仓库与本仓库互指：
+**[jimzhouzzy2006/DeepJunqi](https://huggingface.co/jimzhouzzy2006/DeepJunqi)**。
+
+| 文件 | 内容 | 参数量 |
+| --- | --- | ---: |
+| `junqi-policy-gen18118-obs256.pt` | 四暗行棋网络，累计第 18,118 代 | 14,764,419 |
+| `junqi-belief-v4-best.pt` | 四暗信念网络，复盘占比 0.75 | 24,505,743 |
+| `junqi-belief-v3-best.pt` | 上一版信念网络，工作台默认装载 | 24,505,743 |
+
+同一仓库里还有更早一批（第 11,916 代与 v2-best）。权重为 fp32，只含模型与配置，不含优化器
+状态，可直接用于推理与 `--warm-start`，续训要用训练机上的完整断点。加载方式见[工作台与复盘](docs/four-dark-workbench.md)。
+
+```sh
+hf download jimzhouzzy2006/DeepJunqi junqi-policy-gen18118-obs256.pt --local-dir weights
+python -m junqi.arena --ruleset four-dark-v1 \
+  --candidate weights/junqi-policy-gen18118-obs256.pt --opponent greedy --pairs 8 --seed 42
+```
+
+行棋网络由本仓库的 `junqi.move_train` 自博弈训练，并叠加了一项权重约 0.0022 的人类复盘监督。
+复盘语料含他人昵称与私有布阵，不公开；读取复盘的适配层也不在本仓库内，所以公开代码可以复现
+训练算法本身，不能逐位复现这一批权重。
+
+代码按 Apache-2.0 发布，允许商用；Hugging Face 上的权重沿用该仓库既有的 CC BY-NC-SA 4.0，
+**其中的 NC 不是附条件而是禁止商用**，SA 还要求由权重演绎出的模型同样以该许可发布。两份许可
+不同，代码是 Apache-2.0 并不使权重可以商用。要商用得另外取得授权，可在本仓库开 issue 询问。
+
 ## 相关文档
 
 | 范围 | 文档 | 内容 |
@@ -282,7 +344,9 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 双暗 | [模型战力表](docs/two-dark-elo.md) | v12 正式训练的 Elo、名次与胜和负场数 |
 | 四暗 | [规则](docs/four-dark-rules.md) | 棋盘、布阵、战斗、可见信息与终局约定 |
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
+| 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 推理时搜索各参数的取值建议及其实验依据 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
+| 四暗 | [Alex_JEPA](docs/four-dark-alex-jepa.md) | 信念模型的跨视角监督、联合损失与表征诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
 | 四暗 | [基础设施里程碑](docs/four-dark-milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |

@@ -84,6 +84,9 @@ template <typename Function> auto with_actions(py::iterable input, Function &&fu
 
 // 保留越界或同格动作交由引擎分类，避免 canonical 旋转抢先抛出通用错误。
 ActionId rotate_input(ActionId action, int rotation) {
+  if (is_resign_action(action)) {
+    return transform_action(action, rotation);
+  }
   if (action < 0 || action >= kCells * kCells) {
     return action;
   }
@@ -124,8 +127,7 @@ void check_history_limit(std::size_t limit) {
   }
 }
 
-void copy_remaining_inventory(const Game &game, Seat viewer, bool canonical,
-                              std::uint8_t *output) {
+void copy_remaining_inventory(const Game &game, Seat viewer, bool canonical, std::uint8_t *output) {
   const auto &inventory = game.remaining_inventory(viewer);
   for (Seat seat = 0; seat < kSeats; ++seat) {
     const auto owner = canonical ? (seat + viewer) % kSeats : seat;
@@ -450,7 +452,10 @@ py::dict record(const Game &game) {
   std::vector<ActionId> actions;
   actions.reserve(game.history().size());
   for (const auto &event : game.history()) {
-    actions.push_back(event.passed ? kPassAction : action_id(event.move));
+    // 走子之外只有跳过和投降，两者的起终点均为空。
+    actions.push_back(event.move.src != kNoCell ? action_id(event.move)
+                      : event.passed            ? kPassAction
+                                                : resign_action(event.actor));
   }
   py::dict result;
   result["ruleset"] = kRuleset;
@@ -484,6 +489,8 @@ PYBIND11_MODULE(junqi_four_dark, module) {
   module.attr("NO_ACTION") = kNoAction;
   module.attr("PASS_ACTION") = kPassAction;
   module.attr("PASS_LIMIT") = kPassLimit;
+  module.attr("QUIET_LIMIT") = kQuietLimit;
+  module.attr("RESIGN_ACTION") = kResignAction;
   // 保留 junqi 下可序列化的 IntEnum，枚举值直接取自裁判。
   using namespace py::literals;
   const auto int_enum = py::module_::import("enum").attr("IntEnum");
@@ -574,8 +581,8 @@ PYBIND11_MODULE(junqi_four_dark, module) {
         py::gil_scoped_release release;
         const std::span<const std::int16_t, kCells * kCellFeatures> view(cells.data(),
                                                                          kCells * kCellFeatures);
-        position = public_position(view, position_probabilities(view, candidates, remaining),
-                                   previous);
+        position =
+          public_position(view, position_probabilities(view, candidates, remaining), previous);
       }
       py::array_t<double> probabilities({kCells, int(kKindCount)});
       py::array_t<std::int16_t> owners(kCells), kinds(kCells);
@@ -653,7 +660,7 @@ PYBIND11_MODULE(junqi_four_dark, module) {
     "decode_action",
     [](py::handle action) {
       const auto id = exact_integer<ActionId>(action);
-      const auto move = id == kPassAction ? Move{} : decode_action(id);
+      const auto move = id == kPassAction || is_resign_action(id) ? Move{} : decode_action(id);
       return py::make_tuple(visible_cell(move.src), visible_cell(move.dst));
     },
     py::arg("action"));
@@ -809,7 +816,7 @@ PYBIND11_MODULE(junqi_four_dark, module) {
                   exact_boolean(allow_pass, "allow_pass"));
     },
     py::arg("layouts"), py::arg("first") = 0, py::arg("immediate_no_move_elimination") = true,
-    py::kw_only(), py::arg("direction") = 1, py::arg("last_flag_draw") = true,
+    py::kw_only(), py::arg("direction") = 1, py::arg("last_flag_draw") = false,
     py::arg("allow_pass") = false);
   module.def(
     "_reported_game",

@@ -14,7 +14,8 @@ from junqi.agent import setup_geometry
 from junqi.checkpoint import write_json
 
 _JQL_HEADER = b"QQGame JQL File\0"
-_JQL_KINDS = (
+# QQ 的阵型与复盘文件共用棋子编号 2..13。
+QQ_KINDS = (
   Kind.FLAG,
   Kind.MINE,
   Kind.BOMB,
@@ -30,16 +31,23 @@ _JQL_KINDS = (
 )
 
 
-def decode_jql(record):
-  """Keep the original 6×5 QQ deployment orientation after the 20-byte header."""
+def decode_jql(record, *, mirror=False):
+  """读取 20 字节文件头之后的 6×5 QQ 阵型。
+
+  JQL 每行从棋手的左手存到右手，而裁判的布阵格从右手数起。按原格序读入等于把阵型
+  左右翻转：顺时针对局本身就是 QQ 的镜像，下家仍在原来的一侧，训练阵型池沿用这种读
+  法。逆时针对局与 QQ 的座次一致，要传 `mirror=True` 才能摆出与 QQ 相同的阵型。
+  """
   if len(record) != 50 or not record.startswith(_JQL_HEADER):
     raise ValueError("expected a 50-byte QQ Game JQL file")
   grid = np.frombuffer(record[20:], dtype=np.uint8)
+  if mirror:
+    grid = grid.reshape(6, 5)[:, ::-1].reshape(-1)
   occupied = board()["deployment_cells"][0]
   codes = grid[occupied]
   if np.count_nonzero(grid) != LAYOUT_SIZE or np.any((codes < 2) | (codes > 13)):
     raise ValueError("invalid JQL board cells or piece codes")
-  layout = bytes(_JQL_KINDS[code - 2] for code in codes)
+  layout = bytes(QQ_KINDS[code - 2] for code in codes)
   deployment_mask(0, layout)
   return layout
 

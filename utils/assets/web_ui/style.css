@@ -586,6 +586,8 @@ summary {
   border-radius: 7px;
   background: #f7f5ee;
   font-size: 11px;
+  /* 可点选的行是按钮，按钮默认不换行；窄栏里长走法要折行而不是压住战果。 */
+  white-space: normal;
 }
 .history > [aria-current="step"] {
   background: var(--green-pale);

@@ -23,6 +23,8 @@ from junqi import (
   LAYOUT_SIZE,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
+  RESIGN_ACTION,
   RULESET,
   SEATS,
   Game,
@@ -37,8 +39,10 @@ from junqi.agent import (
   softmax,
 )
 from junqi.judge import PIECE_TO_KIND, two_dark
+from junqi.search import InformationTrace, SearchPolicy, information_state
 from utils import PROJECT_ROOT
 from utils.import_layouts import decode_jql
+from utils.import_replays import decode_jgs, scenario_record
 from utils.replay import annotations
 
 _BOARD_FIELDS = ("coordinates", "terrain", "road_edges", "rail_edges")
@@ -46,7 +50,6 @@ _MAX_SESSIONS = 64
 SCENARIO_ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 MODEL_RULESETS = (RULESET, "two-dark-v1")
 _TOP_MOVES = 10
-_QUIET_LIMIT = 70  # four-dark-v1
 _ORANGE_SEAT = 0
 _EXTERNAL_PLAY = callable(judge.reported_move_options)
 
@@ -81,9 +84,9 @@ def _read_quiet_urgency_alpha(data):
 
 
 def _observed_quiet(quiet, alpha):
-  if alpha == 1 or quiet >= _QUIET_LIMIT:
+  if alpha == 1 or quiet >= QUIET_LIMIT:
     return float(quiet)
-  return _QUIET_LIMIT * (1.0 - (1.0 - quiet / _QUIET_LIMIT) ** alpha)
+  return QUIET_LIMIT * (1.0 - (1.0 - quiet / QUIET_LIMIT) ** alpha)
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,15 @@ class Decision:
   order: np.ndarray
   value: list | None
   expected_value: float | None
+  search: dict | None = None
+
+
+# 采样世界按四国军棋的规则重放，与本项目新局的默认规则一致。
+_EXTERNAL_RULES = {
+  "immediate_no_move_elimination": True,
+  "last_flag_draw": False,
+  "allow_pass": True,
+}
 
 
 @dataclass(frozen=True)
@@ -235,9 +247,15 @@ class Scenario:
     )
     expected = metadata.get("expected_actions", [])
     action_limit = PASS_ACTION + int(allow_pass)
-    for name, moves in (("actions", actions), ("expected_actions", expected)):
+    # 棋谱可以记录投降；参考走法只能是轮到该席时的合法动作。
+    for name, moves, limit in (
+      ("actions", actions, RESIGN_ACTION + SEATS),
+      ("expected_actions", expected, action_limit),
+    ):
       if not isinstance(moves, list) or any(
-        type(action) is not int or not 0 <= action < action_limit for action in moves
+        type(action) is not int
+        or not (0 <= action < action_limit or RESIGN_ACTION <= action < limit)
+        for action in moves
       ):
         raise ValueError(f"scenario {scenario_id} {name} must contain absolute move IDs")
     details["expected_actions"] = expected
@@ -269,11 +287,15 @@ class Scenario:
 
 
 def load_scenarios(paths):
+  """读取裁判棋谱 JSON，或直接读取外部对局的复盘文件。"""
   scenarios = []
   for path in paths:
     try:
-      data = json.loads(path.read_text(encoding="utf-8"))
-      records = data if isinstance(data, list) else [data]
+      if path.suffix.lower() == ".jgs":
+        records = [scenario_record(decode_jgs(path.read_bytes()), path.stem)]
+      else:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        records = data if isinstance(data, list) else [data]
       scenarios.extend(Scenario.from_record(record) for record in records)
     except (TypeError, ValueError, OverflowError) as error:
       raise ValueError(f"{path}: {error}") from error
@@ -450,9 +472,13 @@ class FourDarkSession:
     if self.decision is not None:
       return self.decision
     value = expected_value = None
+    # 搜索策略先由其行棋网络给出分布与价值，再在同一局面上做搜索更新。
+    searcher = policy if isinstance(policy, SearchPolicy) else None
     view, model_actions, actions = four_dark_policy_inputs(
       self.game, getattr(policy, "history_length", 0)
     )
+    if searcher is not None:
+      policy = searcher.policy
     if self.quiet_urgency_alpha != 1:
       phase = view["global"].astype(np.float32)
       phase[3] = _observed_quiet(int(phase[3]), self.quiet_urgency_alpha)
@@ -474,7 +500,55 @@ class FourDarkSession:
     self.decision = Decision(
       actions, probabilities, sampling_probabilities, order, value, expected_value
     )
+    if searcher is not None:
+      self.decision = self._searched(searcher, self.decision, view, model_actions, logits)
     return self.decision
+
+  def _information_state(self, view, model_actions, actions):
+    """整理当前行棋席位的信息状态；实战录入只能给出录入席自己的。"""
+    if self.reported_opening is None:
+      trace_state = information_state(self.game, 0)
+      return replace(
+        trace_state, observation=view, model_actions=model_actions, step_actions=actions
+      )
+    opening = self.reported_opening
+    if self.game.turn != opening.seat:
+      raise ValueError("搜索只能分析录入席自己的回合")
+    trace = InformationTrace(
+      opening.seat, opening.layout, opening.first, opening.direction, _EXTERNAL_RULES
+    )
+    game = opening.start()
+    for move in self.reports:
+      if isinstance(move, ResignReport):
+        raise ValueError("投降无法在采样世界中重放")
+      trace.before(game)
+      move.apply(game)
+      trace.after(game, PASS_ACTION if isinstance(move, PassReport) else move.action)
+    return trace.state(game, view, model_actions, actions)
+
+  def _searched(self, searcher, decision, view, model_actions, logits):
+    """在网络分布上叠加一次搜索更新；无法搜索时保留网络分布并说明原因。"""
+    try:
+      state = self._information_state(view, model_actions, decision.actions)
+      probabilities, record = searcher.distribution(state, self.rng, root_logits=logits)
+    except (ValueError, RuntimeError) as error:
+      return replace(decision, search={"searched": False, "reason": str(error)})
+    summary = {
+      key: record[key]
+      for key in ("searched", "candidates", "worlds", "rollouts", "seconds", "changed")
+      if key in record
+    }
+    if record.get("worlds") == 0:
+      summary["reason"] = "没有抽到与已知信息相容的局面"
+    # 概率相同的走法沿用网络的先后次序。
+    order = np.lexsort((np.arange(len(probabilities)), -decision.probabilities, -probabilities))
+    return replace(
+      decision,
+      probabilities=probabilities,
+      sampling_probabilities=probabilities,
+      order=order,
+      search=summary,
+    )
 
   def analysis(self, policy, *, recorded_action=None, expected_actions=()):
     decision = self.predict(policy)
@@ -489,6 +563,7 @@ class FourDarkSession:
       "quiet_urgency_alpha": self.quiet_urgency_alpha,
       "value": decision.value,
       "expected_value": decision.expected_value,
+      "search": decision.search,
       "moves": [
         {
           "action": transform_action(int(decision.actions[index]), game.turn),
@@ -1188,11 +1263,16 @@ class TwoDarkSession:
       for position, value in ((source, destination_value), (destination, source_value)):
         if abs(int(value)) == 1 and position // 5 not in mine_rows:
           raise ValueError(f"雷只能布置在己方最后两排，当前目标是第 {position // 5 + 1} 排")
-      if self.my_side == two_dark.RED:
-        self.red_setup = updated
-      else:
-        self.black_setup = updated
-      self.environment.reset(self.red_setup, self.black_setup)
+      red, black = (
+        (updated, self.black_setup) if self.my_side == two_dark.RED else (self.red_setup, updated)
+      )
+      # 裁判认可后才换掉阵型；被拒的交换不留下半改的布阵，页面收到的是可读的提示。
+      try:
+        self.environment.reset(red, black)
+      except RuntimeError as error:
+        self.environment.reset(self.red_setup, self.black_setup)
+        raise ValueError("交换后的阵型不合布阵规则") from error
+      self.red_setup, self.black_setup = red, black
       self.board = list(self.environment.perfect_state())
       self.moved = [False] * two_dark.CELLS
       self.known_engineer = [False] * two_dark.CELLS
@@ -1535,9 +1615,18 @@ class TwoDarkLiveSession(TwoDarkSession):
 
 class Workbench:
   def __init__(
-    self, models, setup=None, layout_label="随机合法布阵", scenarios=(), *, device="cpu", threads=4
+    self,
+    models,
+    setup=None,
+    layout_label="随机合法布阵",
+    scenarios=(),
+    *,
+    device="cpu",
+    threads=4,
+    precision="fp32",
   ):
     self.device = device
+    self.precision = precision
     self.threads = threads
     self.two_policies = {}
     self.manual_game = None
@@ -1572,8 +1661,11 @@ class Workbench:
       ],
     }
 
-  def add_model(self, ruleset, name, source, coordinate_format=None):
-    """命令行与文件选择器共用加载入口；完整校验通过后才发布模型。"""
+  def add_model(self, ruleset, name, source, coordinate_format=None, *, search=None):
+    """命令行与文件选择器共用加载入口；完整校验通过后才发布模型。
+
+    `search` 给出 `SearchPolicy` 的参数时，四暗权重以带搜索的策略发布。
+    """
     if ruleset not in MODEL_RULESETS or not name.strip():
       raise RequestError("请选择玩法和模型文件。")
     try:
@@ -1581,7 +1673,7 @@ class Workbench:
 
       torch.set_num_threads(self.threads)
       if ruleset == RULESET:
-        policy = CheckpointPolicy(source, self.device)
+        policy = CheckpointPolicy(source, self.device, precision=self.precision)
         required = [
           key
           for key in ("piece_support", "capture_counts")
@@ -1589,6 +1681,8 @@ class Workbench:
         ]
         if required and set(required).difference(Game().observe(history_limit=0)):
           raise ValueError("当前裁判缺少模型所需的观测字段，请重新构建。")
+        if search is not None:
+          policy = SearchPolicy(policy, **search)
       else:
         policy = TwoDarkPolicy.load(source, coordinate_format)
     except Exception as error:
@@ -1692,11 +1786,37 @@ class Workbench:
       return {"layout": self.opening_layout(np.random.default_rng(), seat).tolist()}
     encoded = data["jql"]
     if not isinstance(encoded, str):
-      raise RequestError("请选择有效的 QQ 军棋 JQL 阵型文件。")
+      raise RequestError("请选择有效的阵型文件。")
+    direction = data.get("direction", -1)
+    if direction not in (-1, 1):
+      raise RequestError("请选择有效的行棋顺序。")
     try:
-      return {"layout": list(decode_jql(b64decode(encoded, validate=True)))}
+      # 逆时针对局按棋手的左右手摆放阵型；顺时针对局是它的镜像。
+      layout = decode_jql(b64decode(encoded, validate=True), mirror=direction == -1)
+      return {"layout": list(layout)}
     except ValueError as error:
       raise RequestError("JQL 格式或布阵无效，请检查棋子数量和位置。") from error
+
+  def import_replay(self, data):
+    """把上传的复盘加入「局面复盘」，同一份复盘重复上传时沿用已有条目。"""
+    name, encoded = data.get("name"), data.get("jgs")
+    if not isinstance(name, str) or not name.strip() or len(name) > 255:
+      raise RequestError("请选择外部对局的复盘文件。")
+    if not isinstance(encoded, str):
+      raise RequestError("请选择外部对局的复盘文件。")
+    try:
+      replay = decode_jgs(b64decode(encoded, validate=True))
+    except ValueError as error:
+      raise RequestError("无法读取这份 JGS 复盘，目前只支持四人对局。") from error
+    try:
+      scenario = Scenario.from_record(scenario_record(replay, Path(name).stem))
+    except ValueError as error:
+      raise RequestError(f"复盘与裁判规则不一致：{error}") from error
+    summary = {key: scenario.metadata[key] for key in ("id", "title", "category", "target_ply")}
+    if summary["id"] not in self.scenarios:
+      self.scenarios[summary["id"]] = scenario
+      self.config["scenarios"].append(summary)
+    return summary
 
   def scenario(self, scenario_id):
     scenario = self.scenarios.get(scenario_id)
@@ -1737,6 +1857,9 @@ class Workbench:
       quiet_urgency_alpha=alpha,
     )
     recorded = scenario.actions[ply] if ply < len(scenario.actions) else None
+    if recorded is not None and recorded >= RESIGN_ACTION:
+      # 投降不在候选走法里，没有可比较的概率和名次。
+      recorded = None
     expected = (
       scenario.metadata["expected_actions"] if ply == scenario.metadata["target_ply"] else ()
     )
@@ -1824,28 +1947,93 @@ class Workbench:
     return session.state()
 
   def get(self, game_id):
-    session = self.sessions.get(game_id)
+    session = self.sessions.pop(game_id, None)
     if session is None:
       raise RequestError("找不到这盘棋，请开始新对局。", HTTPStatus.NOT_FOUND)
+    # 会话满额时淘汰最久没用的一盘。每次刷新布局都会新建会话，不能按创建先后挤掉正在下的棋。
+    self.sessions[game_id] = session
     return session
 
-  def update(self, game_id, operation, data):
-    if operation == "restart":
-      return self.create({**data, "mode": "live", "opening_id": game_id})
+  def analysis(self, game_id, data):
+    """分析一个局面，供并发的 HTTP 请求调用。
+
+    回看和旁观分析在局面副本上计算，期间不占会话锁，搜索再慢也不会挡住落子。
+    """
+    with self.lock:
+      compute, detached = self._analysis_job(game_id, data)
+      if not detached:
+        return compute()
+    return compute()
+
+  def _analysis_job(self, game_id, data):
+    """取出一次分析所需的局面与策略，调用方须持有会话锁。
+
+    返回计算函数，以及它是否只读取独立的局面副本。轮到模型行棋的当前局面与出招共用
+    一份缓存，页面显示的候选就是模型实际出招的依据，须在锁内算完；其余分析在副本上进行。
+    """
     session = self.get(game_id)
     game = session.game
     ply = data.get("ply")
     if type(ply) is not int:
       raise RequestError("步数必须是整数。")
-    if operation == "analysis" and 0 <= ply < game.ply:
+    revisited = 0 <= ply < game.ply
+    if revisited:
       # 只在回看缺少分析时重放到所选步，保持实战裁判和出招缓存独立。
+      reports = session.reports[:ply]
       if session.reported_opening:
-        game = session._replay_reports(session.reports[:ply])
+        game = session._replay_reports(reports)
       else:
         record = judge.record(game)
         record["actions"] = record["actions"][:ply]
         game = judge.replay(**record)
-      session = replace(session, game=game, decision=None)
+      session = replace(session, game=game, reports=reports)
+    if ply != game.ply:
+      raise RequestError("局面已经更新，请刷新后重试。", HTTPStatus.CONFLICT)
+    if session.done:
+      raise RequestError("本局已结束。", HTTPStatus.CONFLICT)
+    external = session.mode == "external"
+    human_turn = session.human_turn()
+    if session.mode == "human" and not human_turn:
+      raise RequestError("仅在自己的回合显示分析。", HTTPStatus.FORBIDDEN)
+    if external and game.turn != session.seat:
+      raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
+
+    # 真人席和录入席没有自己的出招策略，分析模型由页面指定，可以中途更换。
+    observed = session.mode == "live" and human_turn
+    observer = data.get("model") if observed or external else None
+    if observed and observer is None:
+      unavailable = {"available": False, "seat": game.turn, "moves": [], "value": None}
+      return (lambda: unavailable), True
+    if observer is None:
+      policy = self.policies[session.teams[game.turn % len(session.teams)]]
+    elif isinstance(observer, str) and observer in self.policies:
+      policy = self.policies[observer]
+    else:
+      raise RequestError("找不到分析模型。")
+    if not (revisited or observed or external):
+      return (lambda: session.analysis(policy)), False
+
+    if not revisited:
+      # 真人与录入席可以不等分析就落子，这里另取一份局面，不与实战裁判共用。
+      reports = list(session.reports)
+      if session.reported_opening:
+        game = session._replay_reports(reports)
+      else:
+        game = judge.replay(**judge.record(game))
+      session = replace(session, game=game, reports=reports)
+    detached = replace(session, decision=None, rng=np.random.default_rng())
+    return (lambda: detached.analysis(policy)), True
+
+  def update(self, game_id, operation, data):
+    if operation == "restart":
+      return self.create({**data, "mode": "live", "opening_id": game_id})
+    if operation == "analysis":
+      return self._analysis_job(game_id, data)[0]()
+    session = self.get(game_id)
+    game = session.game
+    ply = data.get("ply")
+    if type(ply) is not int:
+      raise RequestError("步数必须是整数。")
     if ply != game.ply:
       raise RequestError("局面已经更新，请刷新后重试。", HTTPStatus.CONFLICT)
     external = session.mode == "external"
@@ -1942,18 +2130,7 @@ class Workbench:
       raise RequestError("请在棋盘上选择走法。", HTTPStatus.CONFLICT)
     if operation == "advance" and human_turn:
       raise RequestError("当前轮到你行棋。", HTTPStatus.CONFLICT)
-    if operation == "analysis" and session.mode == "human" and not human_turn:
-      raise RequestError("仅在自己的回合显示分析。", HTTPStatus.FORBIDDEN)
-    if operation == "analysis" and external and game.turn != session.seat:
-      raise RequestError("手动录入只为你自己的席位提供建议。", HTTPStatus.FORBIDDEN)
 
-    if operation == "analysis" and session.mode == "live" and human_turn:
-      observer = data.get("model")
-      if observer is not None:
-        if not isinstance(observer, str) or observer not in self.policies:
-          raise RequestError("找不到分析模型。")
-        return replace(session, decision=None).analysis(self.policies[observer])
-      return {"available": False, "seat": game.turn, "moves": [], "value": None}
     policy = self.policies[session.teams[game.turn % len(session.teams)]]
     if operation == "advance":
       decision = session.predict(policy)
@@ -1964,4 +2141,4 @@ class Workbench:
       )
       session.step(int(decision.actions[index]), canonical=True)
       return session.state()
-    return session.analysis(policy)
+    raise RequestError("找不到操作。", HTTPStatus.NOT_FOUND)

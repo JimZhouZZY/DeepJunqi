@@ -7,8 +7,8 @@
 namespace {
 
 __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
-                           const unsigned char *layouts, const unsigned char *first, int count,
-                           bool allow_pass) {
+                           const unsigned char *layouts, const unsigned char *first,
+                           const signed char *direction, int count, bool allow_pass) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= count)
     return;
@@ -16,6 +16,8 @@ __global__ void initialize(DeviceGame *games, const DeviceBoard *topology,
   const DeviceBoard &board = *topology;
   // The host zero-initializes the state allocation before the first launch.
   game.first = first[index];
+  // 开局要先定方向，下面的 settle_turn 已经按它找下一席。
+  game.direction = direction ? direction[index] : 1;
   game.winner = -1;
   game.allow_pass = allow_pass;
   for (int cell = 0; cell < cells; ++cell) {
@@ -63,7 +65,8 @@ extern "C" int junqi_cuda_history_capacity() {
 extern "C" int junqi_cuda_initialize(DeviceGame *games, const DeviceBoard *topology,
                                      const unsigned char *layouts, const unsigned char *first,
                                      int count, cudaStream_t stream) {
-  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, count, false);
+  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, nullptr, count,
+                                                   false);
   return cudaGetLastError();
 }
 
@@ -71,7 +74,19 @@ extern "C" int junqi_cuda_initialize_with_pass(DeviceGame *games, const DeviceBo
                                                const unsigned char *layouts,
                                                const unsigned char *first, int count,
                                                cudaStream_t stream) {
-  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, count, true);
+  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, nullptr, count,
+                                                   true);
+  return cudaGetLastError();
+}
+
+// 逐局指定轮转方向的入口；旧的两个入口等价于这里传全 +1。
+extern "C" int junqi_cuda_initialize_directed(DeviceGame *games, const DeviceBoard *topology,
+                                              const unsigned char *layouts,
+                                              const unsigned char *first,
+                                              const signed char *direction, int count,
+                                              int allow_pass, cudaStream_t stream) {
+  initialize<<<(count + 63) / 64, 64, 0, stream>>>(games, topology, layouts, first, direction, count,
+                                                   allow_pass != 0);
   return cudaGetLastError();
 }
 

@@ -62,7 +62,7 @@ python -m utils.evaluation.probe_two_dark capture \
   --checkpoint "$REFERENCE_PT" --bank runs/two-dark/probe.pt
 python -m utils.evaluation.probe_two_dark measure \
   --checkpoint runs/two-dark/latest.pt --bank runs/two-dark/probe.pt
-python -m junqi.belief_train --checkpoint runs/two-dark/latest.pt \
+python -m junqi.belief_train --ruleset two-dark-v1 --checkpoint runs/two-dark/latest.pt \
   --output runs/two-dark/belief.pt
 ```
 

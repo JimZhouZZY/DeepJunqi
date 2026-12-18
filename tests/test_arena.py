@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from junqi import CELLS, NO_ACTION, Batch, Kind, Outcome, Terrain, board, judge
+from junqi import CELLS, NO_ACTION, QUIET_LIMIT, Batch, Kind, Outcome, Terrain, board, judge
 from junqi.agent import make_policy
 from junqi.agent import select_rows as _select_rows
 from junqi.arena import (
@@ -177,7 +177,7 @@ class EvaluationTests(unittest.TestCase):
     self.assertEqual(set(diagnostics), {"quiet_limit_draws", "median_max_quiet_plies"})
     self.assertGreater(diagnostics["quiet_limit_draws"], 0)
     self.assertLessEqual(diagnostics["quiet_limit_draws"], repeated["draws"])
-    self.assertEqual(diagnostics["median_max_quiet_plies"], 70)
+    self.assertEqual(diagnostics["median_max_quiet_plies"], QUIET_LIMIT)
     del result["wall_seconds"], repeated["wall_seconds"]
     self.assertEqual(result, repeated)
 

@@ -402,3 +402,26 @@ class JunqiTests(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class CudaDirectionTests(unittest.TestCase):
+  """设备裁判的方向参数在上传前就该把取值问题挡掉，不依赖有没有 CUDA。"""
+
+  def test_rejects_directions_outside_the_two_rotations(self):
+    for value in (0, 2, -2, 1.0, [1, 0]):
+      with self.assertRaises(ValueError):
+        judge._batch_direction(value, False)
+
+  def test_two_dark_keeps_its_single_rotation(self):
+    self.assertIsNone(judge._batch_direction(1, True))
+    with self.assertRaises(ValueError):
+      judge._batch_direction(-1, True)
+
+  def test_clockwise_stays_on_the_original_entry_point(self):
+    self.assertIsNone(judge._batch_direction(1, False))
+    self.assertIsNone(judge._batch_direction([1, 1], False))
+
+  def test_counterclockwise_becomes_a_signed_byte_array(self):
+    mixed = judge._batch_direction([1, -1], False)
+    self.assertEqual(mixed.dtype, np.int8)
+    self.assertEqual(mixed.tolist(), [1, -1])

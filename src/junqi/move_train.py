@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from dataclasses import asdict, dataclass, fields
+from functools import cached_property, lru_cache
 from itertools import count
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from . import (
   NO_ACTION,
   PASS_ACTION,
   PASS_LIMIT,
+  QUIET_LIMIT,
   SEATS,
   Batch,
   judge,
@@ -32,6 +34,7 @@ from .agent import (
   make_move_network,
   make_policy,
   masked_action_logits,
+  mirror_four_dark_openings,
   pad_legal,
   restore_two_dark_move_weights,
   sample_actions,
@@ -60,8 +63,6 @@ from .checkpoint import (
 from .heuristics import HEURISTICS, HiddenMacV7Teacher
 from .judge import CudaBatch
 from .networks import DEFAULT_ATARAXOS_HISTORY, AtaraxosMoveNet, _AtaraxosQuietDrawNet
-
-QUIET_LIMIT = 70
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,13 @@ class Config:
   quiet_draw_penalty_basis: str = "collisions"
   max_plies: int = 0
   length_penalty_start: int = 500
+  length_penalty: float = 0.0
+  terminal_material: float = 0.0
+  headquarters_material: float = 1.0
+  replay_start_library: str = ""
+  replay_start_fraction: float = 0.0
+  opening_plies: int = 0
+  opening_weight: float = 1.0
   allow_pass: bool = False
 
   @property
@@ -110,6 +118,19 @@ class Config:
 
 class TimeBudgetReached(Exception):
   """The current complete-game update did not fit the requested time budget."""
+
+
+def visible_device_index(local_rank):
+  """本地序号落在哪张卡上。卡比 rank 少时按可见卡数取模，几个 rank 共用一张。
+
+  集群上同事要用卡时，把 CUDA_VISIBLE_DEVICES 收窄就能接着跑：rank 数不动，
+  world_size 不动，断点照常精确恢复；每个 rank 的 envs 也不动，所以每轮的局数
+  和代数轴的含义都不受影响，只是慢，并且每张卡要吃下多个 rank 的显存。
+  """
+  count = torch.cuda.device_count()
+  if count <= 0:
+    raise ValueError("CUDA requested but no device is visible")
+  return local_rank % count
 
 
 class Workers:
@@ -124,7 +145,7 @@ class Workers:
       if not torch.cuda.is_available():
         raise ValueError("CUDA requested but not available")
       if self.size > 1:
-        self.device = torch.device("cuda", self.local_rank)
+        self.device = torch.device("cuda", visible_device_index(self.local_rank))
       torch.cuda.set_device(self.device.index if self.device.index is not None else 0)
 
   def reduce(self, values, op, dtype=torch.float64):
@@ -143,8 +164,14 @@ class Workers:
 
   # 每个 rank 采集自己的完整对局，仅优化时同步梯度。
   def initialize(self):
-    if self.size > 1:
-      dist.init_process_group(backend="nccl" if self.device.type == "cuda" else "gloo")
+    if self.size <= 1:
+      return
+    # NCCL 不许两个 rank 落在同一张卡上（"Duplicate GPU detected"），所以卡被收窄、
+    # 几个 rank 共用一张时改走 gloo。梯度同步会经过主机内存，但这里一次更新的时间
+    # 由自对弈采集主导，换来的是 world_size 不变、断点照常精确恢复。
+    shared = self.device.type == "cuda" and self.size > torch.cuda.device_count()
+    backend = "gloo" if shared or self.device.type != "cuda" else "nccl"
+    dist.init_process_group(backend=backend)
 
   def close(self):
     if self.size > 1:
@@ -168,6 +195,7 @@ class Rollout:
     logprobs,
     behavior=None,
     outcome_probs=None,
+    material=None,
   ):
     self.chunks.append(
       (
@@ -180,12 +208,13 @@ class Rollout:
         logprobs,
         behavior,
         outcome_probs,
+        material,
       )
     )
 
   # 终局后拼接轨迹，为已经淘汰的席位也保留本队最终回报。
   def finish(self, absolute_winner, quiet_draw_fraction=None, *, finish_plies=None, config=None):
-    obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes = zip(
+    obs, ids, lengths, environments, seats, indices, logprobs, behavior, outcomes, material = zip(
       *self.chunks
     )
     self.obs = {key: np.concatenate([chunk[key] for chunk in obs]) for key in obs[0]}
@@ -196,12 +225,19 @@ class Rollout:
     self.behavior = np.concatenate(behavior) if behavior[0] is not None else None
     env, seat = np.concatenate(environments), np.concatenate(seats)
     self.targets = rewards.four_dark_outcomes(absolute_winner[env], seat)
+    # 这一席决策时两队的子力差，按本席所属队计正负；采样器各席轮到时各记一次。
+    self.material = np.concatenate(material) if material[0] is not None else None
     self.outcome_probs = np.concatenate(outcomes) if outcomes[0] is not None else None
     if self.outcome_probs is not None:
       self.trajectories = env * SEATS + seat
       self.frame_lengths = [len(frame) for frame in environments]
     if quiet_draw_fraction is not None:
-      self.quiet_draw_fraction = quiet_draw_fraction[env]
+      # 按队计分时每席扣的是对家还剩多少，所以取与本席相反的那一列。
+      self.quiet_draw_fraction = (
+        quiet_draw_fraction[env]
+        if quiet_draw_fraction.ndim == 1
+        else quiet_draw_fraction[env, 1 - seat % 2]
+      )
       self.quiet_draw_prediction = self.outcome_probs[:, 3].copy()
       self.outcome_probs = self.outcome_probs[:, :3].copy()
     if config is not None and config.max_plies:
@@ -212,19 +248,28 @@ class Rollout:
         plies=finish_plies[env],
         length_penalty_start=config.length_penalty_start,
         max_plies=config.max_plies,
+        length_penalty=config.length_penalty,
       )
     self.chunks.clear()
 
   def __len__(self):
     return len(self.indices)
 
-  def inputs(self, rows, device):
+  def inputs(self, rows, device, spans=None):
+    """`spans` 分开记主机取数和搬运等待：前者不随 GPU 变快而缩短，后者会。"""
+    mark = time.perf_counter()
     selected = subset_observation(self.obs, rows)
+    ids, offsets = subset_legal(self.ids, self.offsets, rows)
+    packed = pad_legal(ids, offsets)
+    if spans is not None:
+      spans["gather_host"] += time.perf_counter() - mark
+      mark = time.perf_counter()
     obs = tensor_observation(selected, device)
     if "quiet_draw_cap" in selected:
       obs["quiet_draw_cap"] = torch.from_numpy(selected["quiet_draw_cap"]).to(device)
-    ids, offsets = subset_legal(self.ids, self.offsets, rows)
-    legal = torch.from_numpy(pad_legal(ids, offsets)).to(device)
+    legal = torch.from_numpy(packed).to(device)
+    if spans is not None:
+      spans["copy_wait"] += time.perf_counter() - mark
     return obs, legal
 
 
@@ -254,6 +299,13 @@ class RolloutProfile:
         "batch_step",
         "record",
         "other",
+        # 以下是 CUDA 采样器的分段；"wait" 是主机阻塞等 GPU 的时间，约等于 GPU 忙的时间，
+        # 其余各段是主机在忙而 GPU 闲着。
+        "read",
+        "wait",
+        "gather",
+        "infer",
+        "transfer",
       ),
       0.0,
     )
@@ -362,7 +414,7 @@ def training_forward(model, observation, legal, config, **kwargs):
 
 
 def _quiet_draw_mask(state):
-  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为 70，也属于退场和棋。
+  # 退场胜负先于静默结算。两队同时出局时，即使计数恰为上限，也属于退场和棋。
   return (
     (state[:, 4] != 0)
     & (state[:, 5] < 0)
@@ -398,13 +450,62 @@ def _rollout_predictions(model, inputs, legal, config):
 
 
 def _penalty_cap(config, cells, collisions):
+  owner = cells[:, :, 1]
   if config.quiet_draw_penalty_basis == "remaining-pieces":
-    count = (cells[:, :, 1] >= 0).sum(axis=1)
+    count = (owner >= 0).sum(axis=1)
+  elif config.quiet_draw_penalty_basis == "opponent-pieces":
+    # canonical 观测把行动席转到 0，对家因此恒为 1 和 3。棋子归属是公开信息，
+    # 所以这个上界用的全是该席看得见的东西，辅助头预测它不会凭空多出方差。
+    count = ((owner == 1) | (owner == 3)).sum(axis=1)
   else:
     count = rewards.four_dark_collision_deficit(collisions, config.quiet_draw_collision_limit)
   return rewards.four_dark_quiet_fraction(
     count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
   )
+
+
+def _update_seat_worth(seat_worth, environments, acting, cells, headquarters_material=1.0):
+  """记下行动席此刻的子力，并把已经没有棋子的席位清零。
+
+  canonical 观测把行动席转到 0，归属栏 k 对应绝对席位 (行动席 + k) % SEATS。棋种只有本席的
+  是明的，所以每席在轮到自己时各记一次，四席凑齐才是两队的全貌；一席退场后棋子全部离盘，
+  它的子力要随之归零，否则本队会一直拿着这笔虚账。
+
+  headquarters_material 转交给子力表：大本营是单向的，走进去的子再也出不来，记零就是在那
+  一手当场把它划掉。本席的棋种在本席观测里全是明的，无论它落在谁家的大本营，所以八格一并扣。
+  """
+  seat_worth[environments, acting] = rewards.four_dark_seat_worth(
+    cells[:, :, 2], headquarters_material
+  )
+
+  owner = cells[:, :, 1]
+  for offset in range(1, SEATS):
+    gone = ~(owner == offset).any(axis=1)
+    if gone.any():
+      seat_worth[environments[gone], (acting[gone] + offset) % SEATS] = 0.0
+
+
+def _team_material(seat_worth, environments, acting):
+  """两队子力差，按行动席所属队计正负。"""
+  mine = seat_worth[environments, acting] + seat_worth[environments, (acting + 2) % SEATS]
+  theirs = (
+    seat_worth[environments, (acting + 1) % SEATS] + seat_worth[environments, (acting + 3) % SEATS]
+  )
+  return (mine - theirs).astype(np.float32)
+
+
+def _terminal_team_pieces(owner, state, first):
+  """终局两队各剩多少子，按绝对队别排成两列。
+
+  canonical 观测把行动席转到 0，同队是 0 和 2、对家是 1 和 3；旋转保奇偶，所以只要
+  知道终局行动席属于哪一队，就能把这两半对回绝对队别。
+  """
+  acting = (first - state[:, 11]) % SEATS
+  rows = np.arange(len(state))
+  pieces = np.empty((len(state), 2), dtype=np.int64)
+  pieces[rows, acting % 2] = ((owner == 0) | (owner == 2)).sum(axis=1)
+  pieces[rows, 1 - acting % 2] = ((owner == 1) | (owner == 3)).sum(axis=1)
+  return pieces
 
 
 def _finish_collection(rollout, config, state, first, plies, collisions, pieces, remaining):
@@ -433,12 +534,18 @@ def _finish_collection(rollout, config, state, first, plies, collisions, pieces,
     fraction = rewards.four_dark_quiet_fraction(
       count.astype(np.float32), config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
     )
-    quiet_fraction = fraction * quiet if config.quiet_draw_penalty else np.zeros_like(fraction)
+    # 对方余子口径下 fraction 每局两列，一队一个；其余口径两队同罚，仍是一列。
+    quiet_fraction = (
+      fraction * (quiet if fraction.ndim == 1 else quiet[:, None])
+      if config.quiet_draw_penalty
+      else np.zeros_like(fraction)
+    )
+    penalized = quiet_fraction if quiet_fraction.ndim == 1 else quiet_fraction.any(axis=1)
     stats.update(
       collisions=int(collisions.sum()),
       quiet_draws=int(quiet.sum()),
       zero_collision_quiet_draws=int(np.count_nonzero(quiet & (collisions == 0))),
-      penalized_quiet_draws=int(np.count_nonzero(quiet_fraction)),
+      penalized_quiet_draws=int(np.count_nonzero(penalized)),
     )
 
   rollout.finish(winner, quiet_fraction, finish_plies=state[:, 2], config=config)
@@ -461,7 +568,7 @@ class _Frame:
   outcomes: torch.Tensor
 
 
-def _transfer_frames(frames, rollout, first):
+def _transfer_frames(frames, rollout, first, seat_worth=None, headquarters_material=1.0):
   # 各帧独立保存当步张量，裁判可复用观测缓冲；积满一批后再传回主机。
   observation = {
     key: torch.cat([frame.observation[key] for frame in frames]).cpu().numpy()
@@ -488,7 +595,24 @@ def _transfer_frames(frames, rollout, first):
   behavior = None
   if frames[0].behavior is not None:
     behavior = torch.cat([frame.behavior.flatten() for frame in frames]).cpu().numpy()[valid]
-  rollout.add(observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes)
+
+  material = None
+  if seat_worth is not None:
+    # 子力按时间顺序累积，所以要逐帧推进；帧内每局至多一次决策，帧内无先后之分。
+    material = np.empty(len(environment), dtype=np.float32)
+    start = 0
+    for frame in frames:
+      rows = slice(start, start + len(frame.environment))
+      acting = seats[rows]
+      _update_seat_worth(
+        seat_worth, environment[rows], acting, observation["cells"][rows], headquarters_material
+      )
+      material[rows] = _team_material(seat_worth, environment[rows], acting)
+      start += len(frame.environment)
+
+  rollout.add(
+    observation, ids, offsets, environment, seats, indices, logprobs, behavior, outcomes, material
+  )
   frames.clear()
 
 
@@ -503,13 +627,108 @@ def _check_cuda_setup(config, setup):
     raise ValueError("CUDA judge requires human setups and pure Ataraxos self-play")
 
 
-def collect_gpu(model, config, rng, device, deadline, setup):
+class MidgameLibrary:
+  """人类复盘按局存：布阵、首席、方向，外加整段着法和可切到第几手。
+
+  切点在建批时现抽，不在建库时定死。相邻切点共用同一段前缀，所以一局一条就覆盖了这一局
+  窗内的每一个切点——三万多局换来四百多万个起手局面，而把每个切点各存一份要上 GB。
+  """
+
+  def __init__(self, path):
+    self.path = path
+    with np.load(path) as data:
+      self.layouts = data["layouts"]
+      self.first = data["first"]
+      self.direction = data["direction"]
+      # 设备采样器吃的是行动席视角的着法。绝对着法只有核对时才用，每个 rank 一份要三十多
+      # 兆，所以放着不读，要的时候再去取。
+      self.canonical = data["canonical"]
+      self.limit = data["limit"]
+      self.low, self.high = (int(bound) for bound in data["window"])
+    if not len(self.limit):
+      raise ValueError(f"empty midgame library: {path}")
+    if self.direction.shape != self.limit.shape or not np.isin(self.direction, (-1, 1)).all():
+      raise ValueError(f"expected one direction (+1 or -1) per game: {path}")
+    if (self.limit <= self.low).any():
+      raise ValueError(f"midgame library holds games with no cut point: {path}")
+
+  @cached_property
+  def prefix(self):
+    """绝对着法，给 CPU 裁判核对用；训练这条路不碰它。"""
+    with np.load(self.path) as data:
+      return data["prefix"]
+
+  def __len__(self):
+    return len(self.limit)
+
+  def cut_points(self):
+    """窗内一共有多少个起手局面。"""
+    return int((self.limit - self.low).sum())
+
+  def draw(self, rng, count):
+    """抽 count 局，每局再抽一个切点；返回局号与切到第几手。
+
+    先抽局再抽切点，于是每局等权。按切点均匀会偏向长局，那是另一种口径，这里不取：
+    长局本来就少，给它们加权等于让残局挤掉中局。
+    """
+    picks = rng.integers(len(self), size=count)
+    spread = self.limit[picks] - self.low
+    return picks, self.low + (rng.random(count) * spread).astype(np.int32)
+
+
+@lru_cache(maxsize=2)
+def _load_midgame(path):
+  return MidgameLibrary(path)
+
+
+def load_midgame_library(config):
+  """按配置取中局库；占比为零或没给路径就返回 None，整条路径回到原样。"""
+  if not config.replay_start_fraction or not config.replay_start_library:
+    return None
+  if not 0.0 < config.replay_start_fraction <= 1.0:
+    raise ValueError("replay start fraction must fall in (0, 1]")
+  return _load_midgame(config.replay_start_library)
+
+
+def midgame_openings(library, rows, picks, layouts, first):
+  """只替换抽中的开局，返回与顺时针裁判和模型共用的行动席视角前缀。"""
+  layouts[rows] = library.layouts[picks]
+  first[rows] = library.first[picks]
+  prefixes = library.canonical[picks]
+  reverse = library.direction[picks] == -1
+  if reverse.any():
+    selected = rows[reverse]
+    layouts[selected], first[selected], prefixes[reverse] = mirror_four_dark_openings(
+      layouts[selected], first[selected], prefixes[reverse]
+    )
+  return prefixes
+
+
+def midgame_seat_worth(batch, headquarters_material):
+  """按当前盘面给四席各记一次子力：每席的棋种只在它自己的观测里是明的。"""
+  worth = np.empty((batch.size, SEATS), dtype=np.float32)
+  for seat in range(SEATS):
+    observed, _, _ = batch.read(viewer=seat)
+    kinds = observed["cells"][:, :, 2].cpu().numpy()
+    worth[:, seat] = rewards.four_dark_seat_worth(kinds, headquarters_material)
+  return worth
+
+
+def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   _check_cuda_setup(config, setup)
   # 与 CPU 采样器按相同顺序消耗阵型和对手分配的随机数。
   rng.integers(2**63, dtype=np.int64)
   layouts = setup.sample_layouts(rng, config.envs)
   assign_opponents(config, rng)
   first = np.arange(config.envs) % SEATS
+  # 一部分局从人类复盘的中局开打；随机数在这里一次抽完，不打断后面的顺序。
+  midgame = load_midgame_library(config)
+  if midgame is not None:
+    count = round(config.envs * config.replay_start_fraction)
+    rows = rng.choice(config.envs, count, replace=False)
+    picks, cuts = midgame.draw(rng, count)
+    prefixes = midgame_openings(midgame, rows, picks, layouts, first)
+
   batch = CudaBatch(
     layouts,
     first,
@@ -518,21 +737,39 @@ def collect_gpu(model, config, rng, device, deadline, setup):
     library=config.cuda_judge_library,
     allow_pass=config.allow_pass,
   )
+  if midgame is not None:
+    batch.replay_at(rows, prefixes, cuts)
+
   rollout = Rollout()
   moves = torch.empty(config.envs, dtype=torch.int32, device=device)
   collisions = torch.zeros_like(moves) if config.reward_penalty_scale else None
   frames = []
   frame_lengths = []
   pending_rows = 0
+  # 各席在轮到自己时刷新自己的子力；开局满员，中局开打则按当下盘面先数一遍。
+  seat_worth = None
+  if config.terminal_material:
+    seat_worth = np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    if midgame is not None:
+      seat_worth[rows] = midgame_seat_worth(batch, config.headquarters_material)[rows]
   model.eval()
 
   with torch.inference_mode():
     while True:
       check_deadline(deadline)
+      tick = time.perf_counter()
       observed, legal, counts = batch.read()
       if config.use_capture_counts and "capture_counts" not in observed:
         raise RuntimeError("Ataraxos training requires the rebuilt CUDA judge with capture_counts")
-      metadata = torch.stack((counts, observed["global"][:, 4])).cpu().numpy()
+      pending = torch.stack((counts, observed["global"][:, 4]))
+      if profile is not None:
+        profile.stages["read"] += time.perf_counter() - tick
+        tick = time.perf_counter()
+      # 这一步阻塞主机直到裁判与上一手的推理都算完，所以它就是 GPU 忙的那段。
+      metadata = pending.cpu().numpy()
+      if profile is not None:
+        profile.stages["wait"] += time.perf_counter() - tick
+        tick = time.perf_counter()
       # 完整对局批量从第 0 步同步推进，未结束的对局同一步达到上限。
       active = np.flatnonzero(metadata[1] == 0)
       if not len(active):
@@ -549,6 +786,9 @@ def collect_gpu(model, config, rng, device, deadline, setup):
       if collisions is not None:
         hits = collisions[active_gpu] if config.quiet_draw_penalty_basis == "collisions" else None
         inputs["quiet_draw_cap"] = _penalty_cap(config, inputs["cells"], hits)
+      if profile is not None:
+        profile.stages["gather"] += time.perf_counter() - tick
+        tick = time.perf_counter()
       logits, outcome_logits, quiet = _rollout_predictions(model, inputs, legal_gpu, config)
       behavior = F.log_softmax(logits, dim=1) if config.target_kl > 0 else None
       selected, indices, logprobs = sample_actions(logits, legal_gpu, logprobs=behavior)
@@ -564,14 +804,20 @@ def collect_gpu(model, config, rng, device, deadline, setup):
           collision &= selected != PASS_ACTION
         collisions.index_add_(0, active_gpu, collision.to(torch.int32))
       batch.step(moves)
+      if profile is not None:
+        profile.stages["infer"] += time.perf_counter() - tick
+        profile.active_ticks[len(active)] += 1
+        tick = time.perf_counter()
       frames.append(
         _Frame(inputs, legal_gpu, lengths, active, indices, logprobs, behavior, outcomes)
       )
       frame_lengths.append(len(active))
       pending_rows += len(active)
       if pending_rows >= _TRANSFER_ROWS:
-        _transfer_frames(frames, rollout, first)
+        _transfer_frames(frames, rollout, first, seat_worth, config.headquarters_material)
         pending_rows = 0
+      if profile is not None:
+        profile.stages["transfer"] += time.perf_counter() - tick
       if config.max_plies and len(frame_lengths) == config.max_plies:
         # 读取第 max_plies 手之后的局面，用于记录棋盘与终局诊断。
         observed, _, _ = batch.read()
@@ -579,13 +825,15 @@ def collect_gpu(model, config, rng, device, deadline, setup):
 
     batch.check()
     if frames:
-      _transfer_frames(frames, rollout, first)
+      _transfer_frames(frames, rollout, first, seat_worth, config.headquarters_material)
     state = observed["global"].cpu().numpy()
     pieces = None
     if collisions is not None:
       collisions = collisions.cpu().numpy()
       if config.quiet_draw_penalty_basis == "remaining-pieces":
         pieces = (observed["cells"][:, :, 1] >= 0).sum(1).cpu().numpy()
+      elif config.quiet_draw_penalty_basis == "opponent-pieces":
+        pieces = _terminal_team_pieces(observed["cells"][:, :, 1].cpu().numpy(), state, first)
     remaining = observed["pass_remaining"].cpu().numpy() if config.allow_pass else None
 
   stats, _, _ = _finish_collection(
@@ -611,7 +859,10 @@ def collect(
 ):
   """Freeze one policy for one batch of complete games, with no mid-episode resets."""
   if config.cuda_judge_library:
-    return collect_gpu(model, config, rng, device, deadline, setup)
+    return collect_gpu(model, config, rng, device, deadline, setup, profile)
+  # 中局开打只接在设备采样器上；这里宁可拦住，也不要把它当没配置过。
+  if load_midgame_library(config) is not None:
+    raise ValueError("replay starts require the CUDA sampler")
 
   opponent = opponent if opponent is not None else make_policy(config.opponent, device=device)
   if imitation and teacher is None:
@@ -634,7 +885,13 @@ def collect(
   rollout = Rollout()
   collisions = np.zeros(config.envs, dtype=np.int32) if config.reward_penalty_scale else None
   environments = np.arange(config.envs)
-  use_remaining_pieces = config.quiet_draw_penalty_basis == "remaining-pieces"
+  # 开局各席满员，之后每席在轮到自己时把自己的子力刷新一次。
+  seat_worth = (
+    np.full((config.envs, SEATS), rewards.FOUR_DARK_TEAM_WORTH / 2, dtype=np.float32)
+    if config.terminal_material
+    else None
+  )
+  material_basis = config.quiet_draw_penalty_basis in ("remaining-pieces", "opponent-pieces")
   plies = 0
   actions = np.empty(config.envs, dtype=np.int32)
   model.eval()
@@ -667,6 +924,13 @@ def collect(
         obs["quiet_draw_cap"] = _penalty_cap(config, obs["cells"], collisions).astype(np.float32)
       # Canonical observations rotate the acting seat to 0 and rotate the first seat too.
       seats = (first - global_features[:, 11]) % SEATS
+      material = None
+      if seat_worth is not None:
+        acting = np.flatnonzero(active)
+        _update_seat_worth(
+          seat_worth, acting, seats[acting], obs["cells"][acting], config.headquarters_material
+        )
+        material = _team_material(seat_worth, environments, seats)
       learner_rows = np.flatnonzero(active & ((opponent_team != seats % 2) | imitation))
       opponent_rows = np.flatnonzero(active & (opponent_team == seats % 2) & (not imitation))
       if profile is not None:
@@ -772,6 +1036,7 @@ def collect(
           logprobs,
           behavior,
           outcome_probs,
+          None if material is None else material[learner_rows],
         )
         if profile is not None:
           profile.mark("record")
@@ -793,8 +1058,11 @@ def collect(
   if profile is not None:
     profile.mark("other")
   pieces = None
-  if collisions is not None and use_remaining_pieces:
-    pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
+  if collisions is not None and material_basis:
+    if config.quiet_draw_penalty_basis == "opponent-pieces":
+      pieces = _terminal_team_pieces(obs["cells"][:, :, 1], global_features, first)
+    else:
+      pieces = np.count_nonzero(obs["cells"][:, :, 1] >= 0, axis=1)
   stats, winner, capped = _finish_collection(
     rollout,
     config,
@@ -865,13 +1133,20 @@ def estimate_advantages(model, rollout, minibatch, device, workers):
   return (advantages - mean) / max(std, 1e-6)
 
 
-def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
-  """Bootstrap from the next decision of the same seat, or the terminal team outcome."""
+def ataraxos_returns(rollout, quiet_draw_penalty=0.0, terminal_material=0.0):
+  """Bootstrap from the next decision of the same seat, or the terminal team outcome.
+
+  terminal_material 不为零时，每一步再加上这一席从本次决策到下一次决策之间两队子力差的变化。
+  悬着的子被吃发生在对家的回合，正好落在这个区间里，所以账记在把子放上去的那一手上，
+  而不是摊到终局——终局的分要穿过 0.5 的自举衰减，隔几十步就什么都不剩了。
+  """
   value_target = np.eye(3, dtype=np.float32)[rollout.targets.astype(np.intp) + 1]
   size = int(rollout.trajectories.max()) + 1
   next_index = np.full(size, -1, dtype=np.intp)
   predicted = rollout.outcome_probs[:, 2] - rollout.outcome_probs[:, 0]
   scalar_return = rollout.targets.copy()
+  material = getattr(rollout, "material", None) if terminal_material else None
+  material_scale = np.float32(terminal_material / rewards.FOUR_DARK_TEAM_WORTH)
   quiet_target = None
   has_length_penalty = hasattr(rollout, "terminal_returns")
   if quiet_draw_penalty or has_length_penalty:
@@ -902,6 +1177,9 @@ def ataraxos_returns(rollout, quiet_draw_penalty=0.0):
     successor = successor[has_successor]
     value_target[rows] = 0.2 * rollout.outcome_probs[successor] + 0.8 * value_target[successor]
     scalar_return[rows] = 0.5 * (predicted[successor] + scalar_return[successor])
+    if material is not None:
+      # 每一席的最后一次决策没有后继，这一段子力变化就不计；一条轨迹上百次决策里只差这一次。
+      scalar_return[rows] += material_scale * (material[successor] - material[rows])
     if quiet_target is not None:
       forecast = rollout.quiet_draw_prediction[successor].astype(quiet_dtype, copy=False)
       future = quiet_target[successor].astype(quiet_dtype, copy=False)
@@ -966,8 +1244,65 @@ def anneal(initial, final, horizon, update):
   return initial + (final - initial) * min((update - 1) / horizon, 1.0) if horizon else initial
 
 
+def _widen_legal(legal, width):
+  """把合法位补 -1 到指定宽度；补齐位在模型里按 -inf 掩掉，补宽不改变 softmax。"""
+  return legal if legal.shape[1] == width else F.pad(legal, (0, width - legal.shape[1]), value=-1)
+
+
+def _supervision_mean(logprobs, replay_obs, config):
+  """复盘决策的加权平均：开局那几手权重 `opening_weight`，其余为一。
+
+  人类开局高度程式化，所以那一段的每条样本梯度彼此同向、相加；中残局局面各不相同，
+  一批之内互相抵消。实测开局 ‖∇CE‖ 是全池的两到三倍，而它只占一成的决策，所以把
+  权重挪过去就是把监督放到它最有力的地方。
+
+  按权重和归一而不是直接取均值：`opening_weight` 为一时与普通均值逐位相同，λ 的含义
+  也就不随权重改变——调的是监督落在哪里，不是监督的总量。
+  """
+  if not config.opening_plies or config.opening_weight == 1.0:
+    return logprobs.mean()
+  # 手数在观测里，不必让复盘批额外带一列。
+  plies = replay_obs["global"][:, 2]
+  weights = torch.where(
+    plies < config.opening_plies,
+    logprobs.new_tensor(config.opening_weight),
+    logprobs.new_tensor(1.0),
+  )
+  return (weights * logprobs).sum() / weights.sum()
+
+
+def merge_supervision(obs, legal, extra):
+  """把辅助样本拼进同一次前向。DDP 下一次反向只允许一次前向，故不另起一批。"""
+  extra_obs, extra_legal = extra
+  if extra_obs.keys() != obs.keys():
+    missing = sorted(obs.keys() - extra_obs.keys())
+    unexpected = sorted(extra_obs.keys() - obs.keys())
+    raise ValueError(f"supervision observation keys differ: {missing=}, {unexpected=}")
+  for key, value in obs.items():
+    other = extra_obs[key]
+    if value.shape[1:] != other.shape[1:] or value.dtype != other.dtype:
+      # 最常见的原因是复盘的历史长度与断点不符；torch.cat 的报错看不出这一点。
+      raise ValueError(
+        f"supervision observation {key} is {tuple(other.shape[1:])} {other.dtype}, "
+        f"but the rollout gives {tuple(value.shape[1:])} {value.dtype}"
+      )
+  width = max(legal.shape[1], extra_legal.shape[1])
+  merged = {key: torch.cat((value, extra_obs[key])) for key, value in obs.items()}
+  return merged, torch.cat((_widen_legal(legal, width), _widen_legal(extra_legal, width)))
+
+
 def optimize(
-  model, learner, optimizer, rollout, config, rng, workers, update, imitation=False, deadline=None
+  model,
+  learner,
+  optimizer,
+  rollout,
+  config,
+  rng,
+  workers,
+  update,
+  imitation=False,
+  deadline=None,
+  auxiliary=None,
 ):
   device = workers.device
   categorical = config.architecture == "ataraxos"
@@ -978,19 +1313,36 @@ def optimize(
     group["lr"] = lr
   if not imitation:
     if categorical:
-      returns = ataraxos_returns(rollout, config.quiet_draw_penalty)
+      returns = ataraxos_returns(rollout, config.quiet_draw_penalty, config.terminal_material)
       advantages, value_target = returns[:2]
       quiet_target = returns[2] if config.reward_penalty_scale else None
       rows_for_training = ataraxos_training_rows(advantages, config.advantage_quantile, workers)
     else:
       advantages = estimate_advantages(model, rollout, config.minibatch, device, workers)
   (common_samples,) = workers.reduce((len(rows_for_training),), dist.ReduceOp.MIN, torch.int64)
-  stats = {"used_samples": common_samples * workers.size, "lr": lr, "damping": damping}
+  # 每个 rank 都截到最小值，多出来的样本直接丢掉；不记下来就看不出这部分浪费。
+  (peak_samples,) = workers.reduce((len(rows_for_training),), dist.ReduceOp.MAX, torch.int64)
+  (all_samples,) = workers.reduce((len(rows_for_training),), dist.ReduceOp.SUM, torch.int64)
+  replay_weight = 0.0 if auxiliary is None or imitation else auxiliary.weight(update)
+  spans = dict.fromkeys(("gather_host", "copy_wait", "replay", "launch"), 0.0)
+  windows = []
+  batches = 0
+  cuda = device.type == "cuda"
+  stats = {
+    "used_samples": common_samples * workers.size,
+    "peak_rank_samples": peak_samples,
+    "discarded_samples": all_samples - common_samples * workers.size,
+    "lr": lr,
+    "damping": damping,
+    "phase_seconds": spans,
+  }
+  if auxiliary is not None:
+    stats["replay_weight"] = replay_weight
   if not common_samples:
     return {**stats, "skipped_update": True}
   # 各 rank 使用相同样本数和优化批次数，保证 DDP 集合通信顺序一致。
   learner.train()
-  losses = []
+  losses, grad_norms, clip_hits = [], [], []
   for _ in range(config.epochs):
     # A rank with extra games contributes a uniform subset each epoch so
     # every rank executes the same number and size of optimizer batches.
@@ -998,25 +1350,46 @@ def optimize(
     for start in range(0, len(indices), config.minibatch):
       check_deadline(deadline)
       rows = indices[start : start + config.minibatch]
-      obs, legal = rollout.inputs(rows, device)
+      obs, legal = rollout.inputs(rows, device, spans)
+      mark = time.perf_counter()
       actions = torch.from_numpy(rollout.indices[rows]).long().to(device)
+      spans["copy_wait"] += time.perf_counter() - mark
+      replay_legal = replay_chosen = None
+      batch_obs, batch_legal = obs, legal
+      if replay_weight:
+        mark = time.perf_counter()
+        replay_obs, replay_legal, replay_chosen = auxiliary.batch(device, obs.keys())
+        batch_obs, batch_legal = merge_supervision(obs, legal, (replay_obs, replay_legal))
+        spans["replay"] += time.perf_counter() - mark
+      if cuda:
+        windows.append((torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)))
+        windows[-1][0].record()
+      launched = time.perf_counter()
+      split = len(rows)
       if categorical:
         if config.reward_penalty_scale:
           logits, values, quiet_value = training_forward(
-            learner, obs, legal, config, return_quiet_draw_value=True
+            learner, batch_obs, batch_legal, config, return_quiet_draw_value=True
           )
+          quiet_value = quiet_value[:split]
           quiet_loss = F.mse_loss(quiet_value, torch.from_numpy(quiet_target[rows]).to(device))
         else:
-          logits, values = training_forward(learner, obs, legal, config, return_outcome_logits=True)
+          logits, values = training_forward(
+            learner, batch_obs, batch_legal, config, return_outcome_logits=True
+          )
         if imitation:
           target = F.one_hot(torch.from_numpy(rollout.targets[rows]).long().to(device) + 1, 3)
         else:
           target = torch.from_numpy(value_target[rows]).to(device)
-        value_loss = -(target * F.log_softmax(values, dim=1)).sum(dim=1).mean()
+        value_loss = -(target * F.log_softmax(values[:split], dim=1)).sum(dim=1).mean()
       else:
         target = torch.from_numpy(rollout.targets[rows]).to(device)
-        logits, values = training_forward(learner, obs, legal, config)
+        logits, values = training_forward(learner, batch_obs, batch_legal, config)
+        values = values[:split]
         value_loss = F.mse_loss(values, target)
+      # 补齐列的评分是 -inf，截回各自宽度不改变 softmax。
+      replay_logits = None if replay_legal is None else logits[split:, : replay_legal.shape[1]]
+      logits = logits[:split, : legal.shape[1]]
       logprobs = F.log_softmax(logits, dim=-1)
       selected = logprobs.gather(1, actions[:, None]).squeeze(1)
       probs = logprobs.exp()
@@ -1054,12 +1427,24 @@ def optimize(
             legal, probs.dtype, pass_remaining=obs.get("pass_remaining")
           )
           loss = loss + damping * (probs * (finite_logprobs - log_prior)).sum(1).mean()
+      supervision = selected.new_zeros(())
+      if replay_logits is not None:
+        chosen = F.log_softmax(replay_logits, dim=-1).gather(1, replay_chosen[:, None])
+        supervision = -_supervision_mean(chosen.squeeze(1), replay_obs, config)
+        loss = loss + replay_weight * supervision
       if not torch.isfinite(loss):
         raise FloatingPointError("nonfinite loss")
       optimizer.zero_grad(set_to_none=True)
       loss.backward()
-      torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=0.267 if categorical else 1.0)
+      max_norm = 0.267 if categorical else 1.0
+      grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
       optimizer.step()
+      if cuda:
+        windows[-1][1].record()
+      spans["launch"] += time.perf_counter() - launched
+      batches += 1
+      grad_norms.append(grad_norm.detach())
+      clip_hits.append((grad_norm > max_norm).detach().to(grad_norm.dtype))
       losses.append(
         torch.stack(
           (
@@ -1068,18 +1453,40 @@ def optimize(
             entropy.detach(),
             divergence.detach(),
             kl_behavior.detach(),
+            supervision.detach(),
           )
         )
       )
 
-  average = torch.stack(losses).mean(0).cpu().tolist()
+  average = torch.stack(losses).mean(0)
+  average = torch.cat((average, torch.stack(grad_norms).mean()[None]))
+  average = torch.cat((average, torch.stack(clip_hits).mean()[None])).cpu().tolist()
+  # CUDA 事件是异步记的，到这里才读，所以计时本身不往训练里插同步点。
+  if cuda and windows:
+    torch.cuda.synchronize(device)
+    spans["gpu_busy"] = sum(begin.elapsed_time(end) for begin, end in windows) / 1000.0
+  mark = time.perf_counter()
   total = workers.reduce(average, dist.ReduceOp.SUM)
+  # 本 rank 在这里等多久，就是它比最慢的那个 rank 早完多久。
+  spans["collective"] = time.perf_counter() - mark
+  spans["minibatches"] = batches
   metrics = dict(
     zip(
-      ("policy_loss", "value_loss", "entropy", "approx_kl", "behavior_kl"),
+      (
+        "policy_loss",
+        "value_loss",
+        "entropy",
+        "approx_kl",
+        "behavior_kl",
+        "replay_loss",
+        "grad_norm",
+        "clip_rate",
+      ),
       (value / workers.size for value in total),
     )
   )
+  if auxiliary is None:
+    del metrics["replay_loss"]
   return {**metrics, **stats}
 
 
@@ -1103,10 +1510,24 @@ def validate_config(config, args):
     raise ValueError("allow_pass must be a boolean")
   if config.allow_pass and (config.architecture != "ataraxos" or config.imitation_updates):
     raise ValueError("voluntary pass requires Ataraxos PPO without imitation")
-  if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces"):
-    raise ValueError("quiet-draw penalty basis must be collisions or remaining-pieces")
+  if config.quiet_draw_penalty_basis not in ("collisions", "remaining-pieces", "opponent-pieces"):
+    raise ValueError(
+      "quiet-draw penalty basis must be collisions, remaining-pieces or opponent-pieces"
+    )
   if not 0 <= config.quiet_draw_penalty <= 1 or config.quiet_draw_collision_limit < 1:
     raise ValueError("quiet-draw penalty must be in [0, 1] and collision limit must be positive")
+  if config.opening_weight < 1:
+    raise ValueError("opening weight must be at least 1")
+  if config.opening_plies < 0:
+    raise ValueError("opening plies cannot be negative")
+  # 两个旋钮缺一个，加权就悄悄失效；报错比让它静默无效好查。
+  if (config.opening_weight != 1.0) != bool(config.opening_plies):
+    raise ValueError("opening weighting needs both --opening-plies and --opening-weight")
+  if not 0 <= config.length_penalty <= 1:
+    raise ValueError("length penalty must be in [0, 1]")
+  # 不带 --max-plies 时没有斜坡，罚分一次也不会被扣；静默失效的开关比报错更难查。
+  if config.length_penalty and not config.max_plies:
+    raise ValueError("length penalty requires --max-plies")
   if config.quiet_draw_penalty and (config.architecture != "ataraxos" or config.imitation_updates):
     raise ValueError("quiet-draw penalty requires Ataraxos PPO without imitation")
   if config.max_plies and (
@@ -1263,20 +1684,31 @@ def resolved_config(args, saved, warm=None):
   return config
 
 
-def run(args):
+def run(args, auxiliary=None):
+  """`auxiliary` 是个工厂 `(rank, world_size, device) -> provider`，由调用方注入。
+
+  provider 需要 `.weight(update)`、`.batch(device, keys)` 和 `.close()`。`keys` 是本批
+  rollout 观测的键集，由 provider 负责对齐，免得两侧键集不同要等到第一次带监督的更新
+  才发现。传 None 时训练路径与不带监督时逐位一致。
+  """
   workers = Workers(args.device)
   workers.initialize()
+  provider = None
   try:
     output = Path(args.output_dir)
+    if auxiliary is not None:
+      provider = auxiliary(workers.rank, workers.size, workers.device)
     with training_output(
       output, args.resume, fork=getattr(args, "fork_opponent", None) is not None
     ):
-      run_workers(args, workers, output)
+      run_workers(args, workers, output, auxiliary=provider)
   finally:
+    if provider is not None:
+      provider.close()
     workers.close()
 
 
-def run_workers(args, workers, output):
+def run_workers(args, workers, output, auxiliary=None):
   saved = read_checkpoint(args.resume)
   warm_path = getattr(args, "warm_start", None)
   warm = read_checkpoint(warm_path)
@@ -1424,7 +1856,10 @@ def run_workers(args, workers, output):
     before_rollout = (
       rng_state(rng, device) if deadline is not None and update != last_saved else None
     )
-    profile = RolloutProfile(device, config.envs) if profile_start <= index < profile_end else None
+    # CUDA 采样器的分段只是几次 perf_counter，每次更新约零点几毫秒，所以常开；
+    # CPU 采样器会按 mark(synchronize=True) 插同步点，仍然只在指定窗口里开。
+    windowed = profile_start <= index < profile_end
+    profile = RolloutProfile(device, config.envs) if windowed or config.cuda_judge_library else None
     if workers.size > 1:
       # A rank may reach its collection deadline before its peers. Agree
       # collectively before entering DDP backward or checkpoint gathers.
@@ -1456,7 +1891,18 @@ def run_workers(args, workers, output):
       sampled = time.monotonic()
       if profile is not None:
         profile.collective_seconds = sampled - before_collective
-      metrics = optimize(model, learner, optimizer, rollout, config, rng, workers, index, imitation)
+      metrics = optimize(
+        model,
+        learner,
+        optimizer,
+        rollout,
+        config,
+        rng,
+        workers,
+        index,
+        imitation,
+        auxiliary=auxiliary,
+      )
     else:
       try:
         rollout, stats = collect(
@@ -1476,7 +1922,16 @@ def run_workers(args, workers, output):
         # A complete update must be checkpointable even if optimization
         # finishes slightly past the rollout time budget.
         metrics = optimize(
-          model, learner, optimizer, rollout, config, rng, workers, index, imitation
+          model,
+          learner,
+          optimizer,
+          rollout,
+          config,
+          rng,
+          workers,
+          index,
+          imitation,
+          auxiliary=auxiliary,
         )
       except TimeBudgetReached:
         if before_rollout is not None:
@@ -1493,16 +1948,31 @@ def run_workers(args, workers, output):
     )
     if config.max_plies:
       stats.update(max_plies=config.max_plies, length_penalty_start=config.length_penalty_start)
+      if config.length_penalty:
+        stats["length_penalty"] = config.length_penalty
     if config.allow_pass:
       stats["allow_pass"] = True
+    if config.terminal_material:
+      # 口径都记在这一行里，事后翻日志才认得出哪一段跑的是哪套奖励。
+      stats["terminal_material"] = config.terminal_material
+      if config.headquarters_material != 1.0:
+        stats["headquarters_material"] = config.headquarters_material
+    if config.opening_plies and config.opening_weight != 1.0:
+      # 加权之后 replay_loss 是按权重平均的，会比未加权低一截：那是口径变了，不是学会了。
+      stats["opening_plies"] = config.opening_plies
+      stats["opening_weight"] = config.opening_weight
     if config.quiet_draw_penalty:
-      if config.quiet_draw_penalty_basis == "remaining-pieces":
-        quiet_count = stats["quiet_draw_remaining_pieces"]
-      else:
+      basis = config.quiet_draw_penalty_basis
+      if basis == "collisions":
         stats["quiet_draw_collision_limit"] = config.quiet_draw_collision_limit
         quiet_count = stats["quiet_draw_deficit"]
+      else:
+        quiet_count = stats["quiet_draw_remaining_pieces"]
+        # 两种按子力计的口径都记全盘余子。对方余子口径下两队各扣对方的那一半，平均
+        # 下来正好是全盘余子除以开局总数，所以这里一律按剩余棋子口径折算成每队罚分。
+        basis = "remaining-pieces"
       fraction = rewards.four_dark_quiet_fraction(
-        quiet_count, config.quiet_draw_penalty_basis, config.quiet_draw_collision_limit
+        quiet_count, basis, config.quiet_draw_collision_limit
       )
       stats.update(
         quiet_draw_penalty=config.quiet_draw_penalty,
@@ -1676,9 +2146,9 @@ class SegmentConfig:
 
 
 def device_for_rank():
-  local_rank = int(os.environ.get("LOCAL_RANK", 0))
-  torch.cuda.set_device(local_rank)
-  return torch.device("cuda", local_rank)
+  index = visible_device_index(int(os.environ.get("LOCAL_RANK", 0)))
+  torch.cuda.set_device(index)
+  return torch.device("cuda", index)
 
 
 def _load_library(path):

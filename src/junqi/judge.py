@@ -189,6 +189,8 @@ def load_rollout_library(path, prefix):
   elif prefix == "junqi_cuda_":
     optional = {
       "initialize_with_pass": symbols["initialize"],
+      # 逐局方向数组和 allow_pass 排在局数后面，所以签名比旧入口多两项。
+      "initialize_directed": (_I, [_P, _P, _P, _P, _P, _I, _I, _P]),
       "read_with_pass": (_I, [*symbols["read"][1], _P, _P, _P]),
       "read_with_capture_counts": (_I, [*symbols["read"][1], _P]),
       "history_capacity": (_I, []),
@@ -239,6 +241,24 @@ def _batch_openings(layouts, first, dimensions):
   return layouts, first
 
 
+def _batch_direction(direction, two_dark_rules):
+  """把轮转方向规整成逐局的 int8，顺时针返回 None 以便走旧入口。
+
+  两席的 +1 与 -1 是同一种轮转，所以双暗只接受默认值；四暗允许整批一个方向，也允许
+  每局各自一个方向，供同批次重放不同方向的原始棋谱。
+  """
+  values = np.asarray(direction)
+  if (
+    values.ndim > 1
+    or not np.issubdtype(values.dtype, np.integer)
+    or not np.all(np.abs(values) == 1)
+  ):
+    raise ValueError("direction must be +1 or -1, per game or shared")
+  if two_dark_rules and np.any(values < 0):
+    raise ValueError("two-dark seats rotate the same way in both directions")
+  return None if np.all(values > 0) else values.astype(np.int8)
+
+
 class CudaBatch:
   """驻留创建流的批量裁判。read 返回的张量会在下次读取时被覆盖。"""
 
@@ -253,6 +273,7 @@ class CudaBatch:
     library=None,
     ruleset=RULESET,
     allow_pass=False,
+    direction=1,
     repetition_rule="threefold",
     no_combat_limit=two_dark.NO_CAPTURE_LIMIT,
     ply_limit=two_dark.MAX_PLY,
@@ -266,6 +287,7 @@ class CudaBatch:
     if type(allow_pass) is not bool or (two and allow_pass):
       raise ValueError("allow_pass must be a boolean and requires four-dark CUDA")
     self.allow_pass = allow_pass
+    self.direction = _batch_direction(direction, two)
     custom_rules = (repetition_rule, no_combat_limit, ply_limit) != (
       "threefold",
       two_dark.NO_CAPTURE_LIMIT,
@@ -314,6 +336,15 @@ class CudaBatch:
         raise ValueError("allow_pass requires a CUDA judge built with pass support")
     else:
       self._read = count_reader or getattr(self.lib, prefix + "read")
+    # 逆时针要新入口；旧共享库只会顺时针，宁可在这里报错也不要默默转错方向。
+    directed = None
+    if self.direction is not None:
+      if self.direction.ndim and self.direction.shape != (self.size,):
+        raise ValueError("expected one direction per game")
+      self.direction = np.broadcast_to(self.direction, (self.size,)).astype(np.int8)
+      directed = getattr(self.lib, prefix + "initialize_directed", None)
+      if directed is None:
+        raise ValueError("counterclockwise rotation requires a CUDA judge rebuilt with direction")
     self._step = getattr(self.lib, prefix + "step")
 
     board = np.zeros(getattr(self.lib, prefix + "board_size")(), dtype=np.uint8)
@@ -344,16 +375,21 @@ class CudaBatch:
     self.counts = torch.empty(self.size, dtype=torch.int32, device=self.device)
     device_layouts = self._upload(layouts)
     device_first = self._upload(first)
+    device_direction = None if directed is None else self._upload(self.direction, np.int8)
     with torch.cuda.device(self.device):
+      arguments = [
+        self.games.data_ptr(),
+        self.board.data_ptr(),
+        device_layouts.data_ptr(),
+        device_first.data_ptr(),
+      ]
+      if directed is not None:
+        arguments += [device_direction.data_ptr(), self.size, int(allow_pass)]
+      else:
+        arguments.append(self.size)
+
       _check_status(
-        initialize(
-          self.games.data_ptr(),
-          self.board.data_ptr(),
-          device_layouts.data_ptr(),
-          device_first.data_ptr(),
-          self.size,
-          self.stream.cuda_stream,
-        ),
+        (directed or initialize)(*arguments, self.stream.cuda_stream),
         "setup",
       )
       if custom_rules:
@@ -371,10 +407,10 @@ class CudaBatch:
     if two:
       self.check()
 
-  def _upload(self, values):
+  def _upload(self, values, dtype=np.uint8):
     import torch
 
-    return torch.from_numpy(values.astype(np.uint8, order="C")).to(self.device)
+    return torch.from_numpy(values.astype(dtype, order="C")).to(self.device)
 
   def _stream_pointer(self):
     import torch
@@ -428,15 +464,21 @@ class CudaBatch:
       or (self.ruleset == RULESET and not actions.is_contiguous())
     ):
       raise ValueError("expected one int32 CUDA action per environment")
+    self._advance(self.games, actions)
+
+  def _advance(self, games, actions):
+    """推进连续存放的前 len(actions) 局，整批行棋与棋谱重放共用裁判入口。"""
+    import torch
+
     stream = self._stream_pointer()
     # C 接口接收连续的动作编号，双暗也接受从合法走法矩阵中切出的单列。
     actions = actions.contiguous()
     with torch.cuda.device(self.device):
       _check_status(
         self._step(
-          self.games.data_ptr(),
+          games.data_ptr(),
           self.board.data_ptr(),
-          self.size,
+          len(actions),
           actions.data_ptr(),
           self.errors.data_ptr(),
           stream,
@@ -456,16 +498,10 @@ class CudaBatch:
     if errors:
       raise RuntimeError(f"CUDA rollout error {errors}")
 
-  def reset_at(self, indices, layouts, first):
-    """双人分段采样仅替换已结束的对局，保留其余环境的历史。"""
-    import torch
-
-    if self.ruleset != two_dark.RULESET:
-      raise NotImplementedError("partial reset requires the two-dark CUDA backend")
-    stream = self._stream_pointer()
+  def _batch_indices(self, indices):
     indices = np.asarray(indices)
     if indices.ndim == 1 and indices.size == 0:
-      return
+      return indices.astype(np.int64)
     if (
       indices.ndim != 1
       or not np.issubdtype(indices.dtype, np.integer)
@@ -473,7 +509,52 @@ class CudaBatch:
       or np.any(indices < 0)
       or np.any(indices >= self.size)
     ):
-      raise ValueError("reset_at expects distinct valid game indices")
+      raise ValueError("expected distinct valid game indices")
+    return indices
+
+  def replay_at(self, indices, prefixes, lengths):
+    """按各局切点重放行动席视角的棋步，未选中的局保持原样。"""
+    if self.ruleset != RULESET:
+      raise NotImplementedError("prefix replay requires the four-dark CUDA backend")
+    self._stream_pointer()
+    indices = self._batch_indices(indices)
+    prefixes, lengths = np.asarray(prefixes), np.asarray(lengths)
+    if (
+      prefixes.ndim != 2
+      or len(prefixes) != len(indices)
+      or lengths.shape != indices.shape
+      or not np.issubdtype(prefixes.dtype, np.integer)
+      or not np.issubdtype(lengths.dtype, np.integer)
+      or np.any(lengths < 0)
+      or np.any(lengths > prefixes.shape[1])
+    ):
+      raise ValueError("expected one action prefix and valid cut per game")
+
+    # 按切点从长到短临时排紧。每手只推进还没到切点的前几局，活局不能走 NO_ACTION。
+    width = int(lengths.max(initial=0))
+    if not width:
+      return
+    order = np.argsort(lengths)[::-1]
+    rows = self._upload(indices[order], np.int64)
+    states = self.games.view(self.size, -1)
+    games = states.index_select(0, rows)
+    moves = self._upload(prefixes[order, :width].T, np.int32)
+    finished = np.bincount(lengths.astype(np.intp, copy=False)).cumsum()
+    for step in range(width):
+      active = len(indices) - finished[step]
+      self._advance(games, moves[step, :active])
+    states.index_copy_(0, rows, games)
+
+  def reset_at(self, indices, layouts, first):
+    """双人分段采样仅替换已结束的对局，保留其余环境的历史。"""
+    import torch
+
+    if self.ruleset != two_dark.RULESET:
+      raise NotImplementedError("partial reset requires the two-dark CUDA backend")
+    stream = self._stream_pointer()
+    indices = self._batch_indices(indices)
+    if not len(indices):
+      return
     layouts, first = _batch_openings(layouts, first, geometry(self.ruleset))
     if len(layouts) != len(indices):
       raise ValueError("reset_at expects one opening per index")

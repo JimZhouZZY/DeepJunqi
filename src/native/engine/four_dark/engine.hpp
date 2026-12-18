@@ -16,7 +16,8 @@ namespace junqi {
 inline constexpr Seat kNoSeat = 255;
 inline constexpr std::size_t kLayoutSize = 25;
 inline constexpr std::size_t kKindCount = 12;
-inline constexpr unsigned kQuietLimit = 70;
+// 连续第 71 手无碰撞走子后判和；跳过与投降不计数。
+inline constexpr unsigned kQuietLimit = 71;
 inline constexpr std::uint8_t kPassLimit = 5;
 
 enum class Kind : std::uint8_t {
@@ -52,6 +53,12 @@ void constrain_inventory(PieceSupport &support, std::span<const Cell> cells,
 using ActionId = std::int32_t;
 inline constexpr ActionId kNoAction = -1;
 inline constexpr ActionId kPassAction = kCells * kCells;
+// 投降编号为 kResignAction + 席位。它不进入合法动作表，由可信驱动和棋谱重放提交。
+inline constexpr ActionId kResignAction = kPassAction + 1;
+
+constexpr bool is_resign_action(ActionId id) {
+  return id >= kResignAction && id < kResignAction + ActionId{kSeats};
+}
 
 struct Move {
   Cell src{kNoCell};
@@ -60,6 +67,7 @@ struct Move {
 };
 
 ActionId action_id(Move move);
+ActionId resign_action(Seat seat);
 Move decode_action(ActionId id);
 ActionId transform_action(ActionId id, int quarter_turns);
 
@@ -160,14 +168,14 @@ struct ReportedMoveOption {
 class Game {
 public:
   explicit Game(const Layouts &layouts, Seat first = 0, bool immediate_no_move_elimination = true,
-                int direction = 1, bool last_flag_draw = true, bool allow_pass = false);
+                int direction = 1, bool last_flag_draw = false, bool allow_pass = false);
   static Game random(std::uint64_t seed, Seat first = 0, int direction = 1,
                      bool allow_pass = false);
   static Game reported_game(const Layout &layout, Seat viewer, Seat first, int direction,
                             bool allow_pass = false);
   // Judge fixture for an arbitrary position. It has no prior event history.
   static Game from_position(const State &state, bool immediate_no_move_elimination = true,
-                            bool last_flag_draw = true, bool allow_pass = false);
+                            bool last_flag_draw = false, bool allow_pass = false);
 
   [[nodiscard]] Seat turn() const { return state_.turn; }
   [[nodiscard]] bool done() const { return state_.done; }
@@ -233,9 +241,11 @@ private:
   void apply(ActionId action);
   void apply_move(Move move);
   void apply_pass();
+  void apply_resign(Seat seat);
   void consume_pass(Event &event);
   void settle_pieces(const Event &event, Piece attacker, bool reveal_engineer);
   void eliminate(Seat seat, EliminationReason reason, Event &event);
+  void eliminate_blocked_fighters(Seat attacker, Seat defender, Event &event);
   void eliminate_immobile_seats(Event &event);
   void settle_turn(Seat candidate, Event &event);
   [[nodiscard]] Seat next_seat(Seat seat) const;
@@ -257,7 +267,7 @@ private:
   Seat reported_viewer_{kNoSeat};
   int direction_{1};
   bool immediate_no_move_elimination_{true};
-  bool last_flag_draw_{true};
+  bool last_flag_draw_{false};
   bool allow_pass_{};
   std::array<Move, kSeats> move_witnesses_{};
   std::vector<Event> history_;
