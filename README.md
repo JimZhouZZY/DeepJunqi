@@ -15,7 +15,7 @@ DeepJunqi 是一个军棋自博弈 AI 项目，支持双人暗棋和四人组队
 
 下图展示双暗 v12 正式训练的 Elo 随训练更新数的变化。阴影表示逐点近似 95% 区间。
 
-![双暗 v12 战力图](docs/two-dark-elo-by-update.png)
+![双暗 v12 战力图](docs/assets/two-dark-elo-by-update.png)
 
 共列出 309 个 checkpoint，第 16,750 次更新的 Elo 排名第一（1,653.0）。[完整战力表](docs/two-dark-elo.md)
 
