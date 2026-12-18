@@ -245,7 +245,7 @@ def _batch_direction(direction, two_dark_rules):
   """把轮转方向规整成逐局的 int8，顺时针返回 None 以便走旧入口。
 
   两席的 +1 与 -1 是同一种轮转，所以双暗只接受默认值；四暗允许整批一个方向，也允许
-  每局各自一个方向，这样一个批次里能同时放顺时针的自对弈和逆时针的复盘局面。
+  每局各自一个方向，供同批次重放不同方向的原始棋谱。
   """
   values = np.asarray(direction)
   if (
@@ -464,15 +464,21 @@ class CudaBatch:
       or (self.ruleset == RULESET and not actions.is_contiguous())
     ):
       raise ValueError("expected one int32 CUDA action per environment")
+    self._advance(self.games, actions)
+
+  def _advance(self, games, actions):
+    """推进连续存放的前 len(actions) 局，整批行棋与棋谱重放共用裁判入口。"""
+    import torch
+
     stream = self._stream_pointer()
     # C 接口接收连续的动作编号，双暗也接受从合法走法矩阵中切出的单列。
     actions = actions.contiguous()
     with torch.cuda.device(self.device):
       _check_status(
         self._step(
-          self.games.data_ptr(),
+          games.data_ptr(),
           self.board.data_ptr(),
-          self.size,
+          len(actions),
           actions.data_ptr(),
           self.errors.data_ptr(),
           stream,
@@ -492,16 +498,10 @@ class CudaBatch:
     if errors:
       raise RuntimeError(f"CUDA rollout error {errors}")
 
-  def reset_at(self, indices, layouts, first):
-    """双人分段采样仅替换已结束的对局，保留其余环境的历史。"""
-    import torch
-
-    if self.ruleset != two_dark.RULESET:
-      raise NotImplementedError("partial reset requires the two-dark CUDA backend")
-    stream = self._stream_pointer()
+  def _batch_indices(self, indices):
     indices = np.asarray(indices)
     if indices.ndim == 1 and indices.size == 0:
-      return
+      return indices.astype(np.int64)
     if (
       indices.ndim != 1
       or not np.issubdtype(indices.dtype, np.integer)
@@ -509,7 +509,52 @@ class CudaBatch:
       or np.any(indices < 0)
       or np.any(indices >= self.size)
     ):
-      raise ValueError("reset_at expects distinct valid game indices")
+      raise ValueError("expected distinct valid game indices")
+    return indices
+
+  def replay_at(self, indices, prefixes, lengths):
+    """按各局切点重放行动席视角的棋步，未选中的局保持原样。"""
+    if self.ruleset != RULESET:
+      raise NotImplementedError("prefix replay requires the four-dark CUDA backend")
+    self._stream_pointer()
+    indices = self._batch_indices(indices)
+    prefixes, lengths = np.asarray(prefixes), np.asarray(lengths)
+    if (
+      prefixes.ndim != 2
+      or len(prefixes) != len(indices)
+      or lengths.shape != indices.shape
+      or not np.issubdtype(prefixes.dtype, np.integer)
+      or not np.issubdtype(lengths.dtype, np.integer)
+      or np.any(lengths < 0)
+      or np.any(lengths > prefixes.shape[1])
+    ):
+      raise ValueError("expected one action prefix and valid cut per game")
+
+    # 按切点从长到短临时排紧。每手只推进还没到切点的前几局，活局不能走 NO_ACTION。
+    width = int(lengths.max(initial=0))
+    if not width:
+      return
+    order = np.argsort(lengths)[::-1]
+    rows = self._upload(indices[order], np.int64)
+    states = self.games.view(self.size, -1)
+    games = states.index_select(0, rows)
+    moves = self._upload(prefixes[order, :width].T, np.int32)
+    finished = np.bincount(lengths.astype(np.intp, copy=False)).cumsum()
+    for step in range(width):
+      active = len(indices) - finished[step]
+      self._advance(games, moves[step, :active])
+    states.index_copy_(0, rows, games)
+
+  def reset_at(self, indices, layouts, first):
+    """双人分段采样仅替换已结束的对局，保留其余环境的历史。"""
+    import torch
+
+    if self.ruleset != two_dark.RULESET:
+      raise NotImplementedError("partial reset requires the two-dark CUDA backend")
+    stream = self._stream_pointer()
+    indices = self._batch_indices(indices)
+    if not len(indices):
+      return
     layouts, first = _batch_openings(layouts, first, geometry(self.ruleset))
     if len(layouts) != len(indices):
       raise ValueError("reset_at expects one opening per index")

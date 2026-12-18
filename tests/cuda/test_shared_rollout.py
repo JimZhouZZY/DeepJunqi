@@ -142,7 +142,8 @@ def test_four_dark_pass_actions_and_observation_match_cpu(history_limit):
   assert all(game.done for game in games)
   terminal, _, counts = batch.read(viewer=0)
   assert terminal["pass_remaining"][0].tolist() == [1, 0, 0, 0]
-  assert terminal["global"][0, 3].item() == 19
+  # 第一局全程跳过，只增加总手数，静默步数保持为零。
+  assert terminal["global"][0, 2:4].tolist() == [19, 0]
   assert (counts == 0).all()
 
 
@@ -206,13 +207,31 @@ def test_rollout_rejects_access_from_another_cuda_stream(cuda_game):
   batch.check()
 
 
+def test_four_dark_replay_stops_each_game_at_its_own_cut():
+  from check_rollout import GameCase, compare_position, initialize_cases
+
+  library = os.environ.get("JUNQI_FOUR_CUDA_LIBRARY", judge.rollout_library_path())
+  if not torch.cuda.is_available() or not Path(library).is_file():
+    pytest.skip("需要四暗 CUDA 裁判")
+  device = torch.device("cuda", torch.cuda.current_device())
+  args = SimpleNamespace(library=library, history_limit=8, legal_width=640)
+  cases = [GameCase(str(i), judge.random_layouts(11 + i), i) for i in range(4)]
+  batch, games = initialize_cases(args, device, judge.CudaBatch, cases)
+
+  rows, cuts = [3, 0, 2], [3, 17, 0]
+  prefixes = np.full((len(rows), max(cuts)), NO_ACTION, dtype=np.int32)
+  for prefix, row, cut in zip(prefixes, rows, cuts, strict=True):
+    for step in range(cut):
+      prefix[step] = games[row].legal_actions(canonical=True)[0]
+      games[row].step(int(prefix[step]), canonical=True)
+  batch.replay_at(rows, prefixes, cuts)
+  batch.check()
+  compare_position(batch, cases, games, max(cuts), args.history_limit, args.legal_width, device)
+
+
 @pytest.mark.parametrize("direction", [-1, [1, -1]])
 def test_four_dark_counterclockwise_matches_cpu(direction):
-  """逆时针轮转：设备裁判与 CPU 裁判逐手同走，席位顺序和合法着法都要一致。
-
-  参数里一个是整批逆时针，一个是同批混着两种方向——复盘局面接进自对弈时就是后者。
-    设备的读数在当前行动席的视角下，所以 CPU 这边也按 canonical 口径取着法。
-  """
+  """整批逆时针和混合方向的原始棋谱，设备裁判与 CPU 裁判逐手核对轮转和合法着法。"""
   library = os.environ.get("JUNQI_FOUR_CUDA_LIBRARY", judge.rollout_library_path())
   if not torch.cuda.is_available() or not Path(library).is_file():
     pytest.skip("需要四暗 CUDA 裁判")

@@ -102,7 +102,9 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 `Game`, `Batch`, and the four-dark `judge.CudaBatch` accept `allow_pass=True`. With it, `PASS_ACTION == CELLS**2` is a distinct legal action, invariant under rotation and reflection. CPU legal masks gain one slot and enabled CPU replay records carry `allow_pass: true`. A pass uses `-1` for both coordinates in `history`. Use `pass_history` for its actor. The `Game.pass_remaining` property uses absolute seat order, and canonical observations rotate the quota and history actor alongside other seat data.
 
-`judge.CudaBatch` also accepts `direction`, either one value for the batch or one per game, so a single batch can hold clockwise self-play beside counterclockwise replay positions. Clockwise batches keep using the original entry point; counterclockwise needs a CUDA judge rebuilt with `initialize_directed`, and an older shared library raises instead of rotating the wrong way. Two-dark seats rotate the same way in both directions, so it only accepts the default.
+`judge.CudaBatch` accepts a single `direction` or one per game. Replaying a counterclockwise game in its original coordinates requires a CUDA judge with `initialize_directed`. Two-dark accepts only the default direction.
+
+四暗 CUDA 训练从真人中盘接管时，`move_train.midgame_openings` 将逆时针棋谱的布阵、首席和行动席视角的走法前缀一次性镜像到顺时针坐标。起点库保留原方向。`CudaBatch.replay_at(indices, prefixes, lengths)` 按各局指定的手数重放，未选中的环境保持不动。接管后，模型输入与 `agent.four_dark_policy_inputs` 在原棋谱上的结果一致，PPO 只记录接管后的决策。
 
 A pass uses one of the seat's five passes but does not count toward `QUIET_LIMIT` (71), the number of consecutive quiet moves that draws the game. With passes enabled the judge follows the platform no-move rule described in [淘汰、胜负和和棋](four-dark-rules.md#淘汰胜负和和棋). `game.step(RESIGN_ACTION + seat)` retires any living seat on the CPU judge. It is never listed among the legal actions, rotates with the seat under `transform_action`, and is stored in replay records like any other action. `last_flag_draw` now defaults to false everywhere: capturing the last flag wins.
 

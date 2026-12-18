@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import torch
 
-from junqi import PASS_ACTION, RESIGN_ACTION, judge
+from junqi import PASS_ACTION, RESIGN_ACTION, RULESET, judge
+from junqi.agent import four_dark_policy_inputs
 from tests.test_import_replays import encode_jgs, scripted_game
 from utils import build_positions
 from utils.import_replays import read_record
@@ -216,24 +218,65 @@ class TrainerIntegrationTests(BuildTests):
     with self.assertRaises(ValueError):
       self.move_train.load_midgame_library(self.config(replay_start_fraction=1.5))
 
-  def test_only_the_chosen_rows_take_a_midgame_opening(self):
-    envs = 8
-    layouts = np.zeros((envs, 4, 25), dtype=np.uint8)
-    first = np.arange(envs) % 4
-    rows = np.array([1, 5])
-    picks = np.array([0, min(1, len(self.library) - 1)])
-    direction = self.move_train.midgame_openings(self.library, rows, picks, layouts, first)
+  def test_training_matches_inference_after_takeover(self):
+    # 在同一批次混入顺时针开局，重复抽取逆时针棋谱，检验不同切点和库的复用。
+    library = self.library
+    library.direction[0] = 1
+    picks = np.array([1, 0, 1, 1])
+    rows = np.array([4, 1, 3, 0])
+    cuts = np.array([self.low, 1, self.low - 1, 0])
+    first = np.arange(5) % 4
+    layouts = np.stack([judge.random_layouts(i) for i in range(5)])
+    originals = library.canonical.copy()
+    prefixes = self.move_train.midgame_openings(library, rows, picks, layouts, first)
+    np.testing.assert_array_equal(library.canonical, originals)
+    np.testing.assert_array_equal(layouts[2], judge.random_layouts(2))
+    self.assertEqual(first[2], 2)
+    np.testing.assert_array_equal(prefixes[1], originals[0])
 
-    self.assertEqual(direction.tolist().count(-1), (self.library.direction[picks] == -1).sum())
-    for row in range(envs):
-      if row in rows:
-        continue
-      self.assertTrue((layouts[row] == 0).all())
-      self.assertEqual(first[row], row % 4)
-      self.assertEqual(direction[row], 1)
-    for row, pick in zip(rows, picks, strict=True):
-      np.testing.assert_array_equal(layouts[row], self.library.layouts[pick])
-      self.assertEqual(first[row], self.library.first[pick])
+    for row, pick, prefix, cut in zip(rows, picks, prefixes, cuts, strict=True):
+      original = judge.game_from_layouts(
+        library.layouts[pick],
+        first=int(library.first[pick]),
+        direction=int(library.direction[pick]),
+        allow_pass=True,
+      )
+      training = judge.game_from_layouts(layouts[row], first=int(first[row]), allow_pass=True)
+      for action, move in zip(library.prefix[pick, :cut], prefix[:cut], strict=True):
+        original.step(int(action))
+        training.step(int(move), canonical=True)
+
+      # 接管后按相同的模型动作继续走，逐手核对所有观测、合法动作和队伍。
+      for step in range(8):
+        expected, actions, physical = four_dark_policy_inputs(original, 32)
+        actual = training.observe(history_limit=32, canonical=True)
+        for name, value in expected.items():
+          np.testing.assert_array_equal(actual[name], value, err_msg=name)
+        np.testing.assert_array_equal(training.legal_actions(canonical=True), actions)
+        self.assertEqual(training.turn % 2, original.turn % 2)
+        choice = -1 if step == 0 else 0
+        original.step(int(physical[choice]), canonical=True)
+        training.step(int(actions[choice]), canonical=True)
+
+  def test_partial_replay_advances_only_active_games(self):
+    # 用 CPU 张量走实际的批次重排和回填逻辑，只替代底层 CUDA 步进入口。
+    batch = judge.CudaBatch.__new__(judge.CudaBatch)
+    batch.ruleset, batch.device, batch.size = RULESET, torch.device("cpu"), 6
+    batch.games = torch.zeros(6, dtype=torch.int32)
+    batch._stream_pointer = lambda: 0
+
+    def advance(games, actions):
+      self.assertTrue(actions.is_contiguous())
+      self.assertTrue((actions >= 0).all())
+      games[: len(actions), 0] += actions
+
+    batch._advance = advance
+    batch.replay_at([4, 2, 0, 3], [[1, -1], [2, 3], [4, 5], [-1, -1]], [1, 2, 2, 0])
+    self.assertEqual(batch.games.tolist(), [9, 0, 5, 0, 1, 0])
+    with self.assertRaises(ValueError):
+      batch.replay_at([0, 0], [[1], [2]], [1, 1])
+    with self.assertRaises(ValueError):
+      batch.replay_at([0], [[1]], [2])
 
   def test_the_cpu_sampler_refuses_replay_starts(self):
     with self.assertRaises(ValueError):

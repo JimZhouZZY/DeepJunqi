@@ -180,6 +180,15 @@ def _mirror_four_dark_actions(actions, cells):
   return mirrored
 
 
+def mirror_four_dark_openings(layouts, first, canonical):
+  """把逆时针棋谱整体映到模型的顺时针视角，重放后无需逐帧镜像。"""
+  cells, seats, _ = _four_dark_mirror()
+  _, _, slots = setup_geometry()
+  # 东西两席互换，每席的阵型左右翻转。前缀已按各手行动席旋转，只需镜像格点。
+  mirrored = layouts[:, seats[:SEATS], :][:, :, slots]
+  return mirrored, seats[first], _mirror_four_dark_actions(canonical, cells)
+
+
 def four_dark_policy_inputs(game, history_length):
   """返回模型观测、模型合法动作，以及逐项对应的裁判 canonical 动作。"""
   view = game.observe(history_limit=history_length, canonical=True)

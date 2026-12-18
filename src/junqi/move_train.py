@@ -34,6 +34,7 @@ from .agent import (
   make_move_network,
   make_policy,
   masked_action_logits,
+  mirror_four_dark_openings,
   pad_legal,
   restore_two_dark_move_weights,
   sample_actions,
@@ -627,6 +628,8 @@ class MidgameLibrary:
       self.low, self.high = (int(bound) for bound in data["window"])
     if not len(self.limit):
       raise ValueError(f"empty midgame library: {path}")
+    if self.direction.shape != self.limit.shape or not np.isin(self.direction, (-1, 1)).all():
+      raise ValueError(f"expected one direction (+1 or -1) per game: {path}")
     if (self.limit <= self.low).any():
       raise ValueError(f"midgame library holds games with no cut point: {path}")
 
@@ -669,28 +672,17 @@ def load_midgame_library(config):
 
 
 def midgame_openings(library, rows, picks, layouts, first):
-  """把抽中的局摆进这一轮的开局参数，返回逐局方向。
-
-  只改被选中的那几局；其余照旧从阵型池开局，所以方向上顺逆并存。
-  """
-  direction = np.ones(len(layouts), dtype=np.int8)
+  """只替换抽中的开局，返回与顺时针裁判和模型共用的行动席视角前缀。"""
   layouts[rows] = library.layouts[picks]
   first[rows] = library.first[picks]
-  direction[rows] = library.direction[picks]
-  return direction
-
-
-def replay_openings(batch, library, rows, picks, plies, device):
-  """照着前缀把这几局走到切点；不跑网络，也不记帧。
-
-  走完之后局面、历史、候选位和手数计数都是裁判自己推出来的，与原档逐字段相同。着法取
-  库里的 canonical 一列：canonical 观测把行动席转到 0，到了这里已经读不回绝对席位。
-  """
-  for step in range(int(plies.max()) if len(plies) else 0):
-    moves = np.full(batch.size, NO_ACTION, dtype=np.int32)
-    live = plies > step
-    moves[rows[live]] = library.canonical[picks[live], step]
-    batch.step(torch.as_tensor(moves, device=device))
+  prefixes = library.canonical[picks]
+  reverse = library.direction[picks] == -1
+  if reverse.any():
+    selected = rows[reverse]
+    layouts[selected], first[selected], prefixes[reverse] = mirror_four_dark_openings(
+      layouts[selected], first[selected], prefixes[reverse]
+    )
+  return prefixes
 
 
 def midgame_seat_worth(batch, headquarters_material):
@@ -712,13 +704,12 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
   first = np.arange(config.envs) % SEATS
   # 一部分局从人类复盘的中局开打；随机数在这里一次抽完，不打断后面的顺序。
   midgame = load_midgame_library(config)
-  rows = picks = cuts = None
-  direction = 1
   if midgame is not None:
     count = round(config.envs * config.replay_start_fraction)
     rows = rng.choice(config.envs, count, replace=False)
     picks, cuts = midgame.draw(rng, count)
-    direction = midgame_openings(midgame, rows, picks, layouts, first)
+    prefixes = midgame_openings(midgame, rows, picks, layouts, first)
+
   batch = CudaBatch(
     layouts,
     first,
@@ -726,10 +717,10 @@ def collect_gpu(model, config, rng, device, deadline, setup, profile=None):
     device=device,
     library=config.cuda_judge_library,
     allow_pass=config.allow_pass,
-    direction=direction,
   )
   if midgame is not None:
-    replay_openings(batch, midgame, rows, picks, cuts, device)
+    batch.replay_at(rows, prefixes, cuts)
+
   rollout = Rollout()
   moves = torch.empty(config.envs, dtype=torch.int32, device=device)
   collisions = torch.zeros_like(moves) if config.reward_penalty_scale else None
