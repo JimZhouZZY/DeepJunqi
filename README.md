@@ -236,7 +236,7 @@ python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/l
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --replays data/replays --replay-reader jgs --replay-share .75 --validation-replays data/replays-holdout --warm-start-encoder --device cuda
 ```
 
-四暗信念训练可选 [Alex_JEPA](docs/four-dark-python-api.md#alex_jepa)，从本席可见的棋面和历史预测敌方视角下的棋子表征。加上 `--alex-jepa` 开启跨视角监督，`--probe-rank` 记录验证集表征的有效秩。搜索仍使用标准信念权重。
+四暗信念训练可加 `--alex-jepa`，从本席观测预测敌方视角下的棋子表征。训练方法和诊断指标见 [Alex_JEPA](docs/four-dark-alex-JEPA.md)。
 
 ### 对战评估
 
@@ -302,6 +302,7 @@ python -m junqi.move_train --ruleset four-dark-v1 --output-dir runs/strong-teach
 | 四暗 | [模型战力表](docs/four-dark-elo.md) | 各代行棋模型的 Elo、名次与胜和负场数 |
 | 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 推理时搜索各参数的取值建议及其实验依据 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
+| 四暗 | [Alex_JEPA](docs/four-dark-alex-JEPA.md) | 信念模型的跨视角监督、联合损失与表征诊断 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
 | 四暗 | [基础设施里程碑](docs/four-dark-milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |
