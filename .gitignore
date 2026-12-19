@@ -37,3 +37,4 @@ __pycache__/
 /tests/test_eit_watch.py
 /tests/test_eit_launch.py
 /docs/four-dark-replay-supervision.md
+/docs/four-dark-eit-operations.md
