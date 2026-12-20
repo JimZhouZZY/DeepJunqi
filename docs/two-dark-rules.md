@@ -1,8 +1,18 @@
-# 双人暗棋规则与模型接口
+# 双暗规则与模型接口
 
-## 已实现的接口
+## 对局与判和
 
-`two-dark-v1` 使用 12 行 5 列的棋盘，两席各部署 25 枚棋子，按 `起格 × 60 + 终格` 编号走法。夺旗或对方无合法动作可获胜。CPU 裁判先结算胜负；仍在进行的对局依次检查 1000 半回合上限、连续 200 半回合无交战、同一局面第三次出现。四暗的组队、席位淘汰和静默判和另见[四暗规则](four-dark-rules.md)。
+`two-dark-v1` 采用 12 行 5 列棋盘，红黑两席各布置 25 枚棋子。走法编号为 `起格 × 60 + 终格`。夺旗或使对方无合法动作获胜。CPU 裁判先结算胜负，仍未结束时依次检查全局手数、连续无交战手数和重复局面。每手为任一方的一次落子。
+
+| 使用场景 | 全局上限 | 连续无交战 | 重复限制 |
+| --- | ---: | ---: | --- |
+| 原生 CPU 裁判默认值 | 1,000 手 | 200 手 | 同一局面第三次出现判和 |
+| 联合训练默认值 | 1,000 手 | 100 手 | 禁止同一枚棋子在两格往返的第四手 |
+| [v12 联赛（CSV）](assets/two-dark-elo.csv) | 1,000 手 | 100 手 | 两格往返限制 |
+
+两格往返限制会改变合法动作集合。比较权重时还要核对评测采用的规则。参见[联合训练参数](two-dark-training.md#联合训练)、[四暗规则](four-dark-rules.md)。
+
+## 裁判接口
 
 `junqi_two_dark` 提供 CPU 裁判，`perfect_state()` 和 `load_board_state()` 供可信的重放与测试使用。本席通过 `observation(player)` 获得可见棋面，通过 `piece_support(player)` 取得身份候选。双人 CUDA 批量后端输出本席朝向的 `cells`、`history`、`global`、`piece_support`，以及填充后的合法动作和有效数量。CPU 的 14 通道特征平面与 GPU 行棋网络输入各有自己的格式。
 
@@ -15,9 +25,6 @@ board = game.observation(two_dark.RED)
 actions = game.legal_actions(two_dark.RED)
 ```
 
-双人行棋网络保留格点 token、注意力层、合法走法的 query/key 打分和负／和／胜价值头。固定布阵 PPO 支持同席后继的分类 λ 回报、标量 GAE、优势筛选和 EMA。默认先验在合法动作间均匀，可切换为先均匀选可动棋子、再均匀选落点。联合训练同时学习布阵；教师模仿是单独的实验入口。[构建、联合训练与评测](two-dark-handoff.md) · [教师预训练](two-dark-warm-start.md)
-
-
 ## 观测与权重兼容性
 
 | 接口 | 双人实现 |
@@ -29,8 +36,4 @@ actions = game.legal_actions(two_dark.RED)
 | 行棋输入的坐标 | 网络读取观测的两列坐标，按 `(坐标 - 8) / 8` 归一化。手动棋谱适配器提供两列零，归一化后均为 −1。 |
 | 布阵与教师 | 两种玩法共用因果布阵网络。双人布阵的可行前缀、库存、槽位和教师使用的战果表由双人裁判给出，教师权重和评分在 `heuristics.py` 中维护。 |
 
-## 训练入口
-
-`move_train --ruleset two-dark-v1` 使用设备驻留的分段 PPO。教师模仿增加 `imitate` 子命令。`setup_train --ruleset two-dark-v1` 固定行棋策略学习布阵，`joint_train` 在同一批轨迹上更新两者。联合断点还保存布阵回放，恢复时重新生成在途对局。
-
-`arena --ruleset two-dark-v1` 支持随机对手与冻结权重换边；增加 `heuristic` 子命令可评估教师。评测可选择原始权重或 EMA，手动页面读取原始权重。可执行命令见[训练与构建](two-dark-handoff.md)与[模仿及热启动](two-dark-warm-start.md)。
+行棋网络使用格点 token、注意力层和合法走法的 query/key 打分，价值头预测负、和、胜。训练方法与旧权重迁移见[双暗训练](two-dark-training.md)，实战录入见[工作台](workbench.md#双暗手动录入)。

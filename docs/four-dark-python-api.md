@@ -1,6 +1,6 @@
-# Python API
+# 四暗 Python API
 
-`Game(seed=0, first=0)` and `Batch(size, seed=0)` start from valid random deployments. Seeds reproduce starting layouts. Seat IDs 0 through 3 follow the north, east, south, west order. Seats 0 and 2 are one team. Seats 1 and 3 are the other. The batch constructor and full reset cycle the first seat by slot index.
+`Game(seed=0, first=0)` 和 `Batch(size, seed=0)` 从合法随机布阵开始。种子决定初始阵型。席位 0、1、2、3 依次为北、东、南、西，0 与 2 同队，1 与 3 同队。批量创建或全部重置时按槽位轮换先手。
 
 ```python
 import numpy as np
@@ -20,30 +20,30 @@ while True:
   batch.step(actions, canonical=True)
 ```
 
-`step` takes one legal move per live environment and `NO_ACTION` per completed one. Passing an illegal move raises before any environment advances. The fast NumPy input is a contiguous one-dimensional `int32` array. `reset(seed)` replaces all games, and `reset_at(index, seed, first=0)` replaces a single slot. `Game` accepts a single action and exposes `turn`, `ply`, `done`, and `winner`.
+每次 `step` 为在局环境传入一个合法动作，已终局环境填 `NO_ACTION`。出现非法动作时，整批在推进前抛出异常。建议输入一维连续的 `int32` 数组。`reset(seed)` 重置全部对局，`reset_at(index, seed, first=0)` 重置一个槽位。单局 `Game` 接收单个动作，可读取 `turn`、`ply`、`done` 和 `winner`。
 
-## Observations
+## 观测
 
-Each output is owned by Python and survives later calls, resets, and destruction of the game. The default viewer is the current player, or the first player once the game ends. A `Batch` prepends the batch axis to each array.
+CPU 裁判返回的数组由 Python 持有，后续调用、重置或销毁对局都不影响旧数组。默认观察席为当前行棋席，终局后取首席。`Batch` 在各数组最前面增加批次维度。
 
-| Key | Dtype | Per-game shape | Columns |
+| 字段 | 类型 | 单局形状 | 含义或列顺序 |
 | --- | --- | --- | --- |
-| `cells` | `int16` | `(CELLS, 8)` | terrain, owner, own piece kind, public piece kind, has moved, known engineer, x, y |
-| `history` | `int16` | `(history_limit, 10)` | actor, source, destination, outcome, four flag disclosures in seat order, eliminated-seat bitmask, winner |
-| `piece_support` | `uint16` | `(129,)` | possible kinds by cell, with bit `1 << Kind`, or zero for an empty cell |
-| `capture_counts` | `uint8` | `(129,)` | cumulative enemy pieces directly defeated by the piece on each cell, zero for an empty cell |
-| `global` | `int32` | `(12,)` | viewer, turn, ply, quiet plies, done, winner, four alive flags in seat order, unpadded event count, first seat |
-| `remaining_inventory` | `uint8` | `(4, 12)` | CPU-side upper bounds by seat and kind from the viewer's known casualties |
-| `pass_history` | `int8` | `(history_limit,)` | Actor for each pass, or `-1` for a different event or padding. Present with `allow_pass=True`. |
-| `pass_remaining` | `uint8` | `(4,)` | Public remaining passes by seat. Present with `allow_pass=True`. |
+| `cells` | `int16` | `(CELLS, 8)` | 地形、归属、己方棋种、公开棋种、是否移动、已知工兵、横坐标、纵坐标 |
+| `history` | `int16` | `(history_limit, 10)` | 行动席、起点、终点、战果、按席位排列的四个亮旗位置、淘汰位图、胜方 |
+| `piece_support` | `uint16` | `(129,)` | 每格的候选位图，棋种对应 `1 << Kind`，空格为零 |
+| `capture_counts` | `uint8` | `(129,)` | 盘上每枚棋子直接击败的敌子总数，空格为零 |
+| `global` | `int32` | `(12,)` | 观察席、行动席、手数、静默手数、终局标志、胜方、四席在场标志、有效事件数、首席 |
+| `remaining_inventory` | `uint8` | `(4, 12)` | CPU 按观察席已知战损计算的各席各棋种库存上界 |
+| `pass_history` | `int8` | `(history_limit,)` | 跳过的行动席，其余事件和填充为 `-1`。仅在启用跳过时提供 |
+| `pass_remaining` | `uint8` | `(4,)` | 按席位排列的公开剩余额度。仅在启用跳过时提供 |
 
-Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1`. A winner of `-1` means draw when `done` is true. History is oldest to newest with leading `-1` rows when there are too few events. The observation limit is configurable from 0 to `MAX_HISTORY` (256). The judge's full replay retains all moves.
+未知棋种、无归属、未亮旗和无当前行棋席均用 `-1`。仅当 `done` 为真时，`winner=-1` 表示和棋。历史从旧到新排列，前部缺失行填 `-1`，长度可从 0 设到 `MAX_HISTORY`（256）。裁判保留完整重放记录。
 
-`piece_support` records the observing seat's inferred kind candidates, independently of `history_limit`. An allied seat's private ranks are unavailable to the observer. Propagation and inventory handling are described in [身份推断与策略输入](#身份推断与策略输入).
+`piece_support` 独立于历史窗口，保留观察席推断出的候选，不共享对家的私有棋种。详见[身份推断与策略输入](#身份推断与策略输入)。
 
-`board()` returns public topology as coordinates, terrain IDs, undirected road and rail edge lists, deployment cell IDs and the four cell permutations for clockwise quarter turns. Observations and moves use absolute coordinates by default. `canonical=True` on `observe`, `legal_actions`, `legal_mask`, and `step` puts the viewer at north and rotates seat IDs, including the winner parity and eliminated-seat bitmask. Use the same convention for all of those calls in a policy loop.
+`board()` 返回坐标、地形、无向公路和铁路边、布阵格及四种顺时针旋转置换。观测与动作默认使用绝对坐标。给 `observe`、`legal_actions`、`legal_mask` 和 `step` 传入 `canonical=True` 后，观察席旋转到北方，席位编号、胜方队伍和淘汰位图同步变换。同一决策循环中应保持坐标约定一致。
 
-`junqi.agent.four_dark_policy_inputs(game, history_length)` returns the acting seat's model observation, the sorted model action IDs, and their corresponding `step(..., canonical=True)` IDs. For a counterclockwise game, it reflects the canonical board left-to-right so a clockwise-trained policy receives the same turn order convention.
+`junqi.agent.four_dark_policy_inputs(game, history_length)` 返回行棋席的模型观测、排序后的模型动作编号和对应的 `step(..., canonical=True)` 动作编号。逆时针对局还会左右镜像规范棋盘，让模型沿用训练时的顺时针顺序。
 
 策略可通过以下接口取得局面资料与规则查询结果，动作评分与选招由 Python 策略完成：
 
@@ -94,23 +94,23 @@ Unknown piece kinds, absent owners, missing flags, and unavailable turns use `-1
 
 从头训练 Ataraxos 默认启用累计击败数。旧 Ataraxos 权重仍读取原有通道。以旧权重启动需要累计击败数的新训练时，使用 `--warm-start PATH --capture-counts`。新投影从零开始，初始评分与旧模型一致，随后参与训练。完整断点恢复沿用检查点保存的网络配置。
 
-## Actions
+## 动作与布阵
 
-`action_id(src, dst)` packs a move as `src * CELLS + dst`. `decode_action` returns `(src, dst)`. `transform_action` rotates an ID by an integer number of clockwise quarter turns. Encoding a move supplies an ID for a pair of cells. Query the current game to check legality.
+`action_id(src, dst)` 按 `src * CELLS + dst` 编码移动。`decode_action` 返回 `(src, dst)`。`transform_action` 按指定的顺时针四分之一圈数旋转动作。得到编号后仍需向当前对局查询合法性。
 
-`Game.legal_actions()` returns a sorted `int32` vector. `Batch.legal_actions()` returns sorted IDs per game packed into one `int32` vector plus `int64` offsets of length `len(batch) + 1`. For game `i` the IDs are `ids[offsets[i]:offsets[i+1]]`. `legal_mask()` provides the equivalent dense boolean mask of length `CELLS**2` per game.
+`Game.legal_actions()` 返回升序 `int32` 向量。`Batch.legal_actions()` 将每局排好序的动作拼成 `int32` 向量，另返回长度为 `len(batch) + 1` 的 `int64` 偏移表。第 `i` 局的动作是 `ids[offsets[i]:offsets[i+1]]`。`legal_mask()` 返回等价的稠密布尔掩码，默认每局长度为 `CELLS**2`。
 
-`Game`, `Batch`, and the four-dark `judge.CudaBatch` accept `allow_pass=True`. With it, `PASS_ACTION == CELLS**2` is a distinct legal action, invariant under rotation and reflection. CPU legal masks gain one slot and enabled CPU replay records carry `allow_pass: true`. A pass uses `-1` for both coordinates in `history`. Use `pass_history` for its actor. The `Game.pass_remaining` property uses absolute seat order, and canonical observations rotate the quota and history actor alongside other seat data.
+`Game`、`Batch` 和四暗 `judge.CudaBatch` 支持 `allow_pass=True`。开启后，`PASS_ACTION == CELLS**2` 表示跳过，旋转和镜像都不改变其编号。CPU 合法掩码增加一位，棋谱记录 `allow_pass: true`。跳过时 `history` 的起终点均为 `-1`，行动席见 `pass_history`。`Game.pass_remaining` 按绝对席位排列，规范观测会同步旋转额度与历史行动席。
 
-`judge.CudaBatch` accepts a single `direction` or one per game. Replaying a counterclockwise game in its original coordinates requires a CUDA judge with `initialize_directed`. Two-dark accepts only the default direction.
+`judge.CudaBatch` 的 `direction` 可指定一个方向或每局各自的方向。按逆时针原坐标重放需要 CUDA 库提供 `initialize_directed`。双暗只支持默认方向。
 
 四暗 CUDA 训练从真人中盘接管时，`move_train.midgame_openings` 将逆时针棋谱的布阵、首席和行动席视角的走法前缀一次性镜像到顺时针坐标。起点库保留原方向。`CudaBatch.replay_at(indices, prefixes, lengths)` 按各局指定的手数重放，未选中的环境保持不动。接管后，模型输入与 `agent.four_dark_policy_inputs` 在原棋谱上的结果一致，PPO 只记录接管后的决策。
 
-A pass uses one of the seat's five passes but does not count toward `QUIET_LIMIT` (71), the number of consecutive quiet moves that draws the game. With passes enabled the judge follows the platform no-move rule described in [淘汰、胜负和和棋](four-dark-rules.md#淘汰胜负和和棋). `game.step(RESIGN_ACTION + seat)` retires any living seat on the CPU judge. It is never listed among the legal actions, rotates with the seat under `transform_action`, and is stored in replay records like any other action. `last_flag_draw` now defaults to false everywhere: capturing the last flag wins.
+每席有 5 次跳过额度，跳过不增加 `QUIET_LIMIT`（71 手）的计数。启用跳过时的无棋可走判定见[淘汰、胜负和和棋](four-dark-rules.md#淘汰胜负和和棋)。CPU 裁判允许用 `game.step(RESIGN_ACTION + seat)` 让任一在场席投降。投降不进入合法动作表，`transform_action` 会旋转相应席位，棋谱正常记录。`last_flag_draw` 默认关闭，夺最后一面军旗即胜。
 
 允许跳过时，若只有跳过合法则直接跳过。没有跳过策略头的模型按剩余额度计算跳过分数。温度为 1 时，满额跳过的权重为最佳普通走法的 1/100，随额度线性减少。带跳过策略头的 Ataraxos 会在该分数上加学习到的修正值。搜索还会对入选的跳过动作进行推演和重新评分。
 
-`deployment_mask(seat, prefix)` returns a bit per `Kind` for the next deployment cell. Fill in the order given by `board()["deployment_cells"][seat]`. A full legal prefix returns zero. The simulation driver can combine four layouts and submit them through `judge.game_from_layouts` or `judge.reset_layouts`. Give each deployment policy only its own partial layout.
+按 `board()["deployment_cells"][seat]` 的顺序布阵。`deployment_mask(seat, prefix)` 返回下一格可用棋种的位图，每个 `Kind` 占一位。合法前缀放满后返回零。每个布阵策略只读取自己的前缀，驱动程序汇总四份阵型后通过 `judge.game_from_layouts` 或 `judge.reset_layouts` 提交。
 
 ## 状态与动作诊断
 
@@ -152,19 +152,19 @@ print(game.check_action(0))  # SAME_SQUARE：动作 0 的起终点都是格点 0
 
 非法 `step()` 保持抛出 `ValueError`，消息包含相同错误码；批量消息还包含环境索引。整批动作全部合法后才推进，诊断失败不会使部分环境提前走子。
 
-## Judge and simulation driver
+## 裁判与模拟
 
-Keep `Game`, `Batch`, seeds, and full-state data in the trusted driver. A policy receives its own observation and legal action IDs. Code sharing the driver's interpreter should be trusted because the judge API can inspect the driver handles.
+由可信驱动保管 `Game`、`Batch`、随机种子和真值。策略只接收自己的观测与合法动作。裁判接口能检查驱动持有的对象，因此同一解释器中只运行可信代码。
 
-- `judge.snapshot(game)` and `judge.snapshot_at(batch, index)` export true position data for debugging and auxiliary training targets. The two `board` columns are seat and piece kind. Bit strings for moved pieces and known engineers use cell 0 at the rightmost position.
-- `judge.observe_for(game, seat, history_limit=40, canonical=False)` exports the observation for an explicit seat.
-- `judge.record(game)` and `judge.record_at(batch, index)` capture the ruleset version, all four layouts, first seat, absolute move IDs, and the booleans `immediate_no_move_elimination` and `last_flag_draw`. Counterclockwise games also save `direction=-1`. `judge.replay(**record)` reconstructs the game with the saved rule options. A missing rule option defaults to false on replay, and a missing direction defaults to clockwise. These records contain private setups.
-- `judge.batch_from_games(games)` copies arbitrary `Game` positions into one `Batch`, keeping each game's first seat and rule options. All games must share the pass rule. Search uses it to simulate sampled mid-game worlds in bulk.
-- `judge.fork(batch, indices)` makes independent branches of selected current positions with their histories. Repeated indices give separate copies. The branches contain the referee's true positions.
+- `judge.snapshot(game)`、`judge.snapshot_at(batch, index)` 导出真实局面供调试和构造辅助标签。`board` 两列分别为席位和棋种，已移动与已知工兵位串最右端对应 0 号格。
+- `judge.observe_for(game, seat, history_limit=40, canonical=False)` 读取指定席位的观测。
+- `judge.record(game)`、`judge.record_at(batch, index)` 保存规则版本、四席私有阵型、首席、绝对动作编号和 `immediate_no_move_elimination`、`last_flag_draw` 等开关。逆时针时另存 `direction=-1`。`judge.replay(**record)` 按记录重建对局，缺失的布尔开关按关闭处理，缺失方向按顺时针处理。
+- `judge.batch_from_games(games)` 将任意局面复制到同一个 `Batch`，各局保留先手和规则配置，跳过开关须一致。搜索用它批量推演采样的中盘。
+- `judge.fork(batch, indices)` 从指定槽位复制独立分支，保留历史和裁判真值。重复索引也会得到独立副本。
 
 ## 推理时搜索
 
-`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索。隐藏阵型默认按规则相容的近似均匀分布采样，也可由信念网络采样。`SearchPolicy(belief=...)` 接受签名与 `sample_worlds(state, count, rng)` 相同的采样器。
+`junqi.search` 在冻结的行棋权重上实现 Ataraxos 式搜索。默认用规则采样器生成相容阵型，也可由信念网络采样。规则采样的分支偏差见[相容世界采样](four-dark-search.md#相容世界采样)。`SearchPolicy(belief=...)` 接受签名与 `sample_worlds(state, count, rng)` 相同的采样器。
 
 - `information_states(record, seat, history_length, plies=None)` 重放一份棋谱，依次给出该席各决策点的信息状态，信念训练用它取样。
 - `information_state(game, history_length)` 由可信驱动调用，返回当前行棋席位的 `InformationState`：本席阵型、公开走法、逐步公开事件，以及本席在每一步之前看到的占位和身份候选。候选已并入公开的工兵标记、亮明棋种和阵亡出手子的工兵判定。真实棋局只在这里读取。
@@ -253,7 +253,7 @@ $M_a$ 是 `candidate_material_risk` 给出的静态子力评分，取值非正�
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
 | `--checkpoint` | 必填 | 搜索队和直接行棋队共用的行棋权重路径。 |
-| `--belief` | 规则采样 | 信念网络权重路径。省略时按规则约束近似均匀采样相容世界。 |
+| `--belief` | 规则采样 | 信念网络权重路径。省略时由规则采样器生成相容世界。 |
 | `--belief-mix` | `0.05` | 暗子身份采样时混入剩余库存分布的比例，取值为 0 到 1。默认 95% 来自信念网络，5% 按相容棋种的剩余枚数分配。 |
 | `--device` | `cpu` | 两队共用的推理设备，例如 `cuda:0`。 |
 | `--precision` | `fp32` | 行棋和信念网络的推理精度。支持 BF16 的 CUDA 设备搭配 Ataraxos 行棋权重可选 `bf16`。 |
@@ -283,7 +283,7 @@ python -m junqi.search --checkpoint PATH
 | `sample_layouts`、`sample_worlds` | `prior=None` | 可按棋子和棋种传入正权重，与剩余库存相乘，表达布阵偏好。 |
 | `sample_worlds`、`BeliefSampler.__call__` | `max_attempts=None` | 默认最多尝试目标世界数的 4 倍。信念采样未凑满时，规则采样另按剩余缺额的 4 倍尝试补齐。 |
 
-### 信念网络
+## 信念网络
 
 `AtaraxosBeliefNet` 按顺序为其余三席共 75 枚初始棋子预测棋种分数，包含阵亡子。`BeliefSampler` 结合约束逐枚采样，补上观察席的初始布阵，再由 `replay_world` 核验完整阵型。
 
@@ -309,7 +309,7 @@ python -m junqi.search --checkpoint PATH
 
 信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 
-#### Alex_JEPA
+### Alex_JEPA
 
 默认只优化自回归身份损失。用 `--alex-jepa [目标]` 开启跨视角监督，省略目标时使用 `final`。`--checkpoint` 提供的四暗 Ataraxos 行棋权重同时用于自博弈和教师监督。
 
