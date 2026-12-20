@@ -15,6 +15,7 @@ from junqi.agent import inference_autocast, load_belief_model, pad_legal, tensor
 from junqi.arena import play_game
 from junqi.belief_train import (
   FRAME_KEYS,
+  OBSERVATION_KEYS,
   REPLAY_READERS,
   SELECTION_METRICS,
   Alex_JEPA,
@@ -290,11 +291,7 @@ def test_collected_labels_agree_with_masks_and_the_entry_trains_a_loadable_model
 
 
 def test_the_best_output_keeps_the_round_with_the_lowest_validation_nll(tmp_path):
-  """`--best-output` 只在验证 NLL 创新低时写盘，所以它留的是过拟合之前那一份。
-
-  `--output` 那份是最新一轮，训久了会比它差；两者分开，才能放心让训练多跑几轮确认
-  已经过了最低点，而不必掐着秒表停。
-  """
+  """best 按所选验证集的 NLL 更新，最新一轮另存。"""
   latest = Path(tmp_path) / "latest.pt"
   best = Path(tmp_path) / "best.pt"
   output = io.StringIO()
@@ -433,7 +430,87 @@ def test_alex_jepa_aligns_enemy_views_without_changing_student_inputs(direction)
     np.testing.assert_array_equal(actual[cells >= 0], expected[cells >= 0])
 
 
-@pytest.mark.parametrize("target", ["middle", "final", "residual"])
+def test_jepa_target_selection():
+  parser = four_dark_parser()
+  argv = ["--checkpoint", "move.pt", "--output", "belief.pt"]
+  assert parser.parse_args(argv).alex_jepa is None
+  assert parser.parse_args([*argv, "--alex-jepa"]).alex_jepa == "final"
+  for target in ("middle", "final", "residual", "interaction"):
+    assert parser.parse_args([*argv, "--alex-jepa", target]).alex_jepa == target
+  for target in ("residual", "interaction"):
+    with pytest.raises(SystemExit):
+      parser.parse_args([*argv, f"--{target}"])
+  with pytest.raises(SystemExit):
+    parser.parse_args([*argv, "--alex-jepa", "unknown"])
+
+
+@pytest.mark.parametrize("target", ["residual", "interaction"])
+def test_jepa_training_saves_only_the_deployable_student(tmp_path, target):
+  policy = UniformPolicy()
+  policy.model = AtaraxosMoveNet(width=16, depth=2, heads=2, history_length=6)
+  path = tmp_path / "student.pt"
+  options = [
+    "--checkpoint",
+    "teacher.pt",
+    "--output",
+    str(path),
+    "--alex-jepa",
+    target,
+    "--jepa-weight",
+    "1",
+    "--games",
+    "2",
+    "--validation-games",
+    "2",
+    "--batch-size",
+    "16",
+    "--width",
+    "32",
+    "--depth",
+    "1",
+    "--decoder-depth",
+    "2",
+    "--heads",
+    "2",
+    "--history",
+    "8",
+  ]
+  with patch("junqi.belief_train.make_policy", return_value=policy):
+    main(options)
+  student, checkpoint = load_belief_model(path)
+  metrics = checkpoint["validation"]
+  assert metrics["alex_jepa"] == target and metrics["jepa_weight"] == 1
+  assert np.isfinite(metrics["jepa_loss"]) and np.isfinite(metrics["train_nll"])
+  assert student.state_dict().keys() == small_model().state_dict().keys()
+
+
+def test_interaction_subtracts_history_free_residual_without_mutating_views(tmp_path):
+  paths, _ = write_replays(tmp_path, [8])
+  data = collect_replay_frames(read_replay, paths, 8, sample_every=1, seed=[2], teacher_history=6)
+  views = tensor_observation({k: data[f"teacher_{k}"] for k in OBSERVATION_KEYS}, "cpu")
+  before = {k: v.clone() for k, v in views.items()}
+  empty = dict(views, history=torch.full_like(views["history"], -1))
+  cells = _enemy_tokens(torch.from_numpy(data["piece_cells"]).long())
+  model = small_model()
+  teacher = AtaraxosMoveNet(width=16, depth=2, heads=2, history_length=6)
+  residual = Alex_JEPA(model, teacher, "residual")
+  interaction = Alex_JEPA(model, teacher, "interaction")
+
+  expected = residual.targets(views, cells) - residual.targets(empty, cells)
+  assert expected.abs().sum() > 0
+  torch.testing.assert_close(interaction.targets(views, cells), expected)
+  for key in views:
+    torch.testing.assert_close(views[key], before[key])
+
+  # 无历史时两次差分相同，辅助项应为零，AR 仍然可训练。
+  data["teacher_history"].fill(-1)
+  loss, _, _, _, auxiliary = score_four_dark(interaction, data, np.arange(3), "cpu")
+  assert auxiliary.item() == 0 and loss.item() > 0
+  (loss + auxiliary).backward()
+  assert all(torch.isfinite(p.grad).all() for p in interaction.predictor.parameters())
+
+
+@pytest.mark.parametrize("target", ["middle", "final", "residual", "interaction"])
 def test_alex_jepa_only_trains_predictor_and_predecoder_features(tmp_path, target):
   paths, _ = write_replays(tmp_path, [3, 6])
   data = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[3], teacher_history=6)
@@ -491,6 +568,52 @@ def test_merge_refuses_frames_that_lack_the_observation(tmp_path):
   replay = collect_replay_frames(read_replay, paths, 8, sample_every=2, seed=[6])
   with pytest.raises(ValueError, match="replay frames lack"):
     _merge_frames(replay, {"labels": replay["labels"]})
+  with pytest.raises(ValueError, match="teacher_"):
+    _merge_frames(dict(replay, teacher_cells=replay["cells"]), replay)
+
+
+def test_replay_validation_shares_metrics_but_keeps_selection_keys(tmp_path):
+  write_replays(tmp_path, [18, 19])
+  args = [
+    "--checkpoint",
+    "random",
+    "--output",
+    str(tmp_path / "latest.pt"),
+    "--best-output",
+    str(tmp_path / "best.pt"),
+    "--games",
+    "2",
+    "--validation-games",
+    "2",
+    "--history",
+    "8",
+    "--width",
+    "32",
+    "--depth",
+    "1",
+    "--decoder-depth",
+    "1",
+    "--heads",
+    "2",
+    "--replays",
+    str(tmp_path),
+    "--replay-reader",
+    "test_belief_train:read_replay",
+    "--replay-suffix",
+    ".rec",
+    "--validation-replays",
+    str(tmp_path),
+    "--probe-rank",
+  ]
+  main(args)
+  report = load_belief_model(tmp_path / "best.pt")[1]["validation"]
+  assert report["replay_labels"] > 0 and report["ambiguous_labels"] > 0
+  for prefix in ("", "replay_"):
+    for key in ("nll", "inventory_nll", "accuracy", "effective_rank"):
+      assert np.isfinite(report[prefix + key])
+  with patch.dict("os.environ", WORLD_SIZE="3"):
+    with pytest.raises(ValueError, match="one game per rank"):
+      build_replay_source(four_dark_parser().parse_args(args), read_replay)
 
 
 def test_training_takes_what_was_asked_and_redraws_with_a_new_seed(tmp_path):

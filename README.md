@@ -244,14 +244,14 @@ python -m junqi.setup_train --ruleset four-dark-v1 --output runs/setup.pt --chec
 
 ### 训练：信念
 
-四暗的阵亡棋子不亮明身份，信念模型因此预测其余三席的完整初始阵型：读取行棋席可见的棋面和走子历史，按固定顺序逐枚给出棋种分布，每一枚都以前面已定的棋种为条件。训练帧可以来自固定策略的自对弈，也可以来自真人棋谱——一局棋里每一席的开局阵型都是现成的标签，两边走同一段取帧，按 `--replay-share` 混进同一批反传，`--replay-reader` 指名谁把棋谱档案读成裁判记录，训练本身不认识任何棋谱格式。每轮重新取一批帧，验证集单独准备，报告负对数似然、按剩余库存猜测的基线和识别准确率；两份验证集地位相同，`--select-on` 指定按哪一份挑最优权重，不给时有真人验证帧就按真人。`--checkpoint` 也接受内置策略名，`--initial` 从已有信念权重继续训练。逐个参数见[信念网络](docs/four-dark-python-api.md#信念网络)。
+四暗信念网络根据本席观测和行棋历史，逐枚预测其余三席的初始阵型，包括身份未知的阵亡子。训练通过 `--replay-share` 指定真人复盘帧的占比，其余帧来自固定策略的自博弈。`--warm-start-encoder` 从行棋网络初始化编码器，`--initial` 载入整套信念权重。详见[信念网络接口](docs/four-dark-python-api.md#信念网络)。
 
 ```sh
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --warm-start-encoder --device cuda --rounds 8 --games 64
 python -m junqi.belief_train --ruleset four-dark-v1 --checkpoint runs/ataraxos/latest.pt --output runs/ataraxos/belief.pt --replays data/replays --replay-reader jgs --replay-share .75 --validation-replays data/replays-holdout --warm-start-encoder --device cuda
 ```
 
-四暗信念训练可加 `--alex-jepa`，从本席观测预测敌方视角下的棋子表征。训练方法和诊断指标见 [Alex_JEPA](docs/four-dark-alex-jepa.md)。
+使用行棋权重时，可用 `--alex-jepa residual` 开启 [Alex_JEPA](docs/four-dark-alex-jepa.md)，其他目标见[训练接口](docs/four-dark-python-api.md#alex_jepa)。`--best-output` 按验证 NLL 选优，部署前还要核对自由采样和换边赛果。见[信念实验记录](docs/four-dark-belief.md)。
 
 ### 对战评估
 
@@ -347,6 +347,7 @@ python -m junqi.arena --ruleset four-dark-v1 \
 | 四暗 | [行棋搜索实验](docs/four-dark-search.md) | 推理时搜索各参数的取值建议及其实验依据 |
 | 四暗 | [Python 接口](docs/four-dark-python-api.md) | 观测、动作、批量操作与裁判诊断 |
 | 四暗 | [Alex_JEPA](docs/four-dark-alex-jepa.md) | 信念模型的跨视角监督、联合损失与表征诊断 |
+| 四暗 | [信念实验](docs/four-dark-belief.md) | NLL 与棋力、身份推断、历史消融和换边赛果 |
 | 四暗 | [工作台与复盘](docs/four-dark-workbench.md) | 模型加载、候选走法、视角与例题 |
 | 四暗 | [CUDA 采样与训练](docs/four-dark-cuda-rollout.md) | 构建、裁判一致性、EIT 自博弈与冻结对手评测 |
 | 四暗 | [基础设施里程碑](docs/four-dark-milestones.md) | 规则参考实现、功能验收与 CPU 性能基线 |

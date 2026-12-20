@@ -197,11 +197,11 @@ $$
 
 $M_a$ 是 `candidate_material_risk` 给出的静态子力评分，取值非正，系数 $c$ 默认为零。计算时假定本席棋子到达目标格并存活，检查两敌席对本席各子的威胁，不模拟行动顺序。按采样世界中的棋种频次计算交换损失，只计对敌方有利的交换，取最大期望损失的负值除以全队开局子力。交换计价使用 `heuristics.exchange_values` 和 `rewards.FOUR_DARK_PIECE_WORTH`。实际碰子结果由推演中的裁判结算。
 
-`SearchPolicy(record_values=True)` 时，搜索记录里另外带上 `candidate_index`、`candidate_value`、`candidate_material` 和 `candidate_posterior`，供逐决策的调参与诊断使用；默认关闭，免得长跑时一路攒在内存里。 [四暗行棋搜索实验](four-dark-search.md) 的逐决策调参就是用它采集的。
+`SearchPolicy(record_values=True)` 时，搜索记录里另外带上 `candidate_index`、`candidate_value`、`candidate_material` 和 `candidate_posterior`，供逐决策调参与诊断使用。默认关闭以节省内存。
 
 ### 搜索可配置参数
 
-下表说明各参数做什么。各项取值的实验依据与当前建议见 [四暗行棋搜索实验](four-dark-search.md#当前取值建议)。
+下表说明各参数做什么。各项取值的实验依据与当前建议见[四暗搜索实验](four-dark-search.md#当前取值建议)。
 
 `SearchPolicy` 在每次 `distribution` 时读取 `depth`、`worlds`、`max_candidates` 和 `network_kl` 等属性。`greedy` 在 `choose` 时决定实战选招。未显式给定的续走温度在构造时由 `greedy` 推导，之后修改 `greedy` 时需单独设置 `rollout_temperature`。直接行棋队的温度由命令行传给 `CheckpointPolicy`。
 
@@ -268,6 +268,12 @@ $M_a$ 是 `candidate_material_risk` 给出的静态子力评分，取值非正�
 python -m junqi.search --checkpoint PATH
 ```
 
+顺时针与逆时针对局都可搜索，逆时针模拟由 `agent.four_dark_batch_policy_inputs` 镜像输入。命令行换边评测逐盘进行，搜索内部按 `batch_size` 分批推理。`information_state` 从头重放，连续跟踪可用 `InformationTrace`。搜索默认把和棋计为 0，训练用的静默与长度罚分单独计算。
+
+### 相容世界采样
+
+`BeliefSampler(model, device, mix=0.05)` 并行生成多个世界。每一步在可用棋种上混合网络概率和剩余库存比例，按混合权重不放回尝试。若当前取值导致约束冲突，尝试同一枚棋子的下一种取值。全部失败则放弃该世界并计入 `unsolved`。重放不符的世界计入 `rejected`。未凑满时调用规则采样器补齐，成功补入的世界计入 `fallback`。尝试次数受限，实际数量可能小于目标值。`SearchPolicy` 按信念与行棋网络中较长的历史窗口请求观测。
+
 直接调用 Python 采样器时，还可以调整以下参数。
 
 | 接口 | 参数与默认值 | 作用 |
@@ -290,23 +296,30 @@ python -m junqi.search --checkpoint PATH
 
 训练用教师强制的交叉熵。候选位图之外和同席已用尽库存的棋种先屏蔽，只统计仍有多个可选棋种的棋子，并与按剩余库存猜测的基线对照。碰子的二元约束在训练时只作为输入特征。
 
-`BeliefSampler(model, device, mix=0.05)` 并行生成多个世界。每一步在可用棋种上混合网络概率和剩余库存比例，按混合权重不放回尝试。若当前取值导致约束冲突，尝试同一枚棋子的下一种取值。全部失败则放弃该世界并计入 `unsolved`。重放不符的世界计入 `rejected`。未凑满时调用规则采样器补齐，成功补入的世界计入 `fallback`。尝试次数受限，实际数量可能小于目标值。`SearchPolicy` 按信念与行棋网络中较长的历史窗口请求观测。
-
 自对弈与真人复盘共用 `belief_train.record_frames`。每盘随机选择一个观察席和一个采样起点，按该席行动次数取帧。自对弈与复盘的间隔分别由 `--selfplay-sample-every` 和 `--replay-sample-every` 指定。训练时按 `--replay-share` 配入复盘帧并打散，取值范围为 $[0,1)$，默认 0。
 
 | 验证来源 | 输入 | 检查点 `validation` 中的指标 |
 | --- | --- | --- |
 | 自对弈 | `--validation-games` | `nll`、`inventory_nll`、`accuracy`、`ambiguous_labels` |
-| 真人复盘 | `--validation-replays`、`--validation-replay-games` | `replay_nll`、`replay_accuracy`、`replay_labels` |
+| 真人复盘 | `--validation-replays`、`--validation-replay-games` | `replay_nll`、`replay_inventory_nll`、`replay_accuracy`、`replay_labels` |
 
-`--select-on selfplay|replays` 指定按哪一组验证 NLL 保存最佳权重。省略时优先使用已有的复盘验证帧，否则使用自对弈验证。指定的 `--best-output` 已存在时，按当前选择的指标读取历史最佳值。
+`--select-on selfplay|replays` 指定按哪一组验证 NLL 保存最佳权重。省略时优先使用已有的复盘验证帧，否则使用自对弈验证。指定的 `--best-output` 已存在时，按当前选择的指标读取历史最佳值。`best` 仅指教师强制 NLL 最低，不能据此对搜索棋力排名。部署时另看[自由采样和换边赛果](four-dark-belief.md)。
 
 `--replays` 指定复盘目录，同时需要 `--replay-reader 模块:函数`。读取器接收文件路径并返回裁判记录。`--replay-reader jgs` 对应 `utils.import_replays:read_record`。`--replay-suffix` 默认 `.jgs`。使用数据索引时，`--replay-index` 与 `--replay-split` 指定索引和划分。
 
 信念训练的对局在 CPU 批量裁判上顺时针进行，取样时逐局重放并为每个样本重建约束，采集速度低于行棋训练的 CUDA 采样。检查点格式为 `four-dark-belief-v1`，由 `agent.load_belief_model` 读取。
 
-顺时针与逆时针对局都可搜索，逆时针模拟由 `agent.four_dark_batch_policy_inputs` 镜像输入。命令行换边评测逐盘进行，搜索内部按 `batch_size` 分批推理。`information_state` 从头重放，连续跟踪可用 `InformationTrace`。搜索默认把和棋计为 0，训练用的静默与长度罚分单独计算。
-
 #### Alex_JEPA
 
-四暗信念训练可用 `--alex-jepa` 增加跨视角表征监督，`--probe-rank` 可独立开启有效秩诊断。训练目标、参数和验证指标见 [Alex_JEPA 专题](four-dark-alex-jepa.md)。
+默认只优化自回归身份损失。用 `--alex-jepa [目标]` 开启跨视角监督，省略目标时使用 `final`。`--checkpoint` 提供的四暗 Ataraxos 行棋权重同时用于自博弈和教师监督。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--alex-jepa final` | 预测持子席行棋编码器的末层表征。 |
+| `--alex-jepa middle` | 预测持子席行棋编码器的中层表征。 |
+| `--alex-jepa residual` | 预测完整视图与遮蔽未公开己子身份后视图的表征差，教师前向两次。 |
+| `--alex-jepa interaction` | 从 Residual 再减去清空逐手轨迹时的身份差分，教师前向四次。 |
+
+`--jepa-weight` 指定辅助损失权重，默认 0.25。预测头学习率是信念主干的 10 倍，热启动时重新初始化。训练报告的 `jepa_loss` 为各批次未加权的平均辅助损失，`train_nll` 按有效身份标签数汇总。
+
+`--probe-rank` 可单独开启。自博弈和真人验证分别记录 `effective_rank`、`rank_fraction` 和带 `replay_` 前缀的同名指标。详见 [Alex_JEPA 设计](four-dark-alex-jepa.md)。
